@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 # scraper.py
-# Ψ-4ndr0666 High-Performance Omni-Enumerator (v4.3.0-CERTIFIED)
+# Ψ-4ndr0666 High-Performance Omni-Enumerator & Site-Index Crawler (v5.0.0-CERTIFIED)
 #
 # COHESION & SUPERSET REPORT:
-# - Resolved: Terminal freezing and CDN tarpitting by deprecating aria2c subsystem.
-# - Enhanced: Integrated gallery-dl as the primary transfer delegate for supreme CDN evasion.
-# - Enhanced: Intelligent multi-token URL tokenizer & formatter (isolates zero-padded and
-#   primary sequence counters such as `021` and `3381` in Pixieset/CDN URLs like
-#   `.../SOF_3381-021-d369bc98-2500.jpg` while excluding hex hashes and resolution suffixes).
-# - Enhanced: Direct asset + parent gallery fallback in recursive DOM extraction (`--scrape`)
-#   and automatic mode inference when invoked with a single URL.
-# - Enhanced: Stdlib urllib/CookieJar async transport fallback when httpx is absent.
-# - Enhanced: Pre-compiled regexes & pre-computed probe headers (PF-006 / PF-010 / CWE-1050).
-# - Maintained: Unified Post-Exploitation prompt lifecycle & isatty() checks.
-# - Maintained: Stateful session tracking (Cookie acquisition via pre-flight).
-# - Maintained: Padding mismatch 404/403s via unpadded fallback heuristic.
-# - Maintained: Streamed GET WAF evasion & dynamic Referer injection.
-# - Maintained: Async context manager lifecycle & core routing.
+# - Added: Alphanumeric / Base62 / Base36 / Base58 / Hex / Custom-Alphabet identifier
+#   stepping, range, pattern (`Lps[J-K][0-9]`), and list expansion (`--index`).
+# - Added: Resilient gallery crawler with Retry-After / 429 / 503 exponential backoff,
+#   soft-404 classification, Pixhost thumbnail-to-full-image normalization, bounded
+#   in-gallery pagination, and optional linked-gallery graph discovery.
+# - Added: Atomic, resumable, idempotent Site Index / Map builder (`SiteIndex`) with
+#   JSON (`--index-out`), Markdown tree (`--map-out`), and flat URL list exports.
+# - Enhanced: Atomic file writes in `AkashaIntegrator.store_idempotent` and redirect-aware
+#   URL tracking + case-insensitive headers in `_StdlibAsyncClient`.
+# - Enhanced: Interactive console menu wired to Option 3 (Gallery / Site Index Crawl).
+# - Maintained: 100% v4.3.0 superset (all URL tokenizers, brute-force matrix, recursive
+#   DOM extraction, gallery-dl delegate, browser opener, benchmark workload, CLI flags).
+
+from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
+import hashlib
+import itertools
+import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -65,6 +70,18 @@ _HTML_IMG_SRC_RE = re.compile(
     re.IGNORECASE,
 )
 _HTML_A_HREF_RE = re.compile(r'<a\b[^>]*?\bhref=["\']([^"\']+)["\']', re.IGNORECASE)
+_HTML_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_NEXT_LINK_RE = re.compile(
+    r'<a\b[^>]*?(?:\brel=["\'][^"\']*next[^"\']*["\'][^>]*?\bhref=["\']([^"\']+)["\']'
+    r'|\bhref=["\']([^"\']+)["\'][^>]*?\brel=["\'][^"\']*next[^"\']*["\'])',
+    re.IGNORECASE,
+)
+_PIXHOST_THUMB_RE = re.compile(
+    r"^(https?://)t(\d+)\.(pixhost\.to)/thumbs/(.+)$",
+    re.IGNORECASE,
+)
+_PIXHOST_GALLERY_PATH_RE = re.compile(r"/gallery/([A-Za-z0-9_-]+)(?:/)?$", re.IGNORECASE)
+_PATTERN_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
 _STEM_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _MIXED_PREFIX_NUM_RE = re.compile(r"^(?P<alpha>[A-Za-z]+)(?P<digits>\d{1,8})$")
 _HEX_HASH_RE = re.compile(r"^(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{6,}$")
@@ -74,6 +91,27 @@ _COMMON_IMAGE_WIDTHS = frozenset({
     720, 750, 800, 900, 960, 1000, 1024, 1080, 1200, 1280, 1440, 1500,
     1600, 1800, 1920, 2000, 2048, 2400, 2500, 2560, 3000, 3200, 3840, 4096,
 })
+_SOFT_404_MARKERS = (
+    "gallery not found",
+    "gallery does not exist",
+    "album not found",
+    "page not found",
+    "404 not found",
+    "image not found",
+    "doesn't exist",
+    "has been removed",
+    "no longer available",
+)
+
+ALPHABETS: dict[str, str] = {
+    "base62": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "base62-lower": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "base36": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "base36-lower": "0123456789abcdefghijklmnopqrstuvwxyz",
+    "base58": "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
+    "hex": "0123456789abcdef",
+    "digits": "0123456789",
+}
 
 _STATIC_PROBE_HEADERS = {
     "Range": "bytes=0-8192",
@@ -84,6 +122,43 @@ _STATIC_PROBE_HEADERS = {
     "Sec-Ch-Ua-Mobile": "?0",
     "Sec-Ch-Ua-Platform": '"Windows"',
 }
+
+
+# --- Atomic File I/O Helper ---
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _get_header_ci(headers: dict, name: str, default: str = "") -> str:
+    """Case-insensitive header lookup compatible with dict and httpx.Headers."""
+    if not headers:
+        return default
+    val = headers.get(name)
+    if val is not None:
+        return str(val)
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v)
+    return default
 
 
 # --- Stdlib Async HTTP Client Fallback (Preserves CookieJar & Streamed Range GET) ---
@@ -152,11 +227,19 @@ class _StdlibAsyncClient:
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 status = getattr(resp, "status", resp.getcode())
+                final_url = resp.geturl() if hasattr(resp, "geturl") else url
                 raw = resp.read(8192) if stream_only else resp.read()
                 text = "" if stream_only else raw.decode("utf-8", errors="replace")
-                return _StdlibResponse(status, text, url, dict(resp.headers))
+                return _StdlibResponse(status, text, final_url, dict(resp.headers))
         except urllib.error.HTTPError as e:
-            return _StdlibResponse(e.code, "", url, dict(e.headers) if e.headers else {})
+            body = ""
+            if not stream_only:
+                try:
+                    body = e.read(65536).decode("utf-8", errors="replace")
+                except Exception:
+                    body = ""
+            final_url = e.geturl() if hasattr(e, "geturl") else url
+            return _StdlibResponse(e.code, body, final_url, dict(e.headers) if e.headers else {})
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise _RequestError(str(e)) from e
 
@@ -196,6 +279,456 @@ YELLOW = "\033[0;33m"
 MAGENTA = "\033[1;35m"
 
 
+# --- Alphanumeric / Base62 / Pattern Identifier Engine ---
+def resolve_alphabet(spec: str) -> str:
+    """Resolve a named preset (`base62`, `base36`, `hex`, etc.) or validate a custom alphabet."""
+    key = (spec or "base62").strip()
+    if key.lower() in ALPHABETS:
+        return ALPHABETS[key.lower()]
+    deduped = "".join(dict.fromkeys(key))
+    if len(deduped) < 2:
+        raise ValueError(f"Alphabet must contain at least 2 unique characters (got {spec!r})")
+    return deduped
+
+
+def decode_id(token: str, alphabet: str) -> int:
+    """Decode an alphanumeric identifier `token` under `alphabet` into a non-negative integer."""
+    if not token:
+        raise ValueError("Identifier token cannot be empty")
+    base = len(alphabet)
+    index_map = {ch: idx for idx, ch in enumerate(alphabet)}
+    val = 0
+    for ch in token:
+        if ch not in index_map:
+            raise ValueError(f"Character {ch!r} in token {token!r} is not in alphabet {alphabet!r}")
+        val = val * base + index_map[ch]
+    return val
+
+
+def encode_id(value: int, alphabet: str, width: int = 0) -> str:
+    """Encode a non-negative integer into `alphabet`, left-padding with `alphabet[0]` to `width`."""
+    if value < 0:
+        raise ValueError("Cannot encode negative identifier value")
+    base = len(alphabet)
+    if value == 0:
+        encoded = alphabet[0]
+    else:
+        chars: list[str] = []
+        n = value
+        while n > 0:
+            n, rem = divmod(n, base)
+            chars.append(alphabet[rem])
+        encoded = "".join(reversed(chars))
+    if width > len(encoded):
+        encoded = (alphabet[0] * (width - len(encoded))) + encoded
+    return encoded
+
+
+def extract_gallery_template(raw_url: str) -> tuple[str, str]:
+    """Split a gallery URL like `https://pixhost.to/gallery/LpsJ7` into `(template, seed_id)`.
+
+    If `{}` is already present in the URL, returns `(clean_url, "")`.
+    """
+    clean_url = sanitize_input_url(raw_url)
+    if "{}" in clean_url:
+        return (clean_url, "")
+    parts = urlsplit(clean_url)
+    stripped_path = parts.path.rstrip("/")
+    if not stripped_path or "/" not in stripped_path:
+        return (f"{clean_url.rstrip('/')}/{{}}", "")
+    parent_path, _, leaf = stripped_path.rpartition("/")
+    if not leaf:
+        return (f"{clean_url.rstrip('/')}/{{}}", "")
+    tpl_path = f"{parent_path}/{{}}"
+    tpl = urlunsplit((parts.scheme, parts.netloc, tpl_path, parts.query, parts.fragment))
+    return (tpl, leaf)
+
+
+def _expand_bracket_group(spec: str) -> list[str]:
+    """Expand a single bracket expression like `J-K`, `0-9`, `7,8,9`, or `A-C,0-2`."""
+    out: list[str] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) == 3 and part[1] == "-":
+            lo, hi = ord(part[0]), ord(part[2])
+            if lo > hi:
+                lo, hi = hi, lo
+            out.extend(chr(c) for c in range(lo, hi + 1))
+        else:
+            out.append(part)
+    return list(dict.fromkeys(out))
+
+
+def expand_id_pattern(pattern: str, max_ids: int = 10000) -> list[str]:
+    """Expand bracketed ID patterns such as `Lps[J-K][0-9]` into an ordered list of IDs."""
+    if not pattern or not pattern.strip():
+        return []
+    pat = pattern.strip()
+    segments: list[list[str]] = []
+    pos = 0
+    for m in _PATTERN_BRACKET_RE.finditer(pat):
+        if m.start() > pos:
+            segments.append([pat[pos : m.start()]])
+        expanded = _expand_bracket_group(m.group(1))
+        if not expanded:
+            raise ValueError(f"Empty bracket group in pattern {pattern!r}")
+        segments.append(expanded)
+        pos = m.end()
+    if pos < len(pat):
+        segments.append([pat[pos:]])
+
+    total = 1
+    for seg in segments:
+        total *= len(seg)
+        if total > max_ids:
+            raise ValueError(
+                f"Pattern {pattern!r} expands to >{max_ids} identifiers; raise --max-ids or narrow the pattern"
+            )
+    return ["".join(combo) for combo in itertools.product(*segments)]
+
+
+def generate_identifier_sequence(
+    seed_id: str = "",
+    *,
+    alphabet_spec: str = "base62",
+    steps: int = 0,
+    radius: int = 0,
+    end_id: str | None = None,
+    explicit_ids: list[str] | None = None,
+    pattern: str | None = None,
+    max_ids: int = 10000,
+) -> list[str]:
+    """Generate a deterministic, deduplicated list of gallery identifiers.
+
+    Combines any combination of:
+      1. `explicit_ids` (e.g. `["LpsJ7", "LpsJ8", "LpsK1"]`)
+      2. `pattern` (e.g. `"Lps[J-K][0-9]"`)
+      3. `seed_id` + `end_id` range, or `seed_id` + `radius` (+/- around seed),
+         or `seed_id` + `steps` (forward steps from seed) under `alphabet_spec`.
+    """
+    if max_ids < 1:
+        raise ValueError("max_ids must be >= 1")
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def add_id(tok: str) -> None:
+        cleaned = tok.strip()
+        if cleaned and cleaned not in seen:
+            if len(ordered) >= max_ids:
+                raise ValueError(
+                    f"Identifier count exceeds max_ids={max_ids}; narrow range or pass --max-ids"
+                )
+            seen.add(cleaned)
+            ordered.append(cleaned)
+
+    if explicit_ids:
+        for item in explicit_ids:
+            add_id(item)
+
+    if pattern:
+        for item in expand_id_pattern(pattern, max_ids=max_ids):
+            add_id(item)
+
+    if seed_id and (end_id is not None or radius > 0 or steps > 0 or not ordered):
+        alphabet = resolve_alphabet(alphabet_spec)
+        width = len(seed_id)
+        if end_id is not None:
+            start_num = decode_id(seed_id, alphabet)
+            end_num = decode_id(end_id.strip(), alphabet)
+            lo, hi = (start_num, end_num) if start_num <= end_num else (end_num, start_num)
+            if (hi - lo + 1) > max_ids:
+                raise ValueError(
+                    f"Range {seed_id}..{end_id} spans {hi - lo + 1} IDs (exceeds max_ids={max_ids})"
+                )
+            rng = range(start_num, end_num + 1) if start_num <= end_num else range(start_num, end_num - 1, -1)
+            for n in rng:
+                add_id(encode_id(n, alphabet, width=width))
+        elif radius > 0:
+            center = decode_id(seed_id, alphabet)
+            lo = max(0, center - radius)
+            hi = center + radius
+            for n in range(lo, hi + 1):
+                add_id(encode_id(n, alphabet, width=width))
+        elif steps > 0:
+            start_num = decode_id(seed_id, alphabet)
+            for n in range(start_num, start_num + steps + 1):
+                add_id(encode_id(n, alphabet, width=width))
+        else:
+            add_id(seed_id)
+
+    return ordered
+
+
+# --- Pixhost & Generic Gallery Parsing + Soft-404 Classification ---
+def normalize_pixhost_image_url(url: str) -> str:
+    """Convert a Pixhost thumbnail URL (`tN.pixhost.to/thumbs/...`) to its full image URL."""
+    m = _PIXHOST_THUMB_RE.match(url.strip())
+    if not m:
+        return url
+    return f"{m.group(1)}img{m.group(2)}.{m.group(3)}/images/{m.group(4)}"
+
+
+def parse_gallery_page(base_url: str, html_text: str) -> dict:
+    """Parse a gallery HTML page into structured metadata, media assets, pagination, and child galleries."""
+    title = ""
+    raw_imgs: list[str] = []
+    raw_links: list[str] = []
+    next_page_url: str | None = None
+
+    bs_cls = _load_bs4()
+    if bs_cls is not None:
+        try:
+            soup = bs_cls(html_text, "lxml")
+        except FeatureNotFound:
+            soup = bs_cls(html_text, "html.parser")
+        if soup.title and soup.title.string:
+            title = " ".join(str(soup.title.string).split())
+        else:
+            h1 = soup.find("h1") or soup.find("h2")
+            if h1:
+                title = " ".join(h1.get_text(" ", strip=True).split())
+        for img in soup.find_all("img"):
+            for attr in ("src", "data-src", "data-original", "data-lazy-src"):
+                val = img.get(attr)
+                if val:
+                    raw_imgs.append(str(val))
+        for meta in soup.find_all("meta"):
+            if str(meta.get("property", "")).lower() in ("og:image", "twitter:image"):
+                content = meta.get("content")
+                if content:
+                    raw_imgs.append(str(content))
+        for a_tag in soup.find_all("a", href=True):
+            href = str(a_tag["href"])
+            raw_links.append(href)
+            rel_val = a_tag.get("rel") or []
+            rel_tokens = {r.lower() for r in rel_val} if isinstance(rel_val, list) else {str(rel_val).lower()}
+            if next_page_url is None and ("next" in rel_tokens or "next" in a_tag.get_text(" ", strip=True).lower()):
+                cand = urljoin(base_url, href).split("#", 1)[0]
+                if cand != base_url and cand.startswith("http"):
+                    next_page_url = cand
+    else:
+        tm = _HTML_TITLE_RE.search(html_text)
+        if tm:
+            title = " ".join(re.sub(r"<[^>]+>", " ", tm.group(1)).split())
+        raw_imgs.extend(_HTML_IMG_SRC_RE.findall(html_text))
+        raw_links.extend(_HTML_A_HREF_RE.findall(html_text))
+        nm = _HTML_NEXT_LINK_RE.search(html_text)
+        if nm:
+            href = nm.group(1) or nm.group(2)
+            cand = urljoin(base_url, href).split("#", 1)[0]
+            if cand != base_url and cand.startswith("http"):
+                next_page_url = cand
+
+    raw_imgs.extend(_RAW_ASSET_URL_RE.findall(html_text))
+
+    thumbnails: set[str] = set()
+    images: set[str] = set()
+    show_links: set[str] = set()
+    child_galleries: set[str] = set()
+    base_host = urlparse(base_url).netloc.lower()
+
+    for img_ref in raw_imgs:
+        abs_img = urljoin(base_url, img_ref).split("#", 1)[0]
+        if not abs_img.startswith(("http://", "https://")):
+            continue
+        if "/show/" in urlparse(abs_img).path:
+            show_links.add(abs_img)
+            continue
+        if _PIXHOST_THUMB_RE.match(abs_img):
+            thumbnails.add(abs_img)
+            images.add(normalize_pixhost_image_url(abs_img))
+        elif _DIRECT_ASSET_EXT_RE.search(abs_img):
+            images.add(abs_img)
+
+    for link_ref in raw_links:
+        abs_link = urljoin(base_url, link_ref).split("#", 1)[0]
+        if not abs_link.startswith(("http://", "https://")):
+            continue
+        parsed_link = urlparse(abs_link)
+        if "/show/" in parsed_link.path:
+            show_links.add(abs_link)
+        elif _DIRECT_ASSET_EXT_RE.search(abs_link):
+            images.add(normalize_pixhost_image_url(abs_link))
+        elif parsed_link.netloc.lower() == base_host and _PIXHOST_GALLERY_PATH_RE.search(parsed_link.path):
+            if parsed_link.path.rstrip("/") != urlparse(base_url).path.rstrip("/"):
+                child_galleries.add(f"{parsed_link.scheme}://{parsed_link.netloc}{parsed_link.path.rstrip('/')}")
+
+    return {
+        "title": title,
+        "images": sorted(images),
+        "thumbnails": sorted(thumbnails),
+        "show_links": sorted(show_links),
+        "child_galleries": sorted(child_galleries),
+        "next_page_url": next_page_url,
+    }
+
+
+def classify_gallery_response(
+    url: str, status_code: int | None, html_text: str, parsed: dict
+) -> tuple[str, str]:
+    """Classify a crawled gallery response as valid, not_found, soft_404, empty, rate_limited, or error."""
+    if status_code is None:
+        return ("error", "transport_error")
+    if status_code == 404 or status_code == 410:
+        return ("not_found", f"http_{status_code}")
+    if status_code == 429:
+        return ("rate_limited", "http_429")
+    if status_code >= 400:
+        return ("error", f"http_{status_code}")
+
+    title_lower = (parsed.get("title") or "").lower()
+    snippet_lower = html_text[:8192].lower()
+    item_count = len(parsed.get("images", [])) + len(parsed.get("show_links", []))
+
+    if item_count == 0:
+        for marker in _SOFT_404_MARKERS:
+            if marker in title_lower or marker in snippet_lower:
+                return ("soft_404", marker)
+        return ("empty", "zero_media_items")
+
+    return ("valid", "ok")
+
+
+# --- Persistent, Resumable, Idempotent Site Index / Map ---
+class SiteIndex:
+    """Structured site map for crawled galleries with atomic JSON/Markdown/URL persistence."""
+
+    def __init__(
+        self,
+        seed_url: str = "",
+        template: str = "",
+        alphabet: str = "base62",
+    ):
+        now = _utc_now_iso()
+        self.meta: dict = {
+            "schema_version": "1.0",
+            "seed_url": seed_url,
+            "template": template,
+            "alphabet": alphabet,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.galleries: dict[str, dict] = {}
+        self.probed_ids: set[str] = set()
+
+    @classmethod
+    def load(cls, path: Path) -> "SiteIndex":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        meta = raw.get("meta", {})
+        idx = cls(
+            seed_url=meta.get("seed_url", ""),
+            template=meta.get("template", ""),
+            alphabet=meta.get("alphabet", "base62"),
+        )
+        idx.meta.update(meta)
+        for gid, rec in (raw.get("galleries") or {}).items():
+            idx.galleries[gid] = dict(rec)
+            idx.probed_ids.add(gid)
+        for gid in raw.get("probed_ids") or []:
+            idx.probed_ids.add(str(gid))
+        return idx
+
+    def merge_record(self, record: dict) -> None:
+        gid = str(record["id"])
+        self.probed_ids.add(gid)
+        self.galleries[gid] = dict(record)
+        self.meta["updated_at"] = _utc_now_iso()
+
+    def valid_galleries(self) -> list[dict]:
+        return [
+            self.galleries[gid]
+            for gid in sorted(self.galleries)
+            if self.galleries[gid].get("classification") == "valid"
+        ]
+
+    def all_asset_urls(self) -> set[str]:
+        urls: set[str] = set()
+        for rec in self.valid_galleries():
+            urls.update(rec.get("images") or [])
+            if not rec.get("images"):
+                urls.update(rec.get("show_links") or [])
+        return urls
+
+    def summary_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {
+            "probed": len(self.probed_ids),
+            "valid": 0,
+            "not_found": 0,
+            "soft_404": 0,
+            "empty": 0,
+            "rate_limited": 0,
+            "error": 0,
+            "total_assets": len(self.all_asset_urls()),
+        }
+        for rec in self.galleries.values():
+            cls_name = rec.get("classification", "error")
+            if cls_name in counts:
+                counts[cls_name] += 1
+            else:
+                counts["error"] += 1
+        return counts
+
+    def to_dict(self) -> dict:
+        return {
+            "meta": {**self.meta, "counts": self.summary_counts()},
+            "probed_ids": sorted(self.probed_ids),
+            "galleries": {k: self.galleries[k] for k in sorted(self.galleries)},
+        }
+
+    def save_json(self, path: Path) -> None:
+        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        _atomic_write_text(path, payload)
+
+    def render_markdown(self) -> str:
+        counts = self.summary_counts()
+        lines = [
+            "# Site Index / Gallery Map",
+            "",
+            f"- **Seed URL:** `{self.meta.get('seed_url', '')}`",
+            f"- **Template:** `{self.meta.get('template', '')}`",
+            f"- **Alphabet:** `{self.meta.get('alphabet', 'base62')}`",
+            f"- **Updated:** `{self.meta.get('updated_at', '')}`",
+            (
+                f"- **Counts:** {counts['probed']} probed · {counts['valid']} valid · "
+                f"{counts['not_found']} not found · {counts['soft_404']} soft-404 · "
+                f"{counts['empty']} empty · {counts['error'] + counts['rate_limited']} errors · "
+                f"{counts['total_assets']} unique assets"
+            ),
+            "",
+            "## Valid Galleries",
+            "",
+        ]
+        valid = self.valid_galleries()
+        if not valid:
+            lines.append("_No valid galleries discovered yet._")
+        else:
+            lines.append("| ID | Title | Items | Pages | URL |")
+            lines.append("| --- | --- | ---: | ---: | --- |")
+            for rec in valid:
+                safe_title = (rec.get("title") or "(untitled)").replace("|", "\\|")
+                lines.append(
+                    f"| `{rec['id']}` | {safe_title} | {rec.get('item_count', 0)} | "
+                    f"{rec.get('pages_crawled', 1)} | {rec.get('url', '')} |"
+                )
+            lines.append("")
+            lines.append("## Gallery Tree")
+            lines.append("")
+            for rec in valid:
+                lines.append(f"- **{rec['id']}** — {rec.get('title') or '(untitled)'} ({rec.get('url', '')})")
+                for img in (rec.get("images") or [])[:10]:
+                    lines.append(f"  - `{img}`")
+                extra = len(rec.get("images") or []) - 10
+                if extra > 0:
+                    lines.append(f"  - _... and {extra} more asset(s)_")
+        return "\n".join(lines) + "\n"
+
+    def save_markdown(self, path: Path) -> None:
+        _atomic_write_text(path, self.render_markdown())
+
+
 # --- Intelligent Multi-Token URL Sanitization, Analysis & Formatting ---
 def sanitize_input_url(raw_url: str) -> str:
     """Clean a user-supplied URL string (stripping quotes, brackets, and adding https://)."""
@@ -222,19 +755,7 @@ def _is_hex_hash_token(token: str) -> bool:
 
 
 def analyze_url_tokens(raw_url: str) -> list[dict]:
-    """Extract and classify all candidate sequence tokens in `raw_url`.
-
-    For complex CDN/Pixieset URLs such as:
-      `https://images-pw.pixieset.com/site/B8vK3b/PVny4z/SOF_3381-021-d369bc98-2500.jpg`
-    accurately:
-      - Excludes directory site/collection IDs (`B8vK3b`, `PVny4z`)
-      - Excludes hexadecimal content hashes (`d369bc98`, `b8d3c251`)
-      - Excludes trailing resolution suffixes (`2500`, `1500`) when preceded by a hash
-        or another sequence token
-      - Extracts both the zero-padded sequence counter (`021` -> `SOF_3381-{}-d369bc98-2500.jpg`,
-        `value=21`, `pad=3`, `is_zero_padded=True`) and the primary camera/file counter
-        (`3381` -> `SOF_{}-021-d369bc98-2500.jpg`, `value=3381`, `pad=0`, `width=4`).
-    """
+    """Extract and classify all candidate sequence tokens in `raw_url`."""
     url = sanitize_input_url(raw_url)
     if "{}" in url:
         return [{
@@ -383,7 +904,7 @@ def format_url_for_scraping(
     max_val: int | None = None,
     pad: int | None = None,
 ) -> dict:
-    """Inspect and format any user-supplied URL for either `--brute` or `--scrape` execution."""
+    """Inspect and format any user-supplied URL for `--brute`, `--scrape`, or `--index` execution."""
     clean_url = sanitize_input_url(raw_url)
     concrete_url = clean_url.replace("{}", "1") if "{}" in clean_url else clean_url
     is_asset = bool(_DIRECT_ASSET_EXT_RE.search(concrete_url))
@@ -391,20 +912,25 @@ def format_url_for_scraping(
     tpl, det_val, det_pad = infer_brute_template(
         clean_url, min_val=min_val, max_val=max_val, pad=pad
     )
+    gallery_tpl, gallery_seed = extract_gallery_template(clean_url)
 
     slash_idx = concrete_url.rfind("/")
     parent_url = concrete_url[: slash_idx + 1] if slash_idx > 8 else concrete_url
 
-    if mode in ("brute", "scrape"):
+    if mode in ("brute", "scrape", "index"):
         rec_mode = mode
     elif "{}" in clean_url or (is_asset and bool(candidates)):
         rec_mode = "brute"
+    elif _PIXHOST_GALLERY_PATH_RE.search(urlparse(concrete_url).path):
+        rec_mode = "index"
     else:
         rec_mode = "scrape"
 
     return {
         "clean_url": concrete_url,
         "brute_template": tpl,
+        "gallery_template": gallery_tpl,
+        "gallery_seed_id": gallery_seed,
         "detected_value": det_val,
         "detected_pad": det_pad,
         "all_candidates": candidates,
@@ -416,7 +942,7 @@ def format_url_for_scraping(
 
 # --- Core Engine ---
 class AkashaEnumerator:
-    def __init__(self, headers):
+    def __init__(self, headers, timeout: float = 15.0):
         self.headers_dict = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -436,8 +962,10 @@ class AkashaEnumerator:
                 self.headers_dict[k.strip()] = v.strip()
 
         self._has_custom_referer = any(k.lower() == "referer" for k in self.headers_dict)
+        self.timeout = float(timeout)
         self.client = None
-        self.found_urls = set()
+        self.found_urls: set[str] = set()
+        self.site_index: SiteIndex | None = None
 
     async def __aenter__(self):
         if httpx is not None:
@@ -446,7 +974,7 @@ class AkashaEnumerator:
                 self.client = httpx.AsyncClient(
                     headers=self.headers_dict,
                     limits=limits,
-                    timeout=15.0,
+                    timeout=self.timeout,
                     follow_redirects=True,
                     http2=True,
                 )
@@ -454,12 +982,12 @@ class AkashaEnumerator:
                 self.client = httpx.AsyncClient(
                     headers=self.headers_dict,
                     limits=limits,
-                    timeout=15.0,
+                    timeout=self.timeout,
                     follow_redirects=True,
                     http2=False,
                 )
         else:
-            self.client = _StdlibAsyncClient(headers=self.headers_dict, timeout=15.0)
+            self.client = _StdlibAsyncClient(headers=self.headers_dict, timeout=self.timeout)
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -498,6 +1026,43 @@ class AkashaEnumerator:
                 return resp.status_code
         except _HTTP_REQUEST_ERRORS:
             return None
+
+    async def _fetch_with_retry(
+        self,
+        url: str,
+        *,
+        max_retries: int = 3,
+        base_delay: float = 0.5,
+        referer: str | None = None,
+    ):
+        """Fetch a full page with Retry-After and exponential backoff on 429/503/transport faults."""
+        if not self.client:
+            return None
+        extra_headers: dict[str, str] = {}
+        if referer and not self._has_custom_referer:
+            extra_headers["Referer"] = referer
+
+        last_resp = None
+        for attempt in range(max_retries + 1):
+            try:
+                resp = await self.client.get(url, headers=extra_headers or None)
+                last_resp = resp
+                if resp.status_code in (429, 502, 503, 504) and attempt < max_retries:
+                    retry_after_raw = _get_header_ci(resp.headers, "Retry-After", "")
+                    wait_s = base_delay * (2 ** attempt)
+                    if retry_after_raw.isdigit():
+                        wait_s = min(float(retry_after_raw), 30.0)
+                    wait_s += random.uniform(0.0, min(0.25, base_delay))
+                    await asyncio.sleep(wait_s)
+                    continue
+                return resp
+            except _HTTP_REQUEST_ERRORS:
+                if attempt < max_retries:
+                    wait_s = base_delay * (2 ** attempt) + random.uniform(0.0, min(0.25, base_delay))
+                    await asyncio.sleep(wait_s)
+                    continue
+                return None
+        return last_resp
 
     async def _brute_worker(
         self, url_pattern: str, unpadded_url: str, sem: asyncio.Semaphore
@@ -622,7 +1187,7 @@ class AkashaEnumerator:
             resp = await self.client.get(clean_url)
             resp.raise_for_status()
 
-            content_type = str(resp.headers.get("Content-Type", "") or resp.headers.get("content-type", "")).lower()
+            content_type = _get_header_ci(resp.headers, "Content-Type").lower()
             if content_type.startswith("image/"):
                 self.found_urls.add(clean_url)
                 print(f"{GREEN}[+] EXTRACTED (Direct Image):{RESET} {clean_url}")
@@ -634,6 +1199,229 @@ class AkashaEnumerator:
 
         except Exception as e:
             print(f"{RED}[!] Extraction Failed: {e}{RESET}")
+
+    async def _crawl_single_gallery(
+        self,
+        gid: str,
+        gallery_url: str,
+        *,
+        max_pages: int = 5,
+        max_retries: int = 3,
+        retry_delay: float = 0.5,
+        delay: float = 0.0,
+    ) -> dict:
+        """Crawl one gallery (plus bounded pagination) and return a normalized gallery record."""
+        parsed_origin = urlparse(gallery_url)
+        origin_ref = f"{parsed_origin.scheme}://{parsed_origin.netloc}/"
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        resp = await self._fetch_with_retry(
+            gallery_url,
+            max_retries=max_retries,
+            base_delay=retry_delay,
+            referer=origin_ref,
+        )
+        if resp is None:
+            return {
+                "id": gid,
+                "url": gallery_url,
+                "final_url": gallery_url,
+                "status_code": None,
+                "classification": "error",
+                "reason": "transport_error",
+                "title": "",
+                "pages_crawled": 0,
+                "item_count": 0,
+                "images": [],
+                "thumbnails": [],
+                "show_links": [],
+                "child_galleries": [],
+                "content_sha256": "",
+                "probed_at": _utc_now_iso(),
+            }
+
+        final_url = str(resp.url)
+        html_text = resp.text or ""
+        parsed = parse_gallery_page(final_url, html_text)
+        classification, reason = classify_gallery_response(
+            final_url, resp.status_code, html_text, parsed
+        )
+
+        images = set(parsed["images"])
+        thumbnails = set(parsed["thumbnails"])
+        show_links = set(parsed["show_links"])
+        child_galleries = set(parsed["child_galleries"])
+        pages_crawled = 1
+        visited_pages = {final_url.rstrip("/")}
+        next_url = parsed.get("next_page_url")
+
+        while classification == "valid" and next_url and pages_crawled < max_pages:
+            norm_next = next_url.rstrip("/")
+            if norm_next in visited_pages:
+                break
+            visited_pages.add(norm_next)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            page_resp = await self._fetch_with_retry(
+                next_url,
+                max_retries=max_retries,
+                base_delay=retry_delay,
+                referer=final_url,
+            )
+            if page_resp is None or page_resp.status_code >= 400:
+                break
+            page_parsed = parse_gallery_page(str(page_resp.url), page_resp.text or "")
+            images.update(page_parsed["images"])
+            thumbnails.update(page_parsed["thumbnails"])
+            show_links.update(page_parsed["show_links"])
+            child_galleries.update(page_parsed["child_galleries"])
+            pages_crawled += 1
+            next_url = page_parsed.get("next_page_url")
+
+        item_count = len(images) if images else len(show_links)
+        return {
+            "id": gid,
+            "url": gallery_url,
+            "final_url": final_url,
+            "status_code": resp.status_code,
+            "classification": classification,
+            "reason": reason,
+            "title": parsed.get("title", ""),
+            "pages_crawled": pages_crawled,
+            "item_count": item_count,
+            "images": sorted(images),
+            "thumbnails": sorted(thumbnails),
+            "show_links": sorted(show_links),
+            "child_galleries": sorted(child_galleries),
+            "content_sha256": hashlib.sha256(html_text.encode("utf-8", errors="replace")).hexdigest(),
+            "probed_at": _utc_now_iso(),
+        }
+
+    async def run_index(
+        self,
+        target_url: str,
+        *,
+        alphabet: str = "base62",
+        steps: int = 0,
+        radius: int = 0,
+        end_id: str | None = None,
+        explicit_ids: list[str] | None = None,
+        pattern: str | None = None,
+        concurrency: int = 10,
+        delay: float = 0.0,
+        max_pages: int = 5,
+        max_ids: int = 10000,
+        max_retries: int = 3,
+        retry_delay: float = 0.5,
+        follow_galleries: bool = False,
+        index_out: str | None = None,
+        map_out: str | None = None,
+        resume: bool = False,
+        checkpoint_every: int = 25,
+    ) -> SiteIndex:
+        """Crawl alphanumeric/Base62 gallery identifiers and construct a persistent SiteIndex."""
+        template, seed_id = extract_gallery_template(target_url)
+        ids_to_probe = generate_identifier_sequence(
+            seed_id,
+            alphabet_spec=alphabet,
+            steps=steps,
+            radius=radius,
+            end_id=end_id,
+            explicit_ids=explicit_ids,
+            pattern=pattern,
+            max_ids=max_ids,
+        )
+        if not ids_to_probe:
+            raise ValueError(
+                "No gallery identifiers resolved. Provide a seed URL with an ID, --ids, --ids-file, or --pattern."
+            )
+
+        index_path = Path(index_out) if index_out else None
+        if resume and index_path and index_path.is_file():
+            site_index = SiteIndex.load(index_path)
+            site_index.meta["template"] = template
+            site_index.meta["alphabet"] = alphabet
+        else:
+            site_index = SiteIndex(seed_url=sanitize_input_url(target_url), template=template, alphabet=alphabet)
+
+        pending = [gid for gid in ids_to_probe if gid not in site_index.probed_ids]
+        print(
+            f"\n{CYAN}[Ψ] Initiating Gallery Site-Index Crawl "
+            f"(Total IDs: {len(ids_to_probe)}, Pending: {len(pending)}, Alphabet: {alphabet}, Concurrency: {concurrency}){RESET}"
+        )
+        print(f"{CYAN}[Ψ] Template: {template}{RESET}")
+
+        if pending:
+            await self._pre_flight(template.replace("{}", pending[0]))
+
+        sem = asyncio.Semaphore(max(1, int(concurrency)))
+        lock = asyncio.Lock()
+        completed_since_checkpoint = 0
+        discovered_queue: list[tuple[str, str]] = []
+        queued_ids = set(ids_to_probe) | set(site_index.probed_ids)
+
+        async def worker(gid: str, gurl: str) -> None:
+            nonlocal completed_since_checkpoint
+            async with sem:
+                record = await self._crawl_single_gallery(
+                    gid,
+                    gurl,
+                    max_pages=max_pages,
+                    max_retries=max_retries,
+                    retry_delay=retry_delay,
+                    delay=delay,
+                )
+            async with lock:
+                site_index.merge_record(record)
+                cls_name = record["classification"]
+                if cls_name == "valid":
+                    print(
+                        f"{GREEN}[+] GALLERY:{RESET} {gid} ({record['item_count']} items, "
+                        f"{record['pages_crawled']}p) — {record['title'] or record['url']}"
+                    )
+                    self.found_urls.add(record["url"])
+                    self.found_urls.update(record["images"])
+                    if follow_galleries:
+                        for child_url in record["child_galleries"]:
+                            m = _PIXHOST_GALLERY_PATH_RE.search(urlparse(child_url).path)
+                            if m:
+                                cid = m.group(1)
+                                if cid not in queued_ids and len(queued_ids) < max_ids:
+                                    queued_ids.add(cid)
+                                    discovered_queue.append((cid, child_url))
+                elif cls_name in ("not_found", "soft_404", "empty"):
+                    print(f"{YELLOW}[-] MISS ({cls_name}:{record['reason']}):{RESET} {gurl}")
+                else:
+                    print(f"{RED}[!] ERR ({cls_name}:{record['reason']}):{RESET} {gurl}")
+
+                completed_since_checkpoint += 1
+                if index_path and checkpoint_every > 0 and completed_since_checkpoint >= checkpoint_every:
+                    site_index.save_json(index_path)
+                    completed_since_checkpoint = 0
+
+        wave: list[tuple[str, str]] = [(gid, template.replace("{}", gid)) for gid in pending]
+        while wave:
+            tasks = [asyncio.create_task(worker(gid, gurl)) for gid, gurl in wave]
+            await asyncio.gather(*tasks)
+            wave = list(discovered_queue)
+            discovered_queue.clear()
+
+        if index_path:
+            site_index.save_json(index_path)
+            print(f"{GREEN}[+] Site Index JSON saved:{RESET} {index_path}")
+        if map_out:
+            map_path = Path(map_out)
+            site_index.save_markdown(map_path)
+            print(f"{GREEN}[+] Site Map Markdown saved:{RESET} {map_path}")
+
+        self.site_index = site_index
+        counts = site_index.summary_counts()
+        print(
+            f"{CYAN}[Ψ] Crawl Complete: {counts['valid']}/{counts['probed']} valid galleries, "
+            f"{counts['total_assets']} unique assets.{RESET}"
+        )
+        return site_index
 
 
 # --- Subsystem Integrations ---
@@ -650,9 +1438,10 @@ class AkashaIntegrator:
     def store_idempotent(urls, filename: str):
         if not urls:
             return
-        existing = set()
-        if os.path.exists(filename):
-            with open(filename, "r", encoding="utf-8") as f:
+        target_path = Path(filename)
+        existing: set[str] = set()
+        if target_path.is_file():
+            with target_path.open("r", encoding="utf-8") as f:
                 existing = {line.strip() for line in f if line.strip()}
 
         new_urls = set(urls) - existing
@@ -660,13 +1449,8 @@ class AkashaIntegrator:
             print(f"{YELLOW}[*] Storage: Zero new URLs to append.{RESET}")
             return
 
-        parent_dir = os.path.dirname(os.path.abspath(filename))
-        if parent_dir and not os.path.exists(parent_dir):
-            os.makedirs(parent_dir, exist_ok=True)
-
-        with open(filename, "a", encoding="utf-8") as f:
-            for u in sorted(new_urls):
-                f.write(f"{u}\n")
+        merged = sorted(existing | new_urls)
+        _atomic_write_text(target_path, "\n".join(merged) + "\n")
         print(
             f"{GREEN}[+] Storage Complete: Appended {len(new_urls)} assets to {filename}{RESET}"
         )
@@ -706,7 +1490,28 @@ class AkashaIntegrator:
 # --- Async Orchestrator ---
 async def execute_sequence(engine_kwargs, args_obj):
     async with AkashaEnumerator(**engine_kwargs) as engine:
-        if args_obj.get("brute"):
+        if args_obj.get("index"):
+            await engine.run_index(
+                args_obj["url"],
+                alphabet=args_obj.get("alphabet", "base62"),
+                steps=args_obj.get("steps", 0),
+                radius=args_obj.get("radius", 0),
+                end_id=args_obj.get("end_id"),
+                explicit_ids=args_obj.get("explicit_ids"),
+                pattern=args_obj.get("pattern"),
+                concurrency=args_obj.get("concurrency", 10),
+                delay=args_obj.get("delay", 0.0),
+                max_pages=args_obj.get("max_pages", 5),
+                max_ids=args_obj.get("max_ids", 10000),
+                max_retries=args_obj.get("max_retries", 3),
+                retry_delay=args_obj.get("retry_delay", 0.5),
+                follow_galleries=args_obj.get("follow_galleries", False),
+                index_out=args_obj.get("index_out"),
+                map_out=args_obj.get("map_out"),
+                resume=args_obj.get("resume", False),
+                checkpoint_every=args_obj.get("checkpoint_every", 25),
+            )
+        elif args_obj.get("brute"):
             await engine.run_brute(
                 args_obj["url"],
                 args_obj["min_val"],
@@ -740,14 +1545,15 @@ def interactive_menu(initial_url: str | None = None):
         raw_target = initial_url
     else:
         raw_target = ask(
-            f"{BOLD}Enter Target URL (e.g., https://example.com/img_{{}}.jpg): {RESET}",
+            f"{BOLD}Enter Target URL (e.g., https://pixhost.to/gallery/LpsJ7): {RESET}",
             "https://www.example.com",
         )
 
     info = format_url_for_scraping(raw_target)
     target = info["clean_url"] if "{}" not in raw_target else sanitize_input_url(raw_target)
     candidates = info["all_candidates"]
-    default_choice = "2" if info["recommended_mode"] == "brute" else "1"
+    mode_map = {"scrape": "1", "brute": "2", "index": "3"}
+    default_choice = mode_map.get(info["recommended_mode"], "1")
 
     if candidates:
         print(f"{CYAN}[Ψ] Detected URL sequence pattern:{RESET} {info['brute_template']}")
@@ -756,19 +1562,29 @@ def interactive_menu(initial_url: str | None = None):
                 print(
                     f"    Slot {idx}: token='{cand['token']}' (val={cand['value']}, pad={cand['pad']}) -> {cand['template']}"
                 )
+    if info["gallery_seed_id"]:
+        print(f"{CYAN}[Ψ] Detected Gallery Seed ID:{RESET} {info['gallery_seed_id']} -> {info['gallery_template']}")
 
     print(f"\n{BOLD}Select Operational Mode:{RESET}")
     print(f"  {GREEN}1){RESET} Recursive DOM Extraction (Scrape)")
-    print(f"  {GREEN}2){RESET} Sequence Brute-Force (Zero-padded enumeration)")
+    print(f"  {GREEN}2){RESET} Sequence Brute-Force (Zero-padded numeric enumeration)")
+    print(f"  {GREEN}3){RESET} Gallery Site-Index Crawl (Alphanumeric / Base62 / Pattern map)")
 
-    mode_choice = ask(f"Choice [1/2, default: {default_choice}]: ", default_choice)
+    mode_choice = ask(f"Choice [1/2/3, default: {default_choice}]: ", default_choice)
 
     is_brute = mode_choice == "2"
+    is_index = mode_choice == "3"
     default_min = 1 if info["detected_pad"] > 0 else (info["detected_value"] or 1)
     default_max = (default_min + 99) if default_min > 1 else 100
     default_pad = info["detected_pad"]
 
     min_val, max_val, pad = default_min, default_max, default_pad
+    alphabet = "base62"
+    steps = 10
+    end_id = None
+    pattern = None
+    index_out = None
+    map_out = None
 
     if is_brute:
         try:
@@ -784,16 +1600,47 @@ def interactive_menu(initial_url: str | None = None):
         )
         if pad == 0 and resolved_pad > 0:
             pad = resolved_pad
+    elif is_index:
+        alphabet = ask("Alphabet [base62/base36/hex/custom, default: base62]: ", "base62")
+        pattern = ask("Optional bracket pattern (e.g., Lps[J-K][0-9], blank to step from seed): ", "") or None
+        if not pattern:
+            end_id = ask("Optional end ID (e.g., LpsK2, blank to use forward steps): ", "") or None
+            if not end_id:
+                try:
+                    steps = int(ask("Forward steps from seed [default: 10]: ", "10"))
+                except ValueError:
+                    print(f"{RED}[!] Invalid integer input. Aborting.{RESET}")
+                    sys.exit(1)
+        index_out = ask("JSON index output path [default: site-index.json]: ", "site-index.json")
+        map_out = ask("Markdown map output path [default: site-map.md]: ", "site-map.md")
 
     print(f"\n{MAGENTA}[*] Launching Engine...{RESET}")
 
     return {
         "url": target,
         "brute": is_brute,
-        "scrape": not is_brute,
+        "scrape": not is_brute and not is_index,
+        "index": is_index,
         "min_val": min_val,
         "max_val": max_val,
         "pad": pad,
+        "alphabet": alphabet,
+        "steps": steps,
+        "radius": 0,
+        "end_id": end_id,
+        "explicit_ids": None,
+        "pattern": pattern,
+        "concurrency": 10,
+        "delay": 0.0,
+        "max_pages": 5,
+        "max_ids": 10000,
+        "max_retries": 3,
+        "retry_delay": 0.5,
+        "follow_galleries": False,
+        "index_out": index_out,
+        "map_out": map_out,
+        "resume": True,
+        "checkpoint_every": 25,
         "store": None,
         "download": False,
         "browser": False,
@@ -825,6 +1672,21 @@ def _run_benchmark_workload(iterations: int) -> None:
     print(f"SCRAPER_BENCH_OK iterations={iterations} total={total} template={last_tpl}")
 
 
+def _load_ids_from_args(ids_csv: str | None, ids_file: str | None) -> list[str]:
+    result: list[str] = []
+    if ids_csv:
+        result.extend(tok.strip() for tok in ids_csv.split(",") if tok.strip())
+    if ids_file:
+        p = Path(ids_file)
+        if not p.is_file():
+            raise FileNotFoundError(f"--ids-file not found: {ids_file}")
+        for line in p.read_text(encoding="utf-8").splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("#"):
+                result.append(cleaned)
+    return result
+
+
 # --- Primary CLI Invocation ---
 def main(argv=None):
     effective_argv = sys.argv[1:] if argv is None else argv
@@ -834,21 +1696,24 @@ def main(argv=None):
 
     epilog_text = f"""
 {BOLD}EXAMPLES:{RESET}
-  {CYAN}1. Direct Single-URL Auto-Format & Enumeration:{RESET}
-     python3 scraper.py -u "https://images-pw.pixieset.com/site/B8vK3b/PVny4z/SOF_3381-021-d369bc98-2500.jpg"
-     
-  {CYAN}2. Zero-Padded Sequence Brute Force (001 to 050):{RESET}
+  {CYAN}1. Pixhost Gallery Site-Index Crawl (Range LpsJ7..LpsK2 in Base36/Base62):{RESET}
+     python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --end-id LpsK2 --alphabet base36 --index-out site-index.json --map-out site-map.md
+
+  {CYAN}2. Pattern-Driven Gallery Crawl (e.g., LpsJ7..LpsJ9, LpsK0..LpsK2):{RESET}
+     python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --pattern "Lps[J-K][0-9]" --index-out site-index.json --map-out site-map.md --resume
+
+  {CYAN}3. Zero-Padded Sequence Brute Force (001 to 050):{RESET}
      python3 scraper.py --brute -u "https://target.com/img_{{}}.jpg" --min 1 --max 50 --pad 3 --store valid.txt
-     
-  {CYAN}3. Stealth Extraction with Custom WAF/Auth Headers:{RESET}
+
+  {CYAN}4. Stealth Extraction with Custom WAF/Auth Headers:{RESET}
      python3 scraper.py --scrape -u https://target.com -A "Googlebot/2.1" -H "Authorization: Bearer token123"
-     
-  {CYAN}4. Launch Interactive Console Menu:{RESET}
+
+  {CYAN}5. Launch Interactive Console Menu:{RESET}
      python3 scraper.py --menu
 """
 
     parser = argparse.ArgumentParser(
-        description=f"{MAGENTA}{BOLD}Ψ-4ndr0666 High-Performance Omni-Enumerator (v4.3.0-CERTIFIED){RESET}",
+        description=f"{MAGENTA}{BOLD}Ψ-4ndr0666 High-Performance Omni-Enumerator & Site-Index Crawler (v5.0.0-CERTIFIED){RESET}",
         formatter_class=argparse.RawTextHelpFormatter,
         epilog=epilog_text,
     )
@@ -856,7 +1721,7 @@ def main(argv=None):
     parser.add_argument(
         "positional_url",
         nargs="?",
-        help="Optional positional Target URL (auto-formatted for scraping or brute-force)",
+        help="Optional positional Target URL (auto-formatted for indexing, scraping, or brute-force)",
     )
     parser.add_argument(
         "-m",
@@ -868,28 +1733,53 @@ def main(argv=None):
         "-u",
         "--url",
         type=str,
-        help="Target Base URL (supports {} template or any concrete single URL)",
+        help="Target Base URL (supports {} template, gallery seed URL, or concrete asset URL)",
     )
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
         "--brute",
         action="store_true",
-        help="Enable sequential zero-padding brute force",
+        help="Enable sequential zero-padding numeric brute force",
     )
     mode_group.add_argument(
         "--scrape", action="store_true", help="Enable recursive DOM extraction"
     )
+    mode_group.add_argument(
+        "--index",
+        action="store_true",
+        help="Enable alphanumeric / Base62 gallery crawler & site-index/map builder",
+    )
 
+    parser.add_argument("--min", type=int, default=None, help="Minimum sequence value (Brute mode)")
+    parser.add_argument("--max", type=int, default=None, help="Maximum sequence value (Brute mode)")
+    parser.add_argument("--pad", type=int, default=None, help="Zero-padding width (e.g., 3 for 001)")
+
+    # Gallery / Site-Index options
     parser.add_argument(
-        "--min", type=int, default=None, help="Minimum sequence value (Brute mode)"
+        "--alphabet",
+        type=str,
+        default="base62",
+        help="Identifier alphabet preset (base62, base62-lower, base36, base36-lower, base58, hex, digits) or custom charset",
     )
-    parser.add_argument(
-        "--max", type=int, default=None, help="Maximum sequence value (Brute mode)"
-    )
-    parser.add_argument(
-        "--pad", type=int, default=None, help="Zero-padding width (e.g., 3 for 001)"
-    )
+    parser.add_argument("--steps", type=int, default=0, help="Forward identifier steps from seed ID (--index)")
+    parser.add_argument("--radius", type=int, default=0, help="Symmetric +/- steps around seed ID (--index)")
+    parser.add_argument("--end-id", type=str, default=None, help="Inclusive end identifier for range crawl (--index)")
+    parser.add_argument("--ids", type=str, default=None, help="Comma-separated explicit gallery IDs (--index)")
+    parser.add_argument("--ids-file", type=str, default=None, help="Path to newline-delimited gallery IDs file (--index)")
+    parser.add_argument("--pattern", type=str, default=None, help="Bracketed ID pattern, e.g. 'Lps[J-K][0-9]' (--index)")
+    parser.add_argument("--concurrency", type=int, default=10, help="Concurrent gallery requests (--index, default: 10)")
+    parser.add_argument("--delay", type=float, default=0.0, help="Per-request polite delay in seconds (--index)")
+    parser.add_argument("--max-pages", type=int, default=5, help="Max pagination pages per gallery (--index, default: 5)")
+    parser.add_argument("--max-ids", type=int, default=10000, help="Hard cap on generated IDs (--index, default: 10000)")
+    parser.add_argument("--max-retries", type=int, default=3, help="Retries on 429/503/transport faults (default: 3)")
+    parser.add_argument("--retry-delay", type=float, default=0.5, help="Base backoff delay in seconds (default: 0.5)")
+    parser.add_argument("--timeout", type=float, default=15.0, help="HTTP request timeout in seconds (default: 15.0)")
+    parser.add_argument("--follow-galleries", action="store_true", help="Also crawl same-host gallery links discovered inside valid galleries")
+    parser.add_argument("--index-out", type=str, metavar="FILE", help="Write resumable JSON site index to FILE")
+    parser.add_argument("--map-out", type=str, metavar="FILE", help="Write Markdown site map to FILE")
+    parser.add_argument("--resume", action="store_true", help="Resume from existing --index-out file (skip already-probed IDs)")
+    parser.add_argument("--checkpoint-every", type=int, default=25, help="Checkpoint JSON index every N probed IDs (default: 25)")
 
     parser.add_argument(
         "-H",
@@ -900,31 +1790,16 @@ def main(argv=None):
     )
     parser.add_argument("-A", "--user-agent", help="Override default User-Agent")
 
-    parser.add_argument(
-        "--browser", action="store_true", help="Open discovered assets in browser"
-    )
-    parser.add_argument(
-        "--store",
-        type=str,
-        metavar="FILE",
-        help="Save discovered assets to file (Idempotent)",
-    )
-    parser.add_argument(
-        "--download",
-        action="store_true",
-        help="Download assets via gallery-dl subsystem",
-    )
-    parser.add_argument(
-        "--benchmark-workload",
-        type=int,
-        default=0,
-        help=argparse.SUPPRESS,
-    )
+    parser.add_argument("--browser", action="store_true", help="Open discovered assets in browser")
+    parser.add_argument("--store", type=str, metavar="FILE", help="Save discovered assets to file (Idempotent)")
+    parser.add_argument("--download", action="store_true", help="Download assets via gallery-dl subsystem")
+    parser.add_argument("--benchmark-workload", type=int, default=0, help=argparse.SUPPRESS)
 
     if len(effective_argv) == 0:
         if sys.stdin.isatty():
             exec_args = interactive_menu()
             custom_headers = []
+            timeout = 15.0
         else:
             parser.print_help()
             sys.exit(1)
@@ -938,6 +1813,7 @@ def main(argv=None):
         custom_headers = list(args.header)
         if args.user_agent:
             custom_headers.append(f"User-Agent: {args.user_agent}")
+        timeout = float(args.timeout)
 
         raw_url = args.url or args.positional_url
         if args.menu:
@@ -949,7 +1825,22 @@ def main(argv=None):
                 )
                 sys.exit(1)
 
-            requested_mode = "brute" if args.brute else ("scrape" if args.scrape else "auto")
+            index_flags_used = any((
+                args.index,
+                args.steps > 0,
+                args.radius > 0,
+                args.end_id is not None,
+                args.ids is not None,
+                args.ids_file is not None,
+                args.pattern is not None,
+                args.index_out is not None,
+                args.map_out is not None,
+            ))
+            requested_mode = (
+                "brute"
+                if args.brute
+                else ("scrape" if args.scrape else ("index" if index_flags_used else "auto"))
+            )
             url_meta = format_url_for_scraping(
                 raw_url,
                 mode=requested_mode,
@@ -957,6 +1848,7 @@ def main(argv=None):
                 max_val=args.max,
                 pad=args.pad,
             )
+            is_index = url_meta["recommended_mode"] == "index"
             is_brute = url_meta["recommended_mode"] == "brute"
             resolved_pad = args.pad if args.pad is not None else int(url_meta["detected_pad"])
             if args.min is not None:
@@ -975,14 +1867,33 @@ def main(argv=None):
                 if is_brute
                 else url_meta["clean_url"]
             )
+            explicit_ids = _load_ids_from_args(args.ids, args.ids_file) if is_index else None
 
             exec_args = {
                 "url": target_url,
                 "brute": is_brute,
-                "scrape": not is_brute,
+                "scrape": not is_brute and not is_index,
+                "index": is_index,
                 "min_val": resolved_min,
                 "max_val": resolved_max,
                 "pad": resolved_pad,
+                "alphabet": args.alphabet,
+                "steps": args.steps,
+                "radius": args.radius,
+                "end_id": args.end_id,
+                "explicit_ids": explicit_ids or None,
+                "pattern": args.pattern,
+                "concurrency": args.concurrency,
+                "delay": args.delay,
+                "max_pages": args.max_pages,
+                "max_ids": args.max_ids,
+                "max_retries": args.max_retries,
+                "retry_delay": args.retry_delay,
+                "follow_galleries": args.follow_galleries,
+                "index_out": args.index_out,
+                "map_out": args.map_out,
+                "resume": args.resume,
+                "checkpoint_every": args.checkpoint_every,
                 "store": args.store,
                 "download": args.download,
                 "browser": args.browser,
@@ -990,7 +1901,7 @@ def main(argv=None):
 
     try:
         found_urls = asyncio.run(
-            execute_sequence({"headers": custom_headers}, exec_args)
+            execute_sequence({"headers": custom_headers, "timeout": timeout}, exec_args)
         )
 
         if found_urls:

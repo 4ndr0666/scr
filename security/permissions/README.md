@@ -1,14 +1,24 @@
-# permctl v8.0.0: Vectorized Arch Linux Permissions, Zstd Snapshot & Mtree Policy Engine
+# permctl v8.0.1: Vectorized Arch Linux Permissions, Zstd Snapshot & Mtree Policy Engine
 
 `permctl` is a strictly POSIX-compliant (`#!/bin/sh`, validated under `/usr/bin/dash` and `bash --posix`), Suckless, vectorized permissions, ACL, snapshot, policy, and disaster-recovery engine for Arch Linux.
 
-Rather than gluing legacy scripts together with slow per-file shell loops, `permctl` v8.0.0 replaces $O(N)$ subprocess fork-storms with **vectorized `find ... -exec stat {} +` streams, in-memory `awk` hash-joins, `xargs -0` batch-grouped mutators, single-process `awk FNR==1 ... nextfile` magic-byte inspection, and multi-threaded Zstandard (`zstd -T0`) index compression**.
+Rather than gluing legacy scripts together with slow per-file shell loops, `permctl` v8.0.1 replaces $O(N)$ subprocess fork-storms with **vectorized `find ... -exec stat {} +` streams, in-memory `awk` hash-joins, `xargs -0` batch-grouped mutators, single-process `awk FNR==1 ... nextfile` magic-byte inspection, and multi-threaded Zstandard (`zstd -T0`) index compression**.
+
+> **Companion Daily Driver:** For lightweight, interactive day-to-day ownership/permission tweaks with instant `getfacl`/`setfacl` rollback, see `perms.sh` (Bash). Use `permctl` for vectorized system-wide audits, Zstd snapshots, `pacman` mtree policy enforcement, and disaster recovery.
+
+## What's New in v8.0.1
+
+* **Symlink-safe transforms:** `apply_path_transform` now uses `find -P ! -type l` and `chown -h` guards to prevent recursive symlink traversal.
+* **Shell-injection hardening:** `audit_pacman_permissions` and `fix_pacman_permissions` pass temp file paths as positional `$1` arguments to `sh -c` instead of interpolating strings.
+* **Real `pacman` repair reinstalls:** Removed `--needed` from `fix-pacman` reinstall paths so `pacman` actually restores drifted permissions instead of skipping up-to-date packages.
+* **Policy & report accuracy:** Fixed Tier 3 `awk` extension regex escaping, `grep -c` empty-match handling under `set -eu` + `pipefail`, portable YAML single-quote escaping, exact-field POSIX `awk` ACL remapping, anchored JSON log slicing, and `INVOKING_HOME` fallback (`${HOME:-/root}`) for cron/systemd environments.
+* **Cleaner `rename-user`:** Removed the redundant full-disk `chown` pass since `usermod -l` and `groupmod -n` preserve numeric UID/GID.
 
 ## Architectural & Algorithmic Design
 
 * **Zero Per-File Shell Loops ($O(1)$ Process Spawns per Batch):**
   * Legacy shell scripts that iterate over `find` output with `while read -r f; do stat "$f"; chmod ... "$f"; done` spawn 2–4 external processes *per file* (600,000+ forks across 200,000 files, taking 10–15 minutes).
-  * `permctl` v8.0.0 uses `apply_vectorized_stream()`: it batches `stat` calls via `xargs -0 -r stat -c '%a|%U:%G|%n'` (~4,000 paths per `execve` invocation), performs an **in-memory `awk` hash-join** against the target policy or snapshot, filters out the 99%+ of paths that already match on disk, and groups the remaining delta by target `(mode)` and `(owner:group)` so `chmod` and `chown` execute once per distinct mode/owner batch rather than once per file.
+  * `permctl` v8.0.1 uses `apply_vectorized_stream()`: it batches `stat` calls via `xargs -0 -r stat -c '%a|%U:%G|%n'` (~4,000 paths per `execve` invocation), performs an **in-memory `awk` hash-join** against the target policy or snapshot, filters out the 99%+ of paths that already match on disk, and groups the remaining delta by target `(mode)` and `(owner:group)` so `chmod` and `chown` execute once per distinct mode/owner batch rather than once per file.
 * **4-Tier Authoritative Init Record (`permctl.idx.zst` & `permissions_policy.tsv`):**
   * **Tier 1 (Pacman Mtree Stream):** Streams `/var/lib/pacman/local/*/mtree` through a single `/set`-aware `awk` state machine to extract the package maintainer's exact factory `mode`, `uid`, and `gid`—ignoring broken live disk modes.
   * **Tier 2 (Canonical Arch Security Overrides):** Enforces hardened defaults on `/etc/shadow` (`0600`), `/etc/gshadow` (`0600`), `/etc/sudoers` (`0440`), `/etc/sudoers.d` (`0750`/`0440`), `/etc/polkit-1/rules.d` (`0750` `root:polkitd`), `/root` (`0700`), `/tmp` (`1777`), `/dev/shm` (`1777`), `utempter` (`2711`), and `sudo`/`su` (`4755`).
@@ -22,7 +32,7 @@ Rather than gluing legacy scripts together with slow per-file shell loops, `perm
 
 ## Consolidation Matrix (All 23 Legacy Scripts Superseded)
 
-| Legacy Script / Directory | `permctl` v8.0.0 Subcommands | Algorithmic & Engineering Upgrade |
+| Legacy Script / Directory | `permctl` v8.0.1 Subcommands | Algorithmic & Engineering Upgrade |
 | :--- | :--- | :--- |
 | `permissionsctl` (v1–v5) & `README.md` | `setup`, `policy-gen`, `policy-audit`, `policy-fix` (`fix`), `setup-cron` | Replaced live-`stat` loop (which recorded broken permissions as policy and took 10+ minutes) with a 1-second streaming `/var/lib/pacman/local/*/mtree` + vectorized `awk` hash-join engine and `zstd -T0` index (`permctl.idx.zst`). |
 | `PermMaster/permmaster` & `perm_snapper/*` | `snapshot` (`backup`), `restore`, `report` | Added `getfacl --skip-base` (skipping files without extended ACLs), `zstd -T0` snapshot compression (`.perms.zst`), right-anchored `awk` parsing for legacy `andro_*-snapshot.txt` files (39,960 lines parsed in `< 1s`), and delta-only batch restoration. |

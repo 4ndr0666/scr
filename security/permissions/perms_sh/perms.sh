@@ -8,7 +8,19 @@
 #  |   __/ \___  >__|  |__|_|  /____  > /\ /____  >___|  /
 #  |__|        \/            \/     \/  \/      \/     \/
 #
-# Version:  4.0.0 -- unified successor of perms.sh (CSoT), perms2.sh and perms3.sh (perms-daily).
+# Version:  4.0.1 -- unified daily-driver successor of perms.sh (CSoT), perms2.sh, and perms3.sh.
+# Changelog (v4.0.1 — semantic & security audit fixes on v4.0.0):
+#   - Fixed: parse_args() now runs before root escalation so -h/--help and -n/--dry-run work
+#     without prompting for sudo.
+#   - Fixed (SECURITY): recursive chmod with pattern="*" now uses `find -P -xdev ! -type l`
+#     instead of `chmod -R`, preventing symlink dereferencing outside the target tree.
+#   - Fixed (SECURITY): default LOG_FILE moved from world-writable /tmp/perms.log to
+#     /var/log/perms.log.
+#   - Fixed: backup_file() and pattern-based chown/chmod now process targets in 500-path chunks
+#     to avoid ARG_MAX limits, and recursive snapshots pass `-P` to getfacl.
+#   - Fixed: display_help() table corrected for 440 (r--r-----) and Arch canonical defaults
+#     (/etc/shadow root:root 0600, /var/www/ http:http 0755).
+#   - Fixed: spin() suppresses ANSI escape output when stdout is not a TTY.
 # Paradigm: Bash Interactive CLI Orchestrator. Mutating host permissions is this tool's purpose,
 #           so isolation is satisfied by snapshot lineage rather than a sandbox: every mutation is
 #           preceded by a getfacl snapshot (base + patch), runs argv-only (no eval) under a hard
@@ -18,18 +30,19 @@
 #           findutils (find), grep, acl (getfacl setfacl), glibc (getent), sudo
 # Optional: pacman (menu 2), zsh (menu 5), fzf and ls (pickers), ncurses (tput, clear)
 # Usage:    perms.sh [-r|-R|--recursive] [-n|--dry-run] [--user=USER] [--group=GROUP] [--no-fzf] [-h|--help] [path]
-# Env:      PERMS_CONFIG   config file          (default /etc/perms_config.cfg)
-#           PERMS_LOG      log file             (default /tmp/perms.log)
-#           PERMS_TIMEOUT  hard timeout, seconds (default 3600)
+# Env:      PERMS_CONFIG        config file           (default /etc/perms_config.cfg)
+#           PERMS_LOG           log file              (default /var/log/perms.log)
+#           PERMS_TIMEOUT       hard timeout, seconds (default 3600)
 #           PERMS_SNAPSHOT_DIR  keep snapshots in this directory instead of discarding them on exit
 
 set -euo pipefail
 
 # ---- // GLOBALS:
-PERMS_VERSION="4.0.0"
+PERMS_VERSION="4.0.1"
 CONFIG_FILE="${PERMS_CONFIG:-/etc/perms_config.cfg}"
-LOG_FILE="${PERMS_LOG:-/tmp/perms.log}"
+LOG_FILE="${PERMS_LOG:-/var/log/perms.log}"
 PERMS_TIMEOUT="${PERMS_TIMEOUT:-3600}"
+BATCH_CHUNK_SIZE=500
 DEFAULT_USER=""
 DEFAULT_GROUP=""
 CLI_USER=""
@@ -151,7 +164,7 @@ load_config() {
         exit 2
     fi
 
-    if [[ -f "$CONFIG_FILE" ]]; then
+    if [[ -r "$CONFIG_FILE" ]]; then
         log "Loading configuration from $CONFIG_FILE"
         while IFS='=' read -r key value || [[ -n "$key" ]]; do
             key="${key//[[:space:]]/}"
@@ -165,6 +178,10 @@ load_config() {
                 *) ;;
             esac
         done < "$CONFIG_FILE"
+    elif [[ "$DRY_RUN" == true && "$(id -u)" -ne 0 ]]; then
+        # Unprivileged dry-run cannot read a 0600 root config; fall back to invoking identity.
+        DEFAULT_USER="$(id -un)"
+        DEFAULT_GROUP="$(id -gn)"
     elif [[ -z "$CLI_USER" || -z "$CLI_GROUP" ]]; then
         echo "Configuration file not found. Running first-time setup."
         prompt_config
@@ -178,8 +195,13 @@ load_config() {
     fi
 
     if [[ ! "$DEFAULT_USER" =~ $name_re || ! "$DEFAULT_GROUP" =~ $name_re ]]; then
-        echo "Invalid or incomplete configuration file. Please reconfigure."
-        prompt_config
+        if [[ "$DRY_RUN" == true && "$(id -u)" -ne 0 ]]; then
+            DEFAULT_USER="$(id -un)"
+            DEFAULT_GROUP="$(id -gn)"
+        else
+            echo "Invalid or incomplete configuration file. Please reconfigure."
+            prompt_config
+        fi
     fi
 }
 
@@ -222,34 +244,41 @@ prompt_config() {
 
 # ---- // BACKUP HANDLING (IDEMPOTENCY):
 # Snapshots owner, group, mode, special bits and ACLs of the given paths (-R: whole subtrees) into
-# the session tree and pushes the snapshot on backup_stack. Metadata is the only thing a permission
-# change can alter, so this restores directories and files alike, which a content copy cannot.
+# the session tree and pushes the snapshot on backup_stack. Processed in bounded chunks so large
+# pattern matches never exceed ARG_MAX.
 backup_file() {
     local -a getfacl_flags=(-n -p)
+    local -a all_paths=()
     local snapshot
+    local -i idx=0
 
     if [[ "${1:-}" == "-R" ]]; then
-        getfacl_flags+=(-R)
+        getfacl_flags+=(-R -P)
         shift
     fi
     if [[ $# -eq 0 ]]; then
         err "backup_file requires at least one path."
         return 1
     fi
+    all_paths=("$@")
 
     SNAPSHOT_SEQ=$(( SNAPSHOT_SEQ + 1 ))
     snapshot="$WORKDIR/snapshot_${SNAPSHOT_SEQ}.acl"
+    : > "$snapshot"
+    : > "$WORKDIR/getfacl.err"
 
-    if ! run_cmd getfacl "${getfacl_flags[@]}" -- "$@" > "$snapshot" 2> "$WORKDIR/getfacl.err"; then
-        log "Backup failed for $*"
-        echo "Error: Failed to snapshot the current permissions of '$1'." >&2
-        cat -- "$WORKDIR/getfacl.err" >&2 || true
-        rm -f -- "$snapshot"
-        return 1
-    fi
+    for (( idx=0; idx<${#all_paths[@]}; idx+=BATCH_CHUNK_SIZE )); do
+        if ! run_cmd getfacl "${getfacl_flags[@]}" -- "${all_paths[@]:idx:BATCH_CHUNK_SIZE}" >> "$snapshot" 2>> "$WORKDIR/getfacl.err"; then
+            log "Backup failed for ${all_paths[0]} (chunk at index $idx)"
+            echo "Error: Failed to snapshot the current permissions of '${all_paths[0]}'." >&2
+            cat -- "$WORKDIR/getfacl.err" >&2 || true
+            rm -f -- "$snapshot"
+            return 1
+        fi
+    done
 
     backup_stack+=("$snapshot")
-    log "Snapshot of '$*' saved as '$snapshot'"
+    log "Snapshot of ${#all_paths[@]} path(s) (first: '${all_paths[0]}') saved as '$snapshot'"
     return 0
 }
 
@@ -398,12 +427,14 @@ display_path_details() {
 # ---- // CHANGE OWNERSHIP AND PERMISSIONS:
 # Changes ownership, permissions or both. pattern "*" targets the path itself (recursively when
 # recursive mode is on); any other glob targets the matching entries inside the directory.
+# Symlinks are never dereferenced by chown or chmod.
 change_ownership_permissions() {
     local target="${1:-$PWD}"
     local pattern="${2:-*}"
     local change_type reply canonical confirm_summary excluded
     local new_mode="ug+rwx"
     local confirm_mode=""
+    local -i idx=0
     local -a tree_flag=() targets=() find_args=() prune_args=()
 
     if [[ "$RECURSIVE_CHANGE" == true ]]; then
@@ -430,7 +461,7 @@ change_ownership_permissions() {
             done
             prune_args=( \( "${prune_args[@]}" -false \) -prune -o )
         fi
-        mapfile -d '' -t targets < <(run_cmd find "$target" -xdev "${find_args[@]}" "${prune_args[@]}" -name "$pattern" ! -type l -print0)
+        mapfile -d '' -t targets < <(run_cmd find -P "$target" -xdev "${find_args[@]}" "${prune_args[@]}" -name "$pattern" ! -type l -print0)
         if [[ ${#targets[@]} -eq 0 ]]; then
             echo "No entries under '$target' match pattern '$pattern'."
             return 0
@@ -498,19 +529,50 @@ change_ownership_permissions() {
     fi
 
     if [[ "$change_type" == 1 || "$change_type" == 3 ]]; then
-        if ! run_mutation chown -h "${tree_flag[@]}" -- "$DEFAULT_USER:$DEFAULT_GROUP" "${targets[@]}"; then
-            err "Failed to change ownership for $target"
-            rollback || true
-            return 1
+        if [[ "$pattern" == "*" ]]; then
+            if ! run_mutation chown -h "${tree_flag[@]}" -- "$DEFAULT_USER:$DEFAULT_GROUP" "$target"; then
+                err "Failed to change ownership for $target"
+                rollback || true
+                return 1
+            fi
+        else
+            for (( idx=0; idx<${#targets[@]}; idx+=BATCH_CHUNK_SIZE )); do
+                if ! run_mutation chown -h -- "$DEFAULT_USER:$DEFAULT_GROUP" "${targets[@]:idx:BATCH_CHUNK_SIZE}"; then
+                    err "Failed to change ownership for $target"
+                    rollback || true
+                    return 1
+                fi
+            done
         fi
         log "Changed ownership for $target to $DEFAULT_USER:$DEFAULT_GROUP"
     fi
 
     if [[ "$change_type" == 2 || "$change_type" == 3 ]]; then
-        if ! run_mutation chmod "${tree_flag[@]}" -- "$new_mode" "${targets[@]}"; then
-            err "Failed to change permissions for $target"
-            rollback || true
-            return 1
+        if [[ "$pattern" == "*" ]]; then
+            if [[ "$RECURSIVE_CHANGE" == true ]]; then
+                if ! run_mutation find -P "$target" -xdev ! -type l -exec chmod -- "$new_mode" {} +; then
+                    err "Failed to change permissions recursively for $target"
+                    rollback || true
+                    return 1
+                fi
+            elif [[ -L "$target" ]]; then
+                echo "Note: skipping chmod on symlink '$target'."
+                log "Skipped chmod on symlink '$target'"
+            else
+                if ! run_mutation chmod -- "$new_mode" "$target"; then
+                    err "Failed to change permissions for $target"
+                    rollback || true
+                    return 1
+                fi
+            fi
+        else
+            for (( idx=0; idx<${#targets[@]}; idx+=BATCH_CHUNK_SIZE )); do
+                if ! run_mutation chmod -- "$new_mode" "${targets[@]:idx:BATCH_CHUNK_SIZE}"; then
+                    err "Failed to change permissions for $target"
+                    rollback || true
+                    return 1
+                fi
+            done
         fi
         log "Changed permissions for $target to $new_mode"
     fi
@@ -570,7 +632,7 @@ get_directory_acl() {
     local -a flags=()
 
     if [[ "$RECURSIVE_CHANGE" == true ]]; then
-        flags=(-R)
+        flags=(-R -P)
         echo "Recursive mode is ON. Displaying ACLs recursively."
     fi
 
@@ -694,7 +756,7 @@ display_help() {
     printf "%-6s %-20s %-50s\n" "755" "rwxr-xr-x" "Owner full; others read/execute"
     printf "%-6s %-20s %-50s\n" "775" "rwxrwxr-x" "Owner & group full; others read/execute"
     printf "%-6s %-20s %-50s\n" "777" "rwxrwxrwx" "All users have full permissions (USE WITH CAUTION!)"
-    printf "%-6s %-20s %-50s\n" "440" "r--r--r--" "Read-only for owner and group"
+    printf "%-6s %-20s %-50s\n" "440" "r--r-----" "Read-only for owner and group"
     printf "%-6s %-20s %-50s\n" "550" "r-xr-x---" "Read/execute for owner and group"
     printf "%-6s %-20s %-50s\n" "750" "rwxr-x---" "Full for owner; read/execute for group"
     printf "%-6s %-20s %-50s\n" "664" "rw-rw-r--" "Read/write for owner and group; read for others"
@@ -711,18 +773,20 @@ display_help() {
     printf "%-6s %-20s %-50s\n" "1xxx" "Sticky Bit" "Only owner/root can delete/modify files within directory (for directories)"
     echo ""
 
-    echo -e "${yellow}DEFAULT PERMISSIONS FOR COMMON SYSTEM FILES AND DIRECTORIES:${reset}"
+    echo -e "${yellow}DEFAULT PERMISSIONS FOR COMMON SYSTEM FILES AND DIRECTORIES (ARCH):${reset}"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "FILE/DIRECTORY" "OWNER" "GROUP" "CHMOD" "DESCRIPTION"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "--------------" "-----" "-----" "-----" "-----------"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/sudoers" "root" "root" "0440" "Sudo privileges config"
+    printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/sudoers.d/" "root" "root" "0750" "Sudoers drop-in directory"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/passwd" "root" "root" "0644" "User account info"
-    printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/shadow" "root" "shadow" "0640" "Secure passwords"
+    printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/shadow" "root" "root" "0600" "Secure passwords"
+    printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/gshadow" "root" "root" "0600" "Secure group passwords"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "/etc/ssh/ssh_config" "root" "root" "0644" "SSH client config"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "~/.ssh/id_rsa" "user" "user" "0600" "Private SSH key"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "~/.ssh/id_rsa.pub" "user" "user" "0644" "Public SSH key"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "~/.gnupg/" "user" "user" "0700" "GnuPG config and keys"
     printf "%-30s %-10s %-10s %-10s %-10s\n" "/usr/bin/" "root" "root" "0755" "Executable binaries"
-    printf "%-30s %-10s %-10s %-10s %-10s\n" "/var/www/" "root" "www-data" "0775" "Web server files"
+    printf "%-30s %-10s %-10s %-10s %-10s\n" "/var/www/" "http" "http" "0755" "Web server files"
     echo ""
 
     echo -e "${yellow}TIPS FOR MANAGING PERMISSIONS:${reset}"
@@ -755,10 +819,10 @@ spin() {
             spinstr=$temp${spinstr%"$temp"}
             sleep "$delay"
         done
+        printf "\e[1;33m[Done]\e[0m\n"
     else
         wait "$pid" 2>/dev/null || true
     fi
-    printf "\e[1;33m[Done]\e[0m\n"
 }
 
 # ---- // ARGUMENT PARSING:
@@ -811,19 +875,24 @@ parse_args() {
 main() {
     local self choice scope pattern new_target key
 
+    # Parse CLI arguments BEFORE escalating so -h/--help and -n/--dry-run never prompt for sudo.
+    parse_args "$@"
+
     # ---- // AUTO-ESCALATE:
-    if [ "$(id -u)" -ne 0 ]; then
-        self=$(realpath -- "${BASH_SOURCE[0]}")
-        echo "This script requires root privileges. Attempting to re-run with sudo..."
-        exec sudo -- "$self" "$@"
+    if [[ "$(id -u)" -ne 0 ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            echo "Note: running non-root in --dry-run mode (no changes will be made)." >&2
+        else
+            self=$(realpath -- "${BASH_SOURCE[0]}")
+            echo "This script requires root privileges. Attempting to re-run with sudo..."
+            exec sudo -- "$self" "$@"
+        fi
     fi
 
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     umask 077
-
-    parse_args "$@"
 
     if ! [[ "$PERMS_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
         err "Invalid PERMS_TIMEOUT '$PERMS_TIMEOUT'; using 3600."

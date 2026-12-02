@@ -2,8 +2,27 @@
 # ==============================================================================
 # File:        permctl.sh (install as /usr/local/bin/permctl)
 # Author:      4ndr0666
-# Version:     8.0.0
+# Version:     8.0.1
 # Paradigm:    Suckless Vectorized POSIX Shell Engine (#!/bin/sh, zero Bashisms)
+# Changelog (v8.0.1 — semantic, security & POSIX-hygiene fixes on v8.0.0):
+#   - Fixed: generate_policy() Tier 3 awk regex literal double-escaped '\.'
+#     (/\\.(sh|...)$/), failing to match script/binary extensions.
+#   - Fixed (SECURITY): apply_path_transform() now uses find -P ! -type l and
+#     chown -h / symlink guards to prevent recursive symlink traversal.
+#   - Fixed (SECURITY): audit_pacman_permissions() and fix_pacman_permissions()
+#     pass output paths as positional $1 args to sh -c instead of interpolating.
+#   - Fixed: fix_pacman_permissions() omits --needed on reinstall strategies so
+#     pacman actually restores drifted file permissions instead of skipping.
+#   - Fixed: generate_policy() grep -c fallback no longer produces "0\n0" on
+#     empty matches under set -eu + pipefail, and YAML export uses portable sq.
+#   - Fixed: restore_snapshot() ACL user remapping uses exact-field awk instead
+#     of GNU sed \b word-boundary interpolation.
+#   - Fixed: generate_json_report() strips the timestamp/[LEVEL] prefix via
+#     anchored sub() instead of fragile index($0, $4).
+#   - Fixed: rename_user_account() removes the redundant full-disk chown no-op
+#     (usermod -l / groupmod -n preserve numeric UID/GID).
+#   - Fixed: INVOKING_HOME now defaults to ${HOME:-/root} so cron/systemd runs
+#     with an unset HOME do not abort under set -u.
 # Architecture:
 #   - Zero per-file shell loops: replaces O(N) shell fork-storms with O(1)-fork
 #     vectorized `find ... -exec stat {} +` streams piped into single-pass `awk`
@@ -23,12 +42,12 @@ set -eu
 # 1. GLOBAL CONFIGURATION & ENVIRONMENT
 # ------------------------------------------------------------------------------
 
-PERMCTL_VERSION="8.0.0"
+PERMCTL_VERSION="8.0.1"
 SCRIPT_NAME="$(basename "$0")"
 readonly PERMCTL_VERSION SCRIPT_NAME
 
 INVOKING_USER="${SUDO_USER:-${USER:-$(id -un 2>/dev/null || echo root)}}"
-INVOKING_HOME="$HOME"
+INVOKING_HOME="${HOME:-/root}"
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && command -v getent >/dev/null 2>&1; then
 	_sudo_h="$(getent passwd "$SUDO_USER" 2>/dev/null | awk -F: '{print $6}' || true)"
 	[ -n "$_sudo_h" ] && [ -d "$_sudo_h" ] && INVOKING_HOME="$_sudo_h"
@@ -633,15 +652,15 @@ apply_path_transform() {
 		log_msg ACTION "Applying own-it ($TARGET_USER:$TARGET_GROUP + ug+rwx, recursive=$RECURSIVE, pattern=$_pattern) on $_target"
 		if [ "$RECURSIVE" -eq 1 ]; then
 			if [ "$_pattern" = "*" ]; then
-				run_cmd chown -R "$TARGET_USER:$TARGET_GROUP" "$_target"
-				run_cmd chmod -R ug+rwx "$_target"
+				run_cmd find -P "$_target" ! -type l -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
+				run_cmd find -P "$_target" ! -type l -exec chmod ug+rwx {} +
 			else
-				run_cmd find "$_target" -name "$_pattern" -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
-				run_cmd find "$_target" -name "$_pattern" -exec chmod ug+rwx {} +
+				run_cmd find -P "$_target" ! -type l -name "$_pattern" -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
+				run_cmd find -P "$_target" ! -type l -name "$_pattern" -exec chmod ug+rwx {} +
 			fi
 		else
-			run_cmd chown "$TARGET_USER:$TARGET_GROUP" "$_target"
-			run_cmd chmod ug+rwx "$_target"
+			run_cmd chown -h "$TARGET_USER:$TARGET_GROUP" "$_target"
+			[ ! -L "$_target" ] && run_cmd chmod ug+rwx "$_target"
 		fi
 		log_msg OK "own-it completed on $_target"
 		;;
@@ -650,15 +669,15 @@ apply_path_transform() {
 		log_msg ACTION "Applying compaudit lockdown ($TARGET_USER:$TARGET_GROUP + og-w, recursive=$RECURSIVE, pattern=$_pattern) on $_target"
 		if [ "$RECURSIVE" -eq 1 ]; then
 			if [ "$_pattern" = "*" ]; then
-				run_cmd chown -R "$TARGET_USER:$TARGET_GROUP" "$_target"
-				run_cmd chmod -R og-w "$_target"
+				run_cmd find -P "$_target" ! -type l -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
+				run_cmd find -P "$_target" ! -type l -exec chmod og-w {} +
 			else
-				run_cmd find "$_target" -name "$_pattern" -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
-				run_cmd find "$_target" -name "$_pattern" -exec chmod og-w {} +
+				run_cmd find -P "$_target" ! -type l -name "$_pattern" -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
+				run_cmd find -P "$_target" ! -type l -name "$_pattern" -exec chmod og-w {} +
 			fi
 		else
-			run_cmd chown "$TARGET_USER:$TARGET_GROUP" "$_target"
-			run_cmd chmod og-w "$_target"
+			run_cmd chown -h "$TARGET_USER:$TARGET_GROUP" "$_target"
+			[ ! -L "$_target" ] && run_cmd chmod og-w "$_target"
 		fi
 		if command -v zsh >/dev/null 2>&1; then
 			_zsh_insecure="$(zsh -c 'autoload -Uz compaudit && compaudit' 2>/dev/null || true)"
@@ -697,14 +716,14 @@ apply_path_transform() {
 		log_msg ACTION "Applying mode $CHMOD_MODE (recursive=$RECURSIVE, pattern=$_pattern) on $_target"
 		if [ "$RECURSIVE" -eq 1 ] && [ -d "$_target" ]; then
 			if [ "$_pattern" = "*" ]; then
-				run_cmd chmod -R "$CHMOD_MODE" "$_target"
+				run_cmd find -P "$_target" ! -type l -exec chmod "$CHMOD_MODE" {} +
 			else
-				run_cmd find "$_target" -name "$_pattern" -exec chmod "$CHMOD_MODE" {} +
+				run_cmd find -P "$_target" ! -type l -name "$_pattern" -exec chmod "$CHMOD_MODE" {} +
 			fi
 		elif [ -d "$_target" ] && [ "$_pattern" != "*" ]; then
-			run_cmd find "$_target" -maxdepth 1 -name "$_pattern" -exec chmod "$CHMOD_MODE" {} +
+			run_cmd find -P "$_target" -maxdepth 1 ! -type l -name "$_pattern" -exec chmod "$CHMOD_MODE" {} +
 		else
-			run_cmd chmod "$CHMOD_MODE" "$_target"
+			[ ! -L "$_target" ] && run_cmd chmod "$CHMOD_MODE" "$_target"
 		fi
 		log_msg OK "Mode $CHMOD_MODE applied to $_target"
 		;;
@@ -712,9 +731,9 @@ apply_path_transform() {
 	change-owner)
 		log_msg ACTION "Changing ownership to $TARGET_USER:$TARGET_GROUP (recursive=$RECURSIVE) on $_target"
 		if [ "$RECURSIVE" -eq 1 ]; then
-			run_cmd chown -R "$TARGET_USER:$TARGET_GROUP" "$_target"
+			run_cmd find -P "$_target" ! -type l -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
 		else
-			run_cmd chown "$TARGET_USER:$TARGET_GROUP" "$_target"
+			run_cmd chown -h "$TARGET_USER:$TARGET_GROUP" "$_target"
 		fi
 		log_msg OK "Ownership updated on $_target"
 		;;
@@ -723,11 +742,11 @@ apply_path_transform() {
 		[ -z "$CHMOD_MODE" ] && CHMOD_MODE="0755"
 		log_msg ACTION "Changing ownership ($TARGET_USER:$TARGET_GROUP) and mode ($CHMOD_MODE, recursive=$RECURSIVE) on $_target"
 		if [ "$RECURSIVE" -eq 1 ]; then
-			run_cmd chown -R "$TARGET_USER:$TARGET_GROUP" "$_target"
-			run_cmd chmod -R "$CHMOD_MODE" "$_target"
+			run_cmd find -P "$_target" ! -type l -exec chown "$TARGET_USER:$TARGET_GROUP" {} +
+			run_cmd find -P "$_target" ! -type l -exec chmod "$CHMOD_MODE" {} +
 		else
-			run_cmd chown "$TARGET_USER:$TARGET_GROUP" "$_target"
-			run_cmd chmod "$CHMOD_MODE" "$_target"
+			run_cmd chown -h "$TARGET_USER:$TARGET_GROUP" "$_target"
+			[ ! -L "$_target" ] && run_cmd chmod "$CHMOD_MODE" "$_target"
 		fi
 		log_msg OK "Ownership and permissions updated on $_target"
 		;;
@@ -852,7 +871,25 @@ restore_snapshot() {
 				_acl_f="$_src/system_perms.acl"
 				if [ -n "$_old_u" ] && [ -n "$_new_u" ] && [ "$DRY_RUN" -eq 0 ]; then
 					_acl_f="$WORK_DIR/remapped.acl"
-					sed "s/\\b${_old_u}\\b/${_new_u}/g" "$_src/system_perms.acl" >"$_acl_f"
+					awk -v oldu="$_old_u" -v newu="$_new_u" '
+					/^# (owner|group): / {
+						if ($3 == oldu) $3 = newu
+						print; next
+					}
+					{
+						n = split($0, a, ":")
+						if (n >= 3 && (a[1] == "user" || a[1] == "group") && a[2] == oldu) {
+							a[2] = newu
+							out = a[1]; for (i = 2; i <= n; i++) out = out ":" a[i]
+							print out; next
+						}
+						if (n >= 4 && a[1] == "default" && (a[2] == "user" || a[2] == "group") && a[3] == oldu) {
+							a[3] = newu
+							out = a[1]; for (i = 2; i <= n; i++) out = out ":" a[i]
+							print out; next
+						}
+						print
+					}' "$_src/system_perms.acl" >"$_acl_f"
 				fi
 				run_cmd setfacl --restore="$_acl_f" 2>/dev/null || true
 				unset _acl_f
@@ -990,7 +1027,7 @@ audit_pacman_permissions() {
 	fi
 	_audit_out="$WORK_DIR/pacman_audit.txt"
 	run_with_spinner "Auditing installed packages against pacman mtree database (pacman -Qkk)" \
-		sh -c 'pacman -Qkk 2>&1 | grep -E "Permissions differ|UID differs|GID differs|Ownership differs" > "'"$_audit_out"'" || true'
+		sh -c 'pacman -Qkk 2>&1 | grep -E "Permissions differ|UID differs|GID differs|Ownership differs" > "$1" || true' _ "$_audit_out"
 
 	if [ ! -s "$_audit_out" ]; then
 		log_msg OK "All package-managed files match pacman database permissions and ownership."
@@ -1068,9 +1105,9 @@ fix_pacman_permissions() {
 		log_msg ACTION "Reinstalling all native packages (pacman -Qqn)..."
 		if confirm_action "Reinstall every native package on the system?"; then
 			if [ "$DRY_RUN" -eq 1 ]; then
-				log_msg DRY "Would run: pacman -Qqn | pacman -S --noconfirm --needed -"
+				log_msg DRY "Would run: pacman -Qqn | pacman -S --noconfirm -"
 			else
-				pacman -Qqn | pacman -S --noconfirm --needed -
+				pacman -Qqn | pacman -S --noconfirm -
 			fi
 			log_msg OK "All native packages reinstalled."
 		fi
@@ -1080,7 +1117,7 @@ fix_pacman_permissions() {
 
 	_qkk_file="$WORK_DIR/pacman_qkk.txt"
 	run_with_spinner "Scanning package database for permission drift (pacman -Qkk)" \
-		sh -c 'pacman -Qkk 2>&1 | grep -E "Permissions differ|UID differs|GID differs|Ownership differs" > "'"$_qkk_file"'" || true'
+		sh -c 'pacman -Qkk 2>&1 | grep -E "Permissions differ|UID differs|GID differs|Ownership differs" > "$1" || true' _ "$_qkk_file"
 
 	if [ ! -s "$_qkk_file" ]; then
 		log_msg OK "Zero pacman permission/ownership discrepancies detected; nothing to fix."
@@ -1145,7 +1182,7 @@ fix_pacman_permissions() {
 			sort -u "$_pkgs_to_reinstall" | while IFS= read -r _p; do
 				[ -z "$_p" ] && continue
 				log_msg INFO "Reinstalling package '$_p' to restore mtree metadata..."
-				run_cmd pacman -S --noconfirm --needed "$_p" || log_msg WARN "Failed to reinstall $_p"
+				run_cmd pacman -S --noconfirm "$_p" || log_msg WARN "Failed to reinstall $_p"
 			done
 		fi
 		unset _pkgs_to_reinstall _line
@@ -1166,7 +1203,7 @@ fix_pacman_permissions() {
 					run_cmd bsdtar -xpf "$_archive" -C / "${_path#/}" --numeric-owner || log_msg WARN "bsdtar restore failed for $_path"
 					log_msg OK "Restored $_path from $_archive"
 				else
-					run_cmd pacman -S --noconfirm --needed "$_pkg" || true
+					run_cmd pacman -S --noconfirm "$_pkg" || true
 				fi
 			done
 		;;
@@ -1176,7 +1213,7 @@ fix_pacman_permissions() {
 		sed -n 's/^warning: \([^:]*\): .*/\1/p' "$_qkk_file" | sort -u |
 			while IFS= read -r _pkg; do
 				[ -z "$_pkg" ] && continue
-				run_cmd pacman -S --noconfirm --needed "$_pkg" || log_msg WARN "Failed to reinstall $_pkg"
+				run_cmd pacman -S --noconfirm "$_pkg" || log_msg WARN "Failed to reinstall $_pkg"
 			done
 		;;
 
@@ -1427,7 +1464,7 @@ EOF
 					}
 					$0 ~ uh "/\\.ssh/.*\\.pub$" { printf "F|644|%s|%s|%s\n", u, g, $0; next }
 					$0 ~ uh "/\\.(ssh|gnupg)/" { printf "F|600|%s|%s|%s\n", u, g, $0; next }
-					($0 in is_ex) || $0 ~ uh "/(\\.local/bin|bin|\\.screenlayout)/" || $0 ~ /\\.(sh|bash|zsh|py|pl|rb|lua|AppImage|run|bin)$/ {
+					($0 in is_ex) || $0 ~ uh "/(\\.local/bin|bin|\\.screenlayout)/" || $0 ~ /\.(sh|bash|zsh|py|pl|rb|lua|AppImage|run|bin)$/ {
 						printf "F|755|%s|%s|%s\n", u, g, $0; next
 					}
 					{ printf "F|644|%s|%s|%s\n", u, g, $0 }' >>"$_raw_pol"
@@ -1568,21 +1605,22 @@ EOF
 	fi
 
 	# Emit YAML companion policy if --export-yaml is requested or if policy is compact (< 25,000 entries)
-	_pol_cnt="$(grep -cE '^[DF]\|' "$POLICY_FILE" 2>/dev/null || echo 0)"
+	_pol_cnt="$(grep -cE '^[DF]\|' "$POLICY_FILE" 2>/dev/null || true)"
+	: "${_pol_cnt:=0}"
 	if [ "$EXPORT_YAML" -eq 1 ] || [ "$_pol_cnt" -le 25000 ]; then
 		mkdir -p "$(dirname "$YAML_POLICY_FILE")" 2>/dev/null || true
 		{
 			printf 'directories:\n'
-			awk -F'|' '$1=="D" {
+			awk -F'|' -v sq="'" '$1=="D" {
 				p = substr($0, length($1)+length($2)+length($3)+length($4)+5)
-				gsub(/\x27/, "\x27\x27", p)
-				printf "  - path: \x27%s\x27\n    owner: \x27%s\x27\n    group: \x27%s\x27\n    permissions: \x27%s\x27\n", p, $3, $4, $2
+				gsub(sq, sq sq, p)
+				printf "  - path: %s%s%s\n    owner: %s%s%s\n    group: %s%s%s\n    permissions: %s%s%s\n", sq, p, sq, sq, $3, sq, sq, $4, sq, sq, $2, sq
 			}' "$POLICY_FILE"
 			printf 'files:\n'
-			awk -F'|' '$1=="F" {
+			awk -F'|' -v sq="'" '$1=="F" {
 				p = substr($0, length($1)+length($2)+length($3)+length($4)+5)
-				gsub(/\x27/, "\x27\x27", p)
-				printf "  - path: \x27%s\x27\n    owner: \x27%s\x27\n    group: \x27%s\x27\n    permissions: \x27%s\x27\n", p, $3, $4, $2
+				gsub(sq, sq sq, p)
+				printf "  - path: %s%s%s\n    owner: %s%s%s\n    group: %s%s%s\n    permissions: %s%s%s\n", sq, p, sq, sq, $3, sq, sq, $4, sq, sq, $2, sq
 			}' "$POLICY_FILE"
 		} >"$YAML_POLICY_FILE" 2>/dev/null || true
 		chmod 0600 "$YAML_POLICY_FILE" 2>/dev/null || true
@@ -2118,11 +2156,7 @@ rename_user_account() {
 	getent group "$_old" >/dev/null 2>&1 && run_cmd groupmod -n "$_new" "$_old"
 	run_cmd usermod -U "$_new"
 
-	if [ "$DRY_RUN" -eq 0 ]; then
-		find / -xdev -user "$_new" -exec chown -h "$_new" {} + 2>/dev/null || true
-		find / -xdev -group "$_new" -exec chgrp -h "$_new" {} + 2>/dev/null || true
-	fi
-	log_msg OK "Username migrated from '$_old' to '$_new' (backups in $BACKUP_BASE_DIR/auth_$_ts)."
+	log_msg OK "Username migrated from '$_old' to '$_new' (numeric UID/GID preserved; backups in $BACKUP_BASE_DIR/auth_$_ts)."
 	unset _old _new _ts _af
 }
 
@@ -2213,7 +2247,8 @@ generate_json_report() {
 				ts = $1 " " $2
 				lvl = $3
 				gsub(/[\[\]]/, "", lvl)
-				msg = substr($0, index($0, $4))
+				msg = $0
+				sub(/^[^ ]+ +[^ ]+ +\[[^]]+\] +/, "", msg)
 				gsub(/\\/, "\\\\", msg)
 				gsub(/"/, "\\\"", msg)
 				gsub(/\t/, " ", msg)
