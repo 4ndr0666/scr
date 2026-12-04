@@ -16,9 +16,9 @@ console = Console()
 # Import from dorkmaster (adjust filename if needed)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from compare import GalleryEnumerator, DOWNLOADS_DIR, download_with_aria2c
+    from dorkmaster import GalleryEnumerator, DOWNLOADS_DIR, download_with_aria2c
 except ImportError:
-    console.print("[red]Failed to import GalleryEnumerator from compare.py[/red]")
+    console.print("[red]Failed to import GalleryEnumerator from dorkmaster.py[/red]")
     sys.exit(1)
 
 async def run_atscan_dork(dork_query: str, output_file: str = "atscan_hits.txt"):
@@ -37,7 +37,7 @@ async def run_temple(domain: str, cdn_base: str):
     enum = GalleryEnumerator()
     media = await enum.run_full_enumeration(domain, cdn_base, numeric_range=(1000, 6000))
     console.print(f"[bold green]Temple complete — {len(media)} media links saved.[/bold green]")
-    
+
     if media and Prompt.ask("Download all with aria2c now?", choices=["y", "n"], default="y") == "y":
         save_dir = Path("~/Downloads/hybrid_temple").expanduser()
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -49,12 +49,12 @@ async def main():
 
     # === SEED PHASE ===
     seed_url = Prompt.ask("Enter seed URL (or press Enter to skip and use custom dork)", default="")
-    
+
     if seed_url:
         parsed = urlparse(seed_url)
         domain_from_seed = parsed.netloc.replace("www.", "")
         console.print(f"[cyan]Seed domain detected: {domain_from_seed}[/cyan]")
-        
+
         # Smart dork based on seed
         dork = f'site:{domain_from_seed} (imagenes OR multimedia OR assets OR gallery OR fotos) (jpg OR png OR webp OR gif)'
     else:
@@ -64,7 +64,7 @@ async def main():
 
     # === TEMPLE PHASE ===
     console.print("\n[bold]Configure the Temple target (where we will enumerate galleries + brute CDN)[/bold]")
-    
+
     if seed_url:
         suggested_domain = domain_from_seed
         suggested_cdn = f"https://{domain_from_seed}"

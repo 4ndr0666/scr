@@ -1,10 +1,10 @@
-# `scraper.py` — Ψ-4ndr0666 Omni-Enumerator & Site-Index Crawler (`v5.4.0-CERTIFIED`)
+# `scraper.py` — Ψ-4ndr0666 Omni-Enumerator & Site-Index Crawler (`v6.0.0-CERTIFIED`)
 
 High-performance, asynchronous Python 3 CLI and interactive console for:
 
-1. **Gallery / Site-Index Crawling (`--index`):** Enumerating alphanumeric, Base62, Base64url, Base36, Base58, hex, custom-alphabet, explicit-list, or bracket-pattern gallery identifiers (e.g., `https://pixhost.to/gallery/LpsJ7` → `LpsJ8`, `LpsJ9`, `LpsK1`, `LpsK2`) and Goonbox albums (`https://goonbox.cr/a/d3DNEwfG68R`) via API + DOM fallback, with a persistent **TreeWalker (`--walk`)**, **auto-expanding cursor (`--auto-expand`)**, **discovery harvesting (`--discover-from`)**, **48-bit CSPRNG high-entropy guard**, **multi-proxy rotation (`--proxy` / `--proxy-list`)**, **per-request User-Agent rotation (`--random-agent`)**, and **custom soft-404 string filtering (`--no-string`)**.
+1. **Gallery / Site-Index Crawling (`--index`):** Enumerating alphanumeric, Base62, Base64url, Base36, Base58, hex, custom-alphabet, explicit-list, or bracket-pattern gallery identifiers (e.g., `https://pixhost.to/gallery/LpsJ7` -> `LpsJ8`, `LpsJ9`, `LpsK1`, `LpsK2`) and Goonbox albums (`https://goonbox.cr/a/d3DNEwfG68R`) via API + DOM fallback, with a persistent **TreeWalker (`--walk`)**, **auto-expanding cursor (`--auto-expand`)**, **discovery harvesting (`--discover-from`)**, **optional ATSCAN dork/brute delegation (`--atscan-dork`, `--atscan-brute`)**, **optional Scrapy multi-hop spidering (`--scrapy-crawl`)**, 48-bit CSPRNG high-entropy guard, **multi-proxy rotation (`--proxy` / `--proxy-list`)**, **per-request User-Agent rotation (`--random-agent`)**, and **custom soft-404 string filtering (`--no-string`)**.
 
-2. **Standalone Wordlist Generation (`--emit-wordlist`):** Generating deterministic sequences, bracketed patterns, explicit ID lists, and CSPRNG random slug pools to disk atomically without making network requests—ready to feed into `scraper.py --ids-file`, `atscan`, or `ffuf`.
+2. **Standalone Wordlist Generation (`--emit-wordlist`):** Generating deterministic sequences, bracketed patterns, explicit ID lists, and CSPRNG random slug pools to disk atomically without making network requests—ready to feed into `scraper.py --ids-file`, `--atscan-brute`, or `ffuf`.
 
 3. **Sequential Numeric Brute-Force (`--brute`):** Zero-padded numeric asset enumeration with intelligent multi-token URL formatting (isolating sequence counters while ignoring hex hashes and resolution suffixes) and automatic unpadded fallback on `404`/`403`.
 
@@ -14,8 +14,9 @@ High-performance, asynchronous Python 3 CLI and interactive console for:
 
 * [Requirements & Installation](#requirements--installation)
 * [Quick Start & Popular Usage Recipes](#quick-start--popular-usage-recipes)
-* [Persistent TreeWalker (`--walk`) & Auto-Expanding Frontier (`--auto-expand`)](#persistent-treewalker---walk--auto-expanding-frontier---auto-expand)
+* [Persistent TreeWalker (`--walk`) & Auto-Expanding Frontier (`--auto-expand`)](#persistent-treewalker---walk---auto-expanding-frontier---auto-expand)
 * [Goonbox.cr Support (`/a/<slug>` & `/img/<id>`)](#goonboxcr-support-aslug--imgid)
+* [External Integrations (ATSCAN, Scrapy, `gallery-dl`, `aria2c`)](#external-integrations-atscan-scrapy-gallery-dl-aria2c)
 * [Operational Modes & Auto-Detection](#operational-modes--auto-detection)
 * [Complete CLI Reference](#complete-cli-reference)
 * [Identifier Alphabets & Pattern Syntax](#identifier-alphabets--pattern-syntax)
@@ -32,10 +33,12 @@ High-performance, asynchronous Python 3 CLI and interactive console for:
 * **Optional accelerators & integrations:**
   * `httpx[http2,socks]` — enables async HTTP/2 connection pooling and HTTP/HTTPS/SOCKS5 proxy pools (automatically falls back to the built-in `CookieJar`- and `ProxyHandler`-backed `_StdlibAsyncClient` when absent).
   * `beautifulsoup4` + `lxml` — enables DOM/HTML parsing (automatically falls back to `html.parser` or pre-compiled regex extractors when absent).
-  * `gallery-dl` — optional external binary in `PATH` used only when `--download` is requested.
+  * `scrapy` — optional Python package / CLI (`scrapy runspider`) used when `--scrapy-crawl` is enabled.
+  * `gallery-dl` and/or `aria2c` — optional external binaries in `PATH` used when `--download` is requested (`--downloader auto` prefers `gallery-dl` and falls back to `aria2c`).
+  * `atscan` (in `PATH`) or `perl ./ATSCAN/atscan.pl` — optional external scanner used when `--atscan-dork` or `--atscan-brute` is requested.
 
 ```bash
-# Install optional dependencies from requirements.txt
+# Install optional Python dependencies from requirements.txt
 pip install -r requirements.txt
 ```
 
@@ -46,7 +49,7 @@ pip install -r requirements.txt
 Re-run the **exact same command** to automatically probe the next 25 unseen IDs outward from `LpsJ7` (`+/-` alternating cursor persisted in `site-index.json`) while walking any linked galleries — no manual `--radius` or `--steps` bumping needed:
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --walk --auto-expand --batch-size 25 --max-waves 1 \
   --target-type albums --concurrency 4 --delay 0.25 \
   --index-out site-index.json --map-out site-map.md \
@@ -56,7 +59,7 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 Run continuously across multiple waves (e.g., 10 waves of 25 IDs = 250 IDs, stopping early if 50 consecutive IDs are 404/empty):
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --walk --auto-expand --batch-size 25 --max-waves 10 --max-empty-streak 50 \
   --target-type albums --concurrency 4 --delay 0.25 \
   --index-out site-index.json --map-out site-map.md \
@@ -65,40 +68,47 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 
 ### 2. Goonbox.cr Album Extraction & High-Entropy Discovery (`https://goonbox.cr/a/<slug>`)
 
-Uses Goonbox's paginated JSON API (`/api/albums/<slug>/images?page=<N>`) with automatic HTML DOM fallback, 48-bit high-entropy slug protection, proxy rotation, and User-Agent rotation:
+Uses Goonbox's paginated JSON API (`/api/albums/<slug>/images?page=<N>`) with automatic HTML DOM fallback, 48-bit high-entropy slug protection, ATSCAN dork harvesting, proxy rotation, and User-Agent rotation:
 
 ```bash
 # Extract all full-resolution image URLs from a known Goonbox album
-python3 scraper.py --index -u "[https://goonbox.cr/a/d3DNEwfG68R](https://goonbox.cr/a/d3DNEwfG68R)" \
+python3 scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" \
   --target-type images --random-agent --concurrency 4 --delay 0.25 \
   --index-out goonbox-index.json --map-out goonbox-map.md \
   --store goonbox-images.txt --resume
 
-# Harvest unlisted /a/<slug> links from dork dumps, bookmarks, or hub pages and walk them via proxies
-python3 scraper.py --index -u "[https://goonbox.cr/a/d3DNEwfG68R](https://goonbox.cr/a/d3DNEwfG68R)" \
+# Auto-derive ATSCAN dork (site:goonbox.cr/a/) + extract outbound links + walk
+python3 scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" \
+  --atscan-dork auto --atscan-getlinks --walk \
+  --target-type albums --random-agent --concurrency 4 --delay 0.25 \
+  --index-out goonbox-index.json --map-out goonbox-map.md \
+  --store goonbox-albums.txt --resume
+
+# Harvest unlisted /a/<slug> links from dork dumps, bookmarks, or hub pages via proxies
+python3 scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" \
   --discover-from dork_results.html --discover-from bookmarks.txt \
   --walk --random-agent --proxy-list proxies.txt \
   --no-string "album not found" --concurrency 6 --delay 0.35 \
   --index-out goonbox-index.json --map-out goonbox-map.md --resume
 
 # If Cloudflare/WAF challenges automated requests, pass your browser cookies:
-python3 scraper.py --index -u "[https://goonbox.cr/a/d3DNEwfG68R](https://goonbox.cr/a/d3DNEwfG68R)" \
+python3 scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" \
   -H "Cookie: cf_clearance=YOUR_COOKIE_HERE" \
   --target-type images --store goonbox-images.txt --resume
 ```
 
 ### 3. Standalone Candidate Wordlist Emission (`--emit-wordlist`)
 
-Generate candidate slugs to a file without issuing HTTP probes (for feeding into `--ids-file`, `atscan --brute`, or `ffuf`):
+Generate candidate slugs to a file without issuing HTTP probes (for feeding into `--ids-file`, `--atscan-brute`, or `ffuf`):
 
 ```bash
 # Emit 5,000 unique 11-character CSPRNG Base62 slugs
-python3 scraper.py -u "[https://goonbox.cr/a/d3DNEwfG68R](https://goonbox.cr/a/d3DNEwfG68R)" \
+python3 scraper.py -u "https://goonbox.cr/a/d3DNEwfG68R" \
   --sample-random 5000 --alphabet base62 \
   --emit-wordlist slugs.txt
 
 # Emit a deterministic bracket-pattern wordlist
-python3 scraper.py -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py -u "https://pixhost.to/gallery/LpsJ7" \
   --pattern "Lps[J-K][0-9]" \
   --emit-wordlist pixhost_slugs.txt
 ```
@@ -108,7 +118,7 @@ python3 scraper.py -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gal
 Probe 50 Base62 IDs forward from `LpsJ7` at 4 concurrent requests with a `0.3s` polite delay:
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --steps 50 --alphabet base62 \
   --concurrency 4 --delay 0.3 \
   --index-out site-index.json --map-out site-map.md \
@@ -120,7 +130,7 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 Crawl every identifier from `LpsJ7` through `LpsK2` inclusive under Base62:
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --end-id LpsK2 --alphabet base62 \
   --concurrency 6 --delay 0.25 \
   --index-out site-index.json --map-out site-map.md --resume
@@ -131,7 +141,7 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 Probe 20 IDs before and 20 IDs after `LpsJ7` (41 IDs total):
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --radius 20 --alphabet base62 \
   --concurrency 5 --delay 0.2 \
   --index-out site-index.json --map-out site-map.md --resume
@@ -142,7 +152,7 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 Expand `Lps[J-K][0-9]` (`LpsJ0`..`LpsJ9`, `LpsK0`..`LpsK9`) and automatically BFS-walk any same-host `/gallery/<id>` or `/a/<slug>` links found inside valid pages:
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --pattern "Lps[J-K][0-9]" --walk --max-depth 3 \
   --concurrency 6 --delay 0.25 --max-pages 5 \
   --index-out site-index.json --map-out site-map.md --resume
@@ -152,13 +162,13 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 
 ```bash
 # Albums / galleries only (writes only valid gallery URLs to albums.txt; omits image sub-bullets in site-map.md)
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --auto-expand --batch-size 25 --target-type albums \
   --concurrency 4 --delay 0.25 \
   --index-out site-index.json --map-out site-map.md --store albums.txt --resume
 
 # Individual images only (normalizes Pixhost thumbnails to full imgN.pixhost.to/images/... URLs)
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --steps 25 --target-type images \
   --concurrency 4 --delay 0.25 \
   --store images.txt
@@ -168,12 +178,12 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 
 ```bash
 # Inline comma-separated IDs
-python3 scraper.py --index -u "[https://pixhost.to/gallery/](https://pixhost.to/gallery/){}" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/{}" \
   --ids "LpsJ7,LpsJ8,LpsJ9,LpsK1,LpsK2" \
   --concurrency 4 --delay 0.2 --index-out site-index.json --map-out site-map.md
 
 # Newline-delimited IDs file (# comments and blank lines are ignored)
-python3 scraper.py --index -u "[https://pixhost.to/gallery/](https://pixhost.to/gallery/){}" \
+python3 scraper.py --index -u "https://pixhost.to/gallery/{}" \
   --ids-file gallery_ids.txt \
   --concurrency 4 --delay 0.2 --index-out site-index.json --resume
 ```
@@ -182,31 +192,41 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/](https://pixhost.to/
 
 ```bash
 # Explicit template
-python3 scraper.py --brute -u "[https://target.com/img](https://target.com/img)_{}.jpg" \
+python3 scraper.py --brute -u "https://target.com/img_{}.jpg" \
   --min 1 --max 50 --pad 3 --store valid.txt
 
 # Single concrete Pixieset/CDN URL (automatically isolates `021` with pad=3, ignoring hex hash `d369bc98` and width `2500`)
-python3 scraper.py -u "[https://images-pw.pixieset.com/site/B8vK3b/PVny4z/SOF_3381-021-d369bc98-2500.jpg](https://images-pw.pixieset.com/site/B8vK3b/PVny4z/SOF_3381-021-d369bc98-2500.jpg)" \
+python3 scraper.py -u "https://images-pw.pixieset.com/site/B8vK3b/PVny4z/SOF_3381-021-d369bc98-2500.jpg" \
   --min 1 --max 100 --store pixieset.txt
 ```
 
-### 11. Recursive DOM Scrape (`--scrape`) with Custom Headers, Proxy & Filtering
+### 11. Recursive DOM Scrape (`--scrape`) & Scrapy Pre-Crawl (`--scrapy-crawl`)
 
 ```bash
-python3 scraper.py --scrape -u "[https://target.com/hub](https://target.com/hub)" \
+python3 scraper.py --scrape -u "https://target.com/hub" \
   --target-type albums \
-  --random-agent --proxy [http://127.0.0.1:8080](http://127.0.0.1:8080) \
+  --random-agent --proxy http://127.0.0.1:8080 \
   -H "Authorization: Bearer token123" \
-  -H "Referer: [https://target.com/](https://target.com/)" \
+  -H "Referer: https://target.com/" \
   --store hub_albums.txt
+
+# Ephemeral Scrapy spider pre-crawl feeding into SiteIndex
+python3 scraper.py --index -u "https://target.com/hub" \
+  --scrapy-crawl --scrapy-depth 2 --walk \
+  --index-out site-index.json --map-out site-map.md
 ```
 
-### 12. Bulk Download via `gallery-dl` or Open in Browser (`--download`, `--browser`)
+### 12. Bulk Download via `gallery-dl` or `aria2c` (`--download`, `--downloader`)
 
 ```bash
-python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)" \
+# Auto-select downloader (gallery-dl if installed, otherwise aria2c)
+python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" \
   --steps 10 --target-type images --concurrency 4 --delay 0.3 \
   --store images.txt --download
+
+# Force high-concurrency aria2c for resolved direct image URLs
+python3 scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" \
+  --target-type images --download --downloader aria2c
 ```
 
 ### 13. Interactive Console Menu (`--menu`)
@@ -214,7 +234,7 @@ python3 scraper.py --index -u "[https://pixhost.to/gallery/LpsJ7](https://pixhos
 ```bash
 python3 scraper.py --menu
 # Or pre-seed a URL into the interactive menu:
-python3 scraper.py --menu -u "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)"
+python3 scraper.py --menu -u "https://pixhost.to/gallery/LpsJ7"
 ```
 
 ## Persistent TreeWalker (`--walk`) & Auto-Expanding Frontier (`--auto-expand`)
@@ -223,7 +243,7 @@ In earlier versions, continuing an alphanumeric crawl required manually incremen
 
 * **`--walk` (BFS TreeWalker):** Persists `frontier_queue` (`[{"id": "...", "url": "...", "depth": N}, ...]`) inside `site-index.json`. Any linked same-host galleries (`/gallery/<id>`, `/a/<slug>`, `/album/<id>`) discovered during a crawl are queued up to `--max-depth` (default `3`), and interrupted runs resume right where the queue left off without re-fetching probed IDs.
 * **`--auto-expand`:** Persists a `cursor` (`{"seed_id": "...", "seed_num": N, "lo": L, "hi": H, "alphabet": "base62", "width": W, "waves_completed": K}`) inside `site-index.json`. Each wave automatically generates the next `--batch-size` (default `25`) unseen IDs expanding symmetrically outward (`+1, -1, +2, -2, ...`) from the seed ID, skipping anything already in `probed_ids`.
-* **High-Entropy CSPRNG Guard (`>= 48` bits):** When a seed slug has `>= 48` bits of keyspace entropy (e.g., an 11-character Base62 Goonbox slug at `~65.5` bits), `--auto-expand`, `--steps`, and `--radius` are automatically paused to avoid `100%` 404 sweeps unless `--force-sequential` is explicitly passed. Use `--discover-from` and `--walk` for high-entropy keyspaces.
+* **High-Entropy CSPRNG Guard (`>= 48` bits):** When a seed slug has `>= 48` bits of keyspace entropy (e.g., an 11-character Base62 Goonbox slug at `~65.5` bits), `--auto-expand`, `--steps`, and `--radius` are automatically paused to avoid `100%` 404 sweeps unless `--force-sequential` is explicitly passed. Use `--discover-from`, `--atscan-dork`, and `--walk` for high-entropy keyspaces.
 * **`--max-waves N`:** Controls how many auto-expand waves execute per invocation (default `1`; set `0` for continuous waves up to `--max-ids` or Ctrl-C).
 * **`--max-empty-streak N`:** Circuit breaker that stops auto-expansion early after `N` consecutive non-valid (`404` / `soft_404` / `empty`) probes (`0` disables the circuit breaker).
 
@@ -233,11 +253,19 @@ In earlier versions, continuing an alphanumeric crawl required manually incremen
 * **Single Image Pages (`https://goonbox.cr/img/<id>`):** In `--scrape` mode, resolves the original image URL via `GET https://goonbox.cr/api/images/<id>` before falling back to DOM parsing.
 * **Linked Albums & TreeWalker:** When `--walk` or `--follow-galleries` is enabled on a Goonbox page, same-host `/a/<slug>` links are automatically extracted and queued.
 
+## External Integrations (ATSCAN, Scrapy, `gallery-dl`, `aria2c`)
+
+All external subsystems are optional and degrade gracefully when absent:
+
+* **ATSCAN (`--atscan-dork`, `--atscan-brute`):** Resolves `atscan` from `PATH`, or falls back to `perl ./ATSCAN/atscan.pl`. Passing `--atscan-dork auto` derives `site:<host>/a/` or `site:<host>/gallery/` from `-u`. Add `--atscan-getlinks` to pass `--getlinks` so ATSCAN extracts outbound links from dorked pages.
+* **Scrapy (`--scrapy-crawl`):** Generates a self-contained ephemeral spider (`scrapy runspider`) with `AutoThrottle`, proxy/UA forwarding, and JSONL output, feeding discovered URLs back into `discover_sources` / `SiteIndex`.
+* **Downloaders (`--download`, `--downloader`):** Supports `gallery-dl` and `aria2c` (`-x 8 -s 8 -j 8`). `--downloader auto` uses `gallery-dl` when available and falls back to `aria2c`.
+
 ## Operational Modes & Auto-Detection
 
 When none of `--index`, `--brute`, or `--scrape` is explicitly passed, `scraper.py` selects the mode automatically:
 
-1. **`--index`** is selected if any index flag is supplied (`--steps`, `--radius`, `--end-id`, `--ids`, `--ids-file`, `--pattern`, `--discover-from`, `--sample-random`, `--walk`, `--auto-expand`, `--index-out`, `--map-out`) **or** if the URL path matches a gallery/album URL (`/gallery/<id>` or Goonbox `/a/<slug>`).
+1. **`--index`** is selected if any index flag is supplied (`--steps`, `--radius`, `--end-id`, `--ids`, `--ids-file`, `--pattern`, `--discover-from`, `--atscan-dork`, `--atscan-brute`, `--sample-random`, `--walk`, `--auto-expand`, `--index-out`, `--map-out`) **or** if the URL path matches a gallery/album URL (`/gallery/<id>` or Goonbox `/a/<slug>`).
 2. **`--brute`** is selected if the URL contains `{}` **or** points to a direct image asset containing a numeric sequence token.
 3. **`--scrape`** is selected for all other web pages.
 
@@ -249,7 +277,7 @@ When none of `--index`, `--brute`, or `--scrape` is explicitly passed, `scraper.
 | :--- | :--- | :--- |
 | `positional_url` | `None` | Optional positional target URL (equivalent to `-u` / `--url`). |
 | `-u URL`, `--url URL` | `None` | Target URL (supports `{}` template, gallery/album seed URL, or concrete asset URL). |
-| `-m`, `--menu` | `False` | Launch the interactive console menu (overrides CLI execution flags). |
+| `-m`, `--menu` | `False` | Launch the interactive console menu (CLI flags override menu defaults where specified). |
 | `--index` | `False` | Enable alphanumeric / Base62 / pattern / Goonbox gallery crawler & site-index builder (mutually exclusive with `--brute`, `--scrape`). |
 | `--brute` | `False` | Enable sequential zero-padded numeric brute-force (mutually exclusive with `--index`, `--scrape`). |
 | `--scrape` | `False` | Enable recursive single-page DOM extraction (mutually exclusive with `--index`, `--brute`). |
@@ -270,7 +298,7 @@ When none of `--index`, `--brute`, or `--scrape` is explicitly passed, `scraper.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--alphabet ALPHABET` | `base62` | Preset name (`base62`, `base62-lower`, `base64url`, `base64-url`, `base36`, `base36-lower`, `base58`, `hex`, `digits`) or custom deduplicated character string (`len >= 2`). Auto-upgrades `base62` → `base64url` if seed contains `-` or `_`. |
+| `--alphabet ALPHABET` | `base62` | Preset name (`base62`, `base62-lower`, `base64url`, `base64-url`, `base36`, `base36-lower`, `base58`, `hex`, `digits`) or custom deduplicated character string (`len >= 2`). Auto-upgrades `base62` -> `base64url` if seed contains `-` or `_`. |
 | `--steps STEPS` | `0` | Number of forward identifier steps from the seed ID (inclusive: `--steps 10` probes seed + 10 = 11 IDs). |
 | `--radius RADIUS` | `0` | Symmetric `+/-` steps around the seed ID (`--radius 10` probes 21 IDs centered on seed). |
 | `--end-id END_ID` | `None` | Inclusive end identifier for range crawling from the seed ID (supports ascending or descending order). |
@@ -282,6 +310,18 @@ When none of `--index`, `--brute`, or `--scrape` is explicitly passed, `scraper.
 | `--force-sequential` | `False` | Override the `>= 48`-bit high-entropy CSPRNG guard and allow sequential stepping/`--auto-expand`. |
 | `--max-ids MAX_IDS` | `10000` | Hard safety cap on total generated/queued IDs (prevents accidental combinatorial explosions). |
 | `--follow-galleries` | `False` | Also queue and crawl same-host `/gallery/<id>` or `/a/<slug>` links discovered inside valid galleries (bounded by `--max-ids` and `--max-depth`). |
+
+### External ATSCAN & Scrapy Delegates
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--atscan-dork QUERY` | `None` | Delegate search-engine dork seed harvesting to `atscan` (or `perl ./ATSCAN/atscan.pl`). Pass `'auto'` to derive `site:<host>/a/` or `site:<host>` from `-u`. |
+| `--atscan-engine IDS` | `'1,2'` | Search engine IDs passed to ATSCAN `-m` flag. |
+| `--atscan-level N` | `10` | Concurrency thread level passed to ATSCAN `--level`. |
+| `--atscan-getlinks` | `False` | Pass `--getlinks` to ATSCAN to extract outbound links inside dorked pages. |
+| `--atscan-brute FILE` | `None` | Delegate wordlist brute-force to ATSCAN using `FILE` as candidate wordlist; discovered URLs merge into results. |
+| `--scrapy-crawl` | `False` | Delegate multi-hop link discovery to an ephemeral Scrapy spider (`scrapy runspider`) before indexing/scraping. |
+| `--scrapy-depth N` | `2` | `DEPTH_LIMIT` for the ephemeral Scrapy spider. |
 
 ### Rate Limiting, Concurrency, Retries & Pagination
 
@@ -324,7 +364,8 @@ When none of `--index`, `--brute`, or `--scrape` is explicitly passed, `scraper.
 | `--random-agent` | `False` | Rotate `User-Agent` headers per request across modern Chrome, Firefox, and Safari browser profiles. |
 | `--proxy URL` | `None` | Single upstream proxy URL (e.g., `http://127.0.0.1:8080`, `socks5://127.0.0.1:9050`, or `host:port`). |
 | `--proxy-list FILE` | `None` | Path to a newline-delimited proxy list (`#` comments and blank lines ignored) for round-robin client rotation. |
-| `--download` | `False` | Delegate discovered URLs to `gallery-dl` (saved under `$XDG_DATA_HOME/downloads` or `~/.local/share/akasha-enum/downloads`). |
+| `--download` | `False` | Download discovered URLs via `gallery-dl` or `aria2c` (saved under `$XDG_DATA_HOME/akasha-enum/downloads` or `~/.local/share/akasha-enum/downloads`). |
+| `--downloader BACKEND` | `auto` | Downloader backend for `--download`: `auto` (`gallery-dl` with `aria2c` fallback), `gallery-dl`, or `aria2c`. |
 | `--browser` | `False` | Open discovered URLs in new tabs of the system default browser. |
 | `--benchmark-workload N` | `0` (hidden) | Run the deterministic internal hot-path benchmark for `N` iterations and exit. |
 
@@ -349,7 +390,7 @@ You can also pass any custom string (e.g., `--alphabet "0123456789ABCDEFGHJKLMNP
 
 * Character ranges: `[J-K]`, `[0-9]`, `[a-f]` (ascending or descending).
 * Comma-separated literals or ranges: `[7,8,9]`, `[A-C,0-2]`.
-* Multiple groups expand as a deterministic Cartesian product: `Lps[J-K][7-9]` → `LpsJ7`, `LpsJ8`, `LpsJ9`, `LpsK7`, `LpsK8`, `LpsK9`.
+* Multiple groups expand as a deterministic Cartesian product: `Lps[J-K][7-9]` -> `LpsJ7`, `LpsJ8`, `LpsJ9`, `LpsK7`, `LpsK8`, `LpsK9`.
 * `--ids`, `--ids-file`, `--pattern`, `--auto-expand`, `--sample-random`, and seed-based stepping (`--steps` / `--radius` / `--end-id`) can be combined in a single run; all generated IDs are deduplicated in deterministic order.
 
 ## Target-Type Filtering (`--target-type`)
@@ -357,7 +398,7 @@ You can also pass any custom string (e.g., `--alphabet "0123456789ABCDEFGHJKLMNP
 | Value | Behavior in `--index` | Behavior in `--scrape` / `--brute` |
 | :--- | :--- | :--- |
 | `all` *(default)* | Collects both valid gallery/album URLs and extracted image URLs; Markdown map renders full gallery table + image tree. | Keeps all extracted/valid URLs. |
-| `albums` / `galleries` | Collects **only** valid gallery/album URLs (zero individual images); Markdown map renders gallery table + gallery list without image sub-bullets. | Keeps only URLs whose path matches `/gallery/`, `/galleries/`, `/album/`, `/albums/`, `/a/`, `/g/`, `/set/`, `/sets/`, `/folder/`, `/folders/`, or `/f/`. |
+| `albums` / `galleries` | Collects **only** valid gallery/album URLs (zero individual images); Markdown map renders gallery table + gallery list without image sub-bullets. | Keeps only URLs whose path matches `/gallery/`, `/galleries/`, `/album/`, `/albums/`, `/a/`, `/g/`, `/set/`, `/sets/`, `/folder/`, `/folders/`, `/f/`. |
 | `images` | Collects **only** individual image URLs (with Pixhost `tN.pixhost.to/thumbs/...` normalized to `imgN.pixhost.to/images/...` and Goonbox `original_url` resolved). | Keeps only direct image extensions (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`, `.svg`, `.avif`, `.tiff`, `.ico`), Pixhost thumbnails, and `/show/` or `/img/` viewer links. |
 
 ## Idempotent Saving, Resume & Output Schemas
@@ -378,8 +419,8 @@ You can also pass any custom string (e.g., `--alphabet "0123456789ABCDEFGHJKLMNP
 {
   "meta": {
     "schema_version": "1.0",
-    "seed_url": "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)",
-    "template": "[https://pixhost.to/gallery/](https://pixhost.to/gallery/){}",
+    "seed_url": "https://pixhost.to/gallery/LpsJ7",
+    "template": "https://pixhost.to/gallery/{}",
     "alphabet": "base62",
     "target_type": "all",
     "keyspace": {
@@ -414,14 +455,14 @@ You can also pass any custom string (e.g., `--alphabet "0123456789ABCDEFGHJKLMNP
     "waves_completed": 1
   },
   "frontier_queue": [
-    {"id": "LpsK2", "url": "[https://pixhost.to/gallery/LpsK2](https://pixhost.to/gallery/LpsK2)", "depth": 1}
+    {"id": "LpsK2", "url": "https://pixhost.to/gallery/LpsK2", "depth": 1}
   ],
   "probed_ids": ["LpsJ7", "LpsJ8", "LpsJ6"],
   "galleries": {
     "LpsJ7": {
       "id": "LpsJ7",
-      "url": "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)",
-      "final_url": "[https://pixhost.to/gallery/LpsJ7](https://pixhost.to/gallery/LpsJ7)",
+      "url": "https://pixhost.to/gallery/LpsJ7",
+      "final_url": "https://pixhost.to/gallery/LpsJ7",
       "status_code": 200,
       "classification": "valid",
       "reason": "ok",
@@ -429,18 +470,18 @@ You can also pass any custom string (e.g., `--alphabet "0123456789ABCDEFGHJKLMNP
       "pages_crawled": 2,
       "item_count": 2,
       "images": [
-        "[https://img3.pixhost.to/images/1/p1.jpg](https://img3.pixhost.to/images/1/p1.jpg)",
-        "[https://img3.pixhost.to/images/1/p2.jpg](https://img3.pixhost.to/images/1/p2.jpg)"
+        "https://img3.pixhost.to/images/1/p1.jpg",
+        "https://img3.pixhost.to/images/1/p2.jpg"
       ],
       "thumbnails": [
-        "[https://t3.pixhost.to/thumbs/1/p1.jpg](https://t3.pixhost.to/thumbs/1/p1.jpg)",
-        "[https://t3.pixhost.to/thumbs/1/p2.jpg](https://t3.pixhost.to/thumbs/1/p2.jpg)"
+        "https://t3.pixhost.to/thumbs/1/p1.jpg",
+        "https://t3.pixhost.to/thumbs/1/p2.jpg"
       ],
       "show_links": [
-        "[https://pixhost.to/show/1/p1.jpg](https://pixhost.to/show/1/p1.jpg)",
-        "[https://pixhost.to/show/1/p2.jpg](https://pixhost.to/show/1/p2.jpg)"
+        "https://pixhost.to/show/1/p1.jpg",
+        "https://pixhost.to/show/1/p2.jpg"
       ],
-      "child_galleries": ["[https://pixhost.to/gallery/LpsK2](https://pixhost.to/gallery/LpsK2)"],
+      "child_galleries": ["https://pixhost.to/gallery/LpsK2"],
       "content_sha256": "...",
       "probed_at": "2026-12-02T05:15:00Z"
     }
@@ -469,13 +510,13 @@ Running `python3 scraper.py --menu` (or `python3 scraper.py` with no arguments i
 2. **Sequence Brute-Force (Zero-padded numeric enumeration)**
 3. **Gallery Site-Index Crawl (Alphanumeric / Base62 / Pattern / TreeWalker / Goonbox map)**
 
-It also prompts for the target filter (`all` / `albums` / `images`), User-Agent rotation (`--random-agent`), optional proxy list file (`--proxy-list`), custom soft-404 string markers (`--no-string`), TreeWalker (`--walk`) / auto-expand (`--auto-expand`) options, detects multi-token numeric slots or gallery/Goonbox seed IDs automatically, and offers interactive post-run storage (`--store`), `gallery-dl` download, and browser launch prompts.
+It also prompts for the target filter (`all` / `albums` / `images`), User-Agent rotation (`--random-agent`), optional proxy list file (`--proxy-list`), optional ATSCAN dork (`--atscan-dork`), optional Scrapy pre-crawl (`--scrapy-crawl`), custom soft-404 string markers (`--no-string`), TreeWalker (`--walk`) / auto-expand (`--auto-expand`) options, detects multi-token numeric slots or gallery/Goonbox seed IDs automatically, and offers interactive post-run storage (`--store`), download (`--download`), and browser launch prompts.
 
 ## Environment & XDG Directories
 
 | Variable | Default Fallback | Purpose |
 | :--- | :--- | :--- |
-| `XDG_DATA_HOME` | `~/.local/share/akasha-enum` | Parent directory for `downloads/` used by `--download` (`gallery-dl`). |
+| `XDG_DATA_HOME` | `~/.local/share/akasha-enum` | Parent directory for `downloads/` used by `--download` (`gallery-dl` / `aria2c`). |
 | `XDG_CACHE_HOME` | `~/.cache/akasha-enum` | Parent directory for `enum.log`. |
 
 ## Testing & Benchmarking

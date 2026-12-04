@@ -1,20 +1,36 @@
 #!/usr/bin/env python3
-# scraper.py
-# Ψ-4ndr0666 High-Performance Omni-Enumerator & Site-Index Crawler (v5.3.0-CERTIFIED)
+# url_scraper.py (canonical; formerly scraper.py)
+# Ψ-4ndr0666 High-Performance Omni-Enumerator & Site-Index Crawler (v6.0.0-CERTIFIED)
 #
-# COHESION & SUPERSET REPORT:
-# - Added: Alphanumeric / Base62 / Base36 / Base58 / Hex / Custom-Alphabet identifier
-#   stepping, range, pattern (`Lps[J-K][0-9]`), and list expansion (`--index`).
-# - Added: Resilient gallery crawler with Retry-After / 429 / 503 exponential backoff,
-#   soft-404 classification, Pixhost thumbnail-to-full-image normalization, bounded
-#   in-gallery pagination, and optional linked-gallery graph discovery.
-# - Added: Atomic, resumable, idempotent Site Index / Map builder (`SiteIndex`) with
-#   JSON (`--index-out`), Markdown tree (`--map-out`), and flat URL list exports.
-# - Enhanced: Atomic file writes in `AkashaIntegrator.store_idempotent` and redirect-aware
-#   URL tracking + case-insensitive headers in `_StdlibAsyncClient`.
-# - Enhanced: Interactive console menu wired to Option 3 (Gallery / Site Index Crawl).
-# - Maintained: 100% v4.3.0 superset (all URL tokenizers, brute-force matrix, recursive
-#   DOM extraction, gallery-dl delegate, browser opener, benchmark workload, CLI flags).
+# COHESION & SUPERSET REPORT (v6.0.0):
+# - Consolidated: Single canonical file superseding scraper.py (v5.3.0-CERTIFIED),
+#   scraper-beta.py (v5.4.0-CERTIFIED), and scraper-beta2.py (v6.0.0-CERTIFIED);
+#   verified function-level superset — no logic dropped (see AUDIT_REPORT.docx).
+# - Added: Optional ATSCAN subsystem integration (`AkashaIntegrator.delegate_atscan_dork`,
+#   `--atscan-dork`, `--atscan-engine`, `--atscan-level`, `--atscan-getlinks`) for
+#   search-engine dork slug harvesting (including `auto` dork derivation and local
+#   `./ATSCAN/atscan.pl` fallback), plus `AkashaIntegrator.delegate_atscan_brute` /
+#   `--atscan-brute FILE` for external wordlist brute-force delegation — both
+#   automatically feeding discovered URLs into `SiteIndex` / `--discover-from` / `--store`.
+# - Added: Optional `aria2c` download backend (`AkashaIntegrator.delegate_aria2c`,
+#   `--downloader auto|gallery-dl|aria2c`) alongside `gallery-dl`.
+# - Added: Optional Scrapy subsystem integration (`AkashaIntegrator.delegate_scrapy_crawl`,
+#   `--scrapy-crawl`, `--scrapy-depth`) generating an ephemeral self-contained Scrapy spider
+#   (with AutoThrottle, proxy/UA/header forwarding, and JSONL output) when `scrapy` is
+#   installed, ingesting discovered album/image URLs back into the unified pipeline.
+# - Maintained: 100% v5.5.0-CERTIFIED superset (multi-proxy rotation pool `--proxy` /
+#   `--proxy-list`, per-request User-Agent rotation `--random-agent`, custom soft-404
+#   markers `--no-string`, standalone wordlist emitter `--emit-wordlist`, URL tokenizers,
+#   brute-force matrix, recursive DOM extraction, Goonbox API crawler, Pixhost
+#   normalization, 48-bit high-entropy guard, TreeWalker frontier, auto-expanding
+#   cursor, atomic `SiteIndex` JSON/Markdown/URL persistence, `AkashaIntegrator`
+#   browser/store/gallery-dl/aria2c/ATSCAN/Scrapy helpers, interactive console menu, and
+#   benchmark workload).
+# - v6.0.0 wiring & hardening: `AkashaEnumerator._resolve_goonbox_image` now reachable
+#   from `run_recursive` (`/img/<id>` pages resolve via `/api/images/<id>` before DOM
+#   fallback); `_log_event` journals runs to the XDG cache `enum.log`; `--menu` honors
+#   CLI-only flags; `sanitize_input_url` repairs markdown-damaged `[url](url)` pastes;
+#   hex-hash token detection routes through `_is_hex_hash_token`.
 
 from __future__ import annotations
 
@@ -25,14 +41,15 @@ import hashlib
 import itertools
 import json
 import math
-import secrets
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import webbrowser
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
@@ -127,6 +144,15 @@ ALPHABETS: dict[str, str] = {
 _RAW_HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]{},;]+", re.IGNORECASE)
 HIGH_ENTROPY_BITS_THRESHOLD = 48.0
 
+_USER_AGENT_POOL = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+)
+
 _STATIC_PROBE_HEADERS = {
     "Range": "bytes=0-8192",
     "Sec-Fetch-Dest": "image",
@@ -175,7 +201,35 @@ def _get_header_ci(headers: dict, name: str, default: str = "") -> str:
     return default
 
 
-# --- Stdlib Async HTTP Client Fallback (Preserves CookieJar & Streamed Range GET) ---
+def _normalize_proxy_entry(raw: str) -> str:
+    """Normalize a proxy line (`http://...`, `socks5://...`, or bare `host:port`) into a valid proxy URI."""
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.startswith("#"):
+        return ""
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    return cleaned
+
+
+def _load_proxies(proxy_url: str | None = None, proxy_list_file: str | None = None) -> list[str]:
+    """Load and deduplicate single proxy URI and/or newline-delimited proxy list file."""
+    proxies: list[str] = []
+    if proxy_url:
+        norm = _normalize_proxy_entry(proxy_url)
+        if norm:
+            proxies.append(norm)
+    if proxy_list_file:
+        p = Path(proxy_list_file)
+        if not p.is_file():
+            raise FileNotFoundError(f"--proxy-list file not found: {proxy_list_file}")
+        for line in p.read_text(encoding="utf-8").splitlines():
+            norm = _normalize_proxy_entry(line)
+            if norm:
+                proxies.append(norm)
+    return list(dict.fromkeys(proxies))
+
+
+# --- Stdlib Async HTTP Client Fallback (Preserves CookieJar, Proxy & Streamed Range GET) ---
 class _RequestError(Exception):
     """Transport error compatible with httpx.RequestError."""
 
@@ -217,17 +271,19 @@ class _StdlibStreamContext:
 
 
 class _StdlibAsyncClient:
-    """Stateful CookieJar-backed async HTTP client used when httpx is not installed."""
+    """Stateful CookieJar-backed async HTTP client with optional proxy support when httpx is not installed."""
 
-    def __init__(self, headers: dict, timeout: float = 15.0):
+    def __init__(self, headers: dict, timeout: float = 15.0, proxy: str | None = None):
         import urllib.request
         from http.cookiejar import CookieJar
         self.headers = dict(headers)
         self.timeout = timeout
+        self.proxy = proxy
         self.cookie_jar = CookieJar()
-        self._opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.cookie_jar)
-        )
+        handlers: list = [urllib.request.HTTPCookieProcessor(self.cookie_jar)]
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def _sync_request(
         self, method: str, url: str, extra_headers: dict | None = None, stream_only: bool = False
@@ -274,14 +330,37 @@ _HTTP_REQUEST_ERRORS = (
 
 # --- XDG & Environment Setup ---
 def get_xdg_dir(kind: str, fallback: str) -> Path:
+    """Resolve an XDG base directory, always namespaced under `akasha-enum/`.
+
+    When the `XDG_*_HOME` variable is set the app directory is appended to it
+    (standard XDG convention), matching the `~/.<fallback>` layout used otherwise.
+    """
     var = f"XDG_{kind.upper()}_HOME"
-    return Path(os.environ.get(var, str(Path.home() / fallback)))
+    env_val = os.environ.get(var)
+    if env_val:
+        return Path(env_val) / "akasha-enum"
+    return Path.home() / fallback
 
 
 XDG_DATA = get_xdg_dir("data", ".local/share/akasha-enum")
 XDG_CACHE = get_xdg_dir("cache", ".cache/akasha-enum")
 DOWNLOADS_DIR = XDG_DATA / "downloads"
 LOG_FILE = XDG_CACHE / "enum.log"
+
+
+def _log_event(event: str) -> None:
+    """Append a timestamped line to the XDG cache `enum.log` run journal (best-effort).
+
+    Never raises: logging failures (read-only cache, permissions) are silently ignored
+    so they can never break an enumeration run.
+    """
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(f"{_utc_now_iso()} {event}\n")
+    except OSError:
+        pass
+
 
 # --- Formatting Constants ---
 RESET = "\033[0m"
@@ -468,6 +547,8 @@ def expand_id_pattern(pattern: str, max_ids: int = 10000) -> list[str]:
     if not pattern or not pattern.strip():
         return []
     pat = pattern.strip()
+    if re.search(r"\[\s*\]", pat):
+        raise ValueError(f"Empty bracket group in pattern {pattern!r}")
     segments: list[list[str]] = []
     pos = 0
     for m in _PATTERN_BRACKET_RE.finditer(pat):
@@ -564,6 +645,61 @@ def generate_identifier_sequence(
     return ordered
 
 
+def build_candidate_wordlist(
+    *,
+    seed_id: str = "",
+    alphabet_spec: str = "base62",
+    steps: int = 0,
+    radius: int = 0,
+    end_id: str | None = None,
+    explicit_ids: list[str] | None = None,
+    pattern: str | None = None,
+    sample_random: int = 0,
+    random_length: int | None = None,
+    max_ids: int = 10000,
+) -> list[str]:
+    """Build a deduplicated list of candidate slugs from deterministic sequences and/or CSPRNG sampling."""
+    has_deterministic = any((
+        end_id is not None,
+        radius > 0,
+        steps > 0,
+        bool(explicit_ids),
+        bool(pattern),
+    ))
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    if has_deterministic or (seed_id and sample_random <= 0):
+        for tok in generate_identifier_sequence(
+            seed_id,
+            alphabet_spec=alphabet_spec,
+            steps=steps,
+            radius=radius,
+            end_id=end_id,
+            explicit_ids=explicit_ids,
+            pattern=pattern,
+            max_ids=max_ids,
+        ):
+            if tok not in seen:
+                seen.add(tok)
+                ordered.append(tok)
+
+    if sample_random > 0 and len(ordered) < max_ids:
+        remaining = max_ids - len(ordered)
+        eff_len = random_length if (random_length and random_length > 0) else (len(seed_id) if seed_id else 11)
+        for tok in generate_random_identifiers(
+            min(int(sample_random), remaining),
+            eff_len,
+            alphabet_spec,
+            skip_ids=seen,
+        ):
+            if tok not in seen:
+                seen.add(tok)
+                ordered.append(tok)
+
+    return ordered
+
+
 # --- Pixhost & Generic Gallery Parsing + Soft-404 Classification ---
 def normalize_target_type(value: str | None) -> str:
     """Normalize `--target-type` into `'all'`, `'albums'`, or `'images'`."""
@@ -651,6 +787,23 @@ def normalize_pixhost_image_url(url: str) -> str:
     return f"{m.group(1)}img{m.group(2)}.{m.group(3)}/images/{m.group(4)}"
 
 
+def _is_next_link_text(text: str) -> bool:
+    """Return True for strict pagination link texts: 'next', 'next page', 'next »', '>', '»'.
+
+    Guards against hijacking unrelated anchors whose text merely *contains* 'next'
+    (e.g. 'next album', 'next post about cats'). Only `rel="next"` attributes and
+    these strict texts qualify as pagination links.
+    """
+    tokens = [t for t in re.split(r"\s+", (text or "").strip().lower()) if t]
+    if not tokens:
+        return False
+    if set(tokens) <= {">", "»", "→", "›", ">>"}:
+        return True
+    if tokens[0] != "next":
+        return False
+    return all(t in {"page", "»", ">", "→", "›", ">>"} for t in tokens[1:])
+
+
 def parse_gallery_page(base_url: str, html_text: str) -> dict:
     """Parse a gallery HTML page into structured metadata, media assets, pagination, and child galleries."""
     title = ""
@@ -680,15 +833,23 @@ def parse_gallery_page(base_url: str, html_text: str) -> dict:
                 content = meta.get("content")
                 if content:
                     raw_imgs.append(str(content))
+        rel_next_href: str | None = None
+        text_next_href: str | None = None
         for a_tag in soup.find_all("a", href=True):
             href = str(a_tag["href"])
             raw_links.append(href)
             rel_val = a_tag.get("rel") or []
             rel_tokens = {r.lower() for r in rel_val} if isinstance(rel_val, list) else {str(rel_val).lower()}
-            if next_page_url is None and ("next" in rel_tokens or "next" in a_tag.get_text(" ", strip=True).lower()):
-                cand = urljoin(base_url, href).split("#", 1)[0]
-                if cand != base_url and cand.startswith("http"):
-                    next_page_url = cand
+            if "next" in rel_tokens:
+                if rel_next_href is None:
+                    rel_next_href = href
+            elif text_next_href is None and _is_next_link_text(a_tag.get_text(" ", strip=True)):
+                text_next_href = href
+        chosen_next = rel_next_href or text_next_href
+        if chosen_next:
+            cand = urljoin(base_url, chosen_next).split("#", 1)[0]
+            if cand != base_url and cand.startswith("http"):
+                next_page_url = cand
     else:
         tm = _HTML_TITLE_RE.search(html_text)
         if tm:
@@ -751,7 +912,11 @@ def parse_gallery_page(base_url: str, html_text: str) -> dict:
 
 
 def classify_gallery_response(
-    url: str, status_code: int | None, html_text: str, parsed: dict
+    url: str,
+    status_code: int | None,
+    html_text: str,
+    parsed: dict,
+    extra_markers: tuple[str, ...] | list[str] = (),
 ) -> tuple[str, str]:
     """Classify a crawled gallery response as valid, not_found, soft_404, empty, rate_limited, or error."""
     if status_code is None:
@@ -766,9 +931,10 @@ def classify_gallery_response(
     title_lower = (parsed.get("title") or "").lower()
     snippet_lower = html_text[:8192].lower()
     item_count = len(parsed.get("images", [])) + len(parsed.get("show_links", []))
+    norm_extra = tuple(m.strip().lower() for m in extra_markers if m and m.strip())
 
     if item_count == 0:
-        for marker in _SOFT_404_MARKERS:
+        for marker in (*_SOFT_404_MARKERS, *norm_extra):
             if marker in title_lower or marker in snippet_lower:
                 return ("soft_404", marker)
         return ("empty", "zero_media_items")
@@ -1010,8 +1176,14 @@ class SiteIndex:
 
 # --- Intelligent Multi-Token URL Sanitization, Analysis & Formatting ---
 def sanitize_input_url(raw_url: str) -> str:
-    """Clean a user-supplied URL string (stripping quotes, brackets, and adding https://)."""
+    """Clean a user-supplied URL string (stripping quotes, brackets, and adding https://).
+
+    Also repairs markdown-damaged pastes: a full ``[label](url)`` link resolves to the
+    href target, and any trailing ``](...)`` fragment from a truncated paste is dropped.
+    """
     cleaned = (raw_url or "").strip()
+
+    # 1. Strip symmetric wrapping pairs: quotes, <>, (), []
     while len(cleaned) >= 2 and (
         (cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'", "`"))
         or (cleaned[0] == "<" and cleaned[-1] == ">")
@@ -1021,6 +1193,21 @@ def sanitize_input_url(raw_url: str) -> str:
         cleaned = cleaned[1:-1].strip()
     if cleaned and cleaned[-1] in ",;":
         cleaned = cleaned.rstrip(",;")
+
+    # 2. Repair a full markdown link paste: [label](https://example.com/a/xyz)
+    md_link = re.match(r"^\[[^\]]*\]\((\S+?)\)$", cleaned)
+    if md_link:
+        cleaned = md_link.group(1).strip()
+
+    # 3. Repair a truncated/partial paste: "https://example.com/a/xyz](https://example.com/a/xyz)"
+    if "](" in cleaned:
+        cleaned = cleaned.split("](", 1)[0].strip()
+        if cleaned.startswith("["):
+            cleaned = cleaned[1:].strip()
+        cleaned = cleaned.rstrip("]")
+        if cleaned and cleaned[-1] in ",;":
+            cleaned = cleaned.rstrip(",;")
+
     if not cleaned:
         return "https://www.example.com"
     if not cleaned.startswith(("http://", "https://")):
@@ -1096,7 +1283,7 @@ def analyze_url_tokens(raw_url: str) -> list[dict]:
         start, end = m.span()
         if tok_text.isdigit():
             raw_tokens.append((tok_text, start, end, True, False))
-        elif len(tok_text) >= 6 and _HEX_HASH_RE.match(tok_text):
+        elif _is_hex_hash_token(tok_text):
             raw_tokens.append((tok_text, start, end, False, True))
         else:
             mixed = _MIXED_PREFIX_NUM_RE.match(tok_text)
@@ -1221,12 +1408,16 @@ def format_url_for_scraping(
 
 # --- Core Engine ---
 class AkashaEnumerator:
-    def __init__(self, headers, timeout: float = 15.0):
+    def __init__(
+        self,
+        headers,
+        timeout: float = 15.0,
+        proxies: list[str] | None = None,
+        random_agent: bool = False,
+        extra_soft_404_markers: list[str] | tuple[str, ...] | None = None,
+    ):
         self.headers_dict = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _USER_AGENT_POOL[0],
             "Accept": (
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
                 "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
@@ -1241,40 +1432,78 @@ class AkashaEnumerator:
                 self.headers_dict[k.strip()] = v.strip()
 
         self._has_custom_referer = any(k.lower() == "referer" for k in self.headers_dict)
+        self._has_custom_ua = any(k.lower() == "user-agent" for k in (headers or []))
+        self.random_agent = bool(random_agent) and not self._has_custom_ua
+        self.proxies = list(dict.fromkeys(_normalize_proxy_entry(p) for p in (proxies or []) if _normalize_proxy_entry(p)))
+        self.extra_soft_404_markers = tuple(
+            m.strip().lower() for m in (extra_soft_404_markers or []) if m and m.strip()
+        )
         self.timeout = float(timeout)
         self.client = None
+        self._proxy_clients: list = []
+        self._proxy_idx = 0
         self.found_urls: set[str] = set()
         self.site_index: SiteIndex | None = None
 
+    def _build_httpx_client(self, proxy: str | None = None):
+        assert httpx is not None
+        limits = httpx.Limits(max_keepalive_connections=50, max_connections=100)
+        kwargs: dict = {
+            "headers": self.headers_dict,
+            "limits": limits,
+            "timeout": self.timeout,
+            "follow_redirects": True,
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        try:
+            return httpx.AsyncClient(http2=True, **kwargs)
+        except ImportError:
+            return httpx.AsyncClient(http2=False, **kwargs)
+
     async def __aenter__(self):
         if httpx is not None:
-            limits = httpx.Limits(max_keepalive_connections=50, max_connections=100)
-            try:
-                self.client = httpx.AsyncClient(
-                    headers=self.headers_dict,
-                    limits=limits,
-                    timeout=self.timeout,
-                    follow_redirects=True,
-                    http2=True,
-                )
-            except ImportError:
-                self.client = httpx.AsyncClient(
-                    headers=self.headers_dict,
-                    limits=limits,
-                    timeout=self.timeout,
-                    follow_redirects=True,
-                    http2=False,
-                )
+            if self.proxies:
+                self._proxy_clients = [self._build_httpx_client(px) for px in self.proxies]
+                self.client = self._proxy_clients[0]
+            else:
+                self.client = self._build_httpx_client(None)
         else:
-            self.client = _StdlibAsyncClient(headers=self.headers_dict, timeout=self.timeout)
+            if self.proxies:
+                self._proxy_clients = [
+                    _StdlibAsyncClient(headers=self.headers_dict, timeout=self.timeout, proxy=px)
+                    for px in self.proxies
+                ]
+                self.client = self._proxy_clients[0]
+            else:
+                self.client = _StdlibAsyncClient(headers=self.headers_dict, timeout=self.timeout)
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        if self.client:
-            await self.client.aclose()
+        seen_clients: set[int] = set()
+        for c in (*self._proxy_clients, self.client):
+            if c is not None and id(c) not in seen_clients:
+                seen_clients.add(id(c))
+                await c.aclose()
+        self._proxy_clients.clear()
+        self.client = None
+
+    def _next_client(self):
+        if self._proxy_clients:
+            c = self._proxy_clients[self._proxy_idx % len(self._proxy_clients)]
+            self._proxy_idx += 1
+            return c
+        return self.client
+
+    def _inject_dynamic_headers(self, base_headers: dict | None = None) -> dict:
+        merged = dict(base_headers or {})
+        if self.random_agent and "User-Agent" not in merged:
+            merged["User-Agent"] = random.choice(_USER_AGENT_POOL)
+        return merged
 
     async def _pre_flight(self, target_url: str):
-        if not self.client:
+        client = self._next_client()
+        if not client:
             return
         clean_target = sanitize_input_url(target_url).replace("{}", "1")
         parsed = urlparse(clean_target)
@@ -1283,7 +1512,8 @@ class AkashaEnumerator:
             print(
                 f"{CYAN}[Ψ] Executing pre-flight request to establish session state...{RESET}"
             )
-            await self.client.get(base_target)
+            hdrs = self._inject_dynamic_headers()
+            await client.get(base_target, headers=hdrs or None)
         except _HTTP_REQUEST_ERRORS as e:
             print(f"{YELLOW}[-] Pre-flight warning: {e}{RESET}")
 
@@ -1292,14 +1522,17 @@ class AkashaEnumerator:
         if not self._has_custom_referer:
             slash_idx = url.rfind("/")
             request_headers["Referer"] = url[: slash_idx + 1] if slash_idx != -1 else url
+        if self.random_agent:
+            request_headers["User-Agent"] = random.choice(_USER_AGENT_POOL)
         return request_headers
 
     async def _check_status(self, url: str):
-        if not self.client:
+        client = self._next_client()
+        if not client:
             return None
         try:
             request_headers = self._build_probe_headers(url)
-            async with self.client.stream("GET", url, headers=request_headers) as resp:
+            async with client.stream("GET", url, headers=request_headers) as resp:
                 if resp.status_code in (200, 206):
                     return 200
                 return resp.status_code
@@ -1314,17 +1547,20 @@ class AkashaEnumerator:
         base_delay: float = 0.5,
         referer: str | None = None,
     ):
-        """Fetch a full page with Retry-After and exponential backoff on 429/503/transport faults."""
-        if not self.client:
+        """Fetch a full page with Retry-After, proxy rotation, and exponential backoff on 429/503/transport faults."""
+        if not self.client and not self._proxy_clients:
             return None
-        extra_headers: dict[str, str] = {}
-        if referer and not self._has_custom_referer:
-            extra_headers["Referer"] = referer
 
         last_resp = None
         for attempt in range(max_retries + 1):
+            client = self._next_client()
+            if not client:
+                return None
+            extra_headers = self._inject_dynamic_headers()
+            if referer and not self._has_custom_referer:
+                extra_headers["Referer"] = referer
             try:
-                resp = await self.client.get(url, headers=extra_headers or None)
+                resp = await client.get(url, headers=extra_headers or None)
                 last_resp = resp
                 if resp.status_code in (429, 502, 503, 504) and attempt < max_retries:
                     retry_after_raw = _get_header_ci(resp.headers, "Retry-After", "")
@@ -1443,7 +1679,7 @@ class AkashaEnumerator:
         print(
             f"\n{CYAN}[Ψ] Initiating Recursive DOM Extraction on: {clean_url} (Filter: {norm_target}){RESET}"
         )
-        if not self.client:
+        if not self.client and not self._proxy_clients:
             return
 
         await self._pre_flight(clean_url)
@@ -1456,8 +1692,8 @@ class AkashaEnumerator:
             parent_url = formatted["parent_gallery_url"]
             if parent_url and parent_url != clean_url:
                 try:
-                    resp = await self.client.get(parent_url)
-                    if resp.status_code == 200 and "<html" in resp.text[:1024].lower():
+                    resp = await self._fetch_with_retry(parent_url)
+                    if resp and resp.status_code == 200 and "<html" in resp.text[:1024].lower():
                         extracted = filter_urls_by_target_type(
                             self._extract_links_from_html(parent_url, resp.text),
                             norm_target,
@@ -1469,8 +1705,23 @@ class AkashaEnumerator:
                     pass
             return
 
+        # Goonbox-style single-image page (`/img/<id>`): resolve the original image URL
+        # via `/api/images/<id>` first, falling back to DOM extraction below on failure.
+        if extract_goonbox_image_id(clean_url) and norm_target in ("all", "images"):
+            resolved = await self._resolve_goonbox_image(clean_url)
+            if resolved:
+                self.found_urls.add(resolved)
+                print(f"{GREEN}[+] EXTRACTED (Goonbox API):{RESET} {resolved}")
+                return
+            print(
+                f"{YELLOW}[-] /api/images/<id> resolution unavailable for {clean_url}; "
+                f"falling back to DOM extraction.{RESET}"
+            )
+
         try:
-            resp = await self.client.get(clean_url)
+            resp = await self._fetch_with_retry(clean_url)
+            if resp is None:
+                raise _RequestError(f"Transport failure fetching {clean_url}")
             resp.raise_for_status()
 
             content_type = _get_header_ci(resp.headers, "Content-Type").lower()
@@ -1494,7 +1745,7 @@ class AkashaEnumerator:
     async def _resolve_goonbox_image(self, img_url: str, *, max_retries: int = 3, retry_delay: float = 0.5) -> str | None:
         """Resolve a single goonbox.cr `/img/<id>` page via `/api/images/<id>`."""
         img_id = extract_goonbox_image_id(img_url)
-        if not img_id or not self.client:
+        if not img_id or (not self.client and not self._proxy_clients):
             return None
         parsed_u = urlparse(img_url)
         api_url = f"{parsed_u.scheme}://{parsed_u.netloc}/api/images/{img_id}"
@@ -1685,7 +1936,11 @@ class AkashaEnumerator:
         html_text = resp.text or ""
         parsed = parse_gallery_page(final_url, html_text)
         classification, reason = classify_gallery_response(
-            final_url, resp.status_code, html_text, parsed
+            final_url,
+            resp.status_code,
+            html_text,
+            parsed,
+            extra_markers=self.extra_soft_404_markers,
         )
 
         images = set(parsed["images"])
@@ -1904,7 +2159,9 @@ class AkashaEnumerator:
             bool(explicit_ids),
             bool(pattern),
         ))
-        if has_explicit_seq or (not effective_auto_expand and not initial_items and seed_id):
+        # Probe the seed gallery itself even when --discover-from already queued
+        # other seeds (auto-expand covers the seed implicitly via its cursor).
+        if has_explicit_seq or (seed_id and not effective_auto_expand):
             ids_to_probe = generate_identifier_sequence(
                 seed_id,
                 alphabet_spec=alphabet,
@@ -1949,10 +2206,13 @@ class AkashaEnumerator:
                 "No gallery identifiers resolved. Provide a seed URL with an ID, --ids, --ids-file, --pattern, or --auto-expand."
             )
 
+        proxy_summary = f", Proxies: {len(self.proxies)}" if self.proxies else ""
+        ua_summary = ", RandomUA: True" if self.random_agent else ""
         print(
             f"\n{CYAN}[Ψ] Initiating Gallery Site-Index Crawl "
             f"(Initial Wave: {len(initial_items)}, Already Probed: {len(site_index.probed_ids)}, "
-            f"Alphabet: {alphabet}, Concurrency: {concurrency}, Walk: {enable_graph_walk}, AutoExpand: {effective_auto_expand}){RESET}"
+            f"Alphabet: {alphabet}, Concurrency: {concurrency}, Walk: {enable_graph_walk}, "
+            f"AutoExpand: {effective_auto_expand}{proxy_summary}{ua_summary}){RESET}"
         )
         print(f"{CYAN}[Ψ] Template: {template}{RESET}")
 
@@ -2054,7 +2314,7 @@ class AkashaEnumerator:
         return site_index
 
 
-# --- Subsystem Integrations ---
+# --- Subsystem Integrations (Browser, Idempotent Storage, gallery-dl, aria2c, ATSCAN, Scrapy) ---
 class AkashaIntegrator:
     @staticmethod
     def open_browser(urls):
@@ -2121,57 +2381,550 @@ class AkashaIntegrator:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
+    @staticmethod
+    def delegate_aria2c(urls, out_dir: Path):
+        if not urls:
+            return
+        if not shutil.which("aria2c"):
+            print(
+                f"{RED}[!] CRITICAL: aria2c binary not found in PATH. Download skipped.{RESET}"
+            )
+            return
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"{CYAN}[Ψ] Delegating bulk transfer to aria2c (Target: {out_dir}){RESET}"
+        )
+
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as tmp:
+            for u in sorted(urls):
+                tmp.write(f"{u}\n")
+            tmp_path = tmp.name
+
+        try:
+            cmd = [
+                "aria2c",
+                "-i",
+                tmp_path,
+                "-d",
+                str(out_dir),
+                "-c",
+                "-x",
+                "8",
+                "-s",
+                "8",
+                "-j",
+                "8",
+                "--auto-file-renaming=false",
+            ]
+            print(f"{MAGENTA}[*] Launching aria2c transfer matrix...{RESET}")
+            subprocess.run(cmd, check=True, timeout=300)
+            print(f"{GREEN}[+] aria2c Download Complete.{RESET}")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            print(f"{RED}[!] aria2c Subsystem Failure: {e}{RESET}")
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    @staticmethod
+    def _resolve_atscan_cmd() -> list[str] | None:
+        """Resolve `atscan` from PATH or fall back to local `perl ./ATSCAN/atscan.pl`."""
+        if shutil.which("atscan"):
+            return ["atscan"]
+        local_pl = Path("./ATSCAN/atscan.pl")
+        if local_pl.is_file() and shutil.which("perl"):
+            return ["perl", str(local_pl)]
+        return None
+
+    @staticmethod
+    def build_auto_dork(target_url: str) -> str:
+        """Derive a targeted `site:` dork from the seed URL's host and path prefix."""
+        clean = sanitize_input_url(target_url).replace("{}", "1")
+        parsed = urlsplit(clean)
+        host = (parsed.netloc or "").lower()
+        path = parsed.path or ""
+        if not host:
+            return ""
+        if "/a/" in path or is_goonbox_url(clean):
+            return f"site:{host}/a/"
+        if "/gallery/" in path:
+            return f"site:{host}/gallery/"
+        return f"site:{host}"
+
+    @staticmethod
+    def build_atscan_dork_command(
+        dork_query: str,
+        out_path: str,
+        *,
+        engines: str = "1,2",
+        level: int = 10,
+        random_agent: bool = True,
+        proxy_list_file: str | None = None,
+        getlinks: bool = False,
+        atscan_cmd: list[str] | None = None,
+    ) -> list[str]:
+        """Construct a deterministic ATSCAN search-engine dork command."""
+        base_cmd = list(atscan_cmd) if atscan_cmd else ["atscan"]
+        cmd = [
+            *base_cmd,
+            "-d",
+            dork_query,
+            "-m",
+            engines,
+            "--level",
+            str(max(1, int(level))),
+            "-s",
+            out_path,
+        ]
+        if getlinks:
+            cmd.append("--getlinks")
+        if random_agent:
+            cmd.append("--random-agent")
+        if proxy_list_file:
+            cmd.extend(["--proxy-list", proxy_list_file])
+        return cmd
+
+    @staticmethod
+    def build_atscan_brute_command(
+        url_template: str,
+        wordlist_path: str,
+        out_path: str,
+        *,
+        status_codes: str = "200",
+        no_strings: list[str] | None = None,
+        level: int = 10,
+        random_agent: bool = True,
+        proxy_list_file: str | None = None,
+        atscan_cmd: list[str] | None = None,
+    ) -> list[str]:
+        """Construct a deterministic ATSCAN wordlist brute-force command."""
+        base_cmd = list(atscan_cmd) if atscan_cmd else ["atscan"]
+        target = url_template.replace("{}", "[target]")
+        cmd = [
+            *base_cmd,
+            "-t",
+            target,
+            "--brute",
+            wordlist_path,
+            "--status",
+            status_codes,
+            "--level",
+            str(max(1, int(level))),
+            "-s",
+            out_path,
+        ]
+        for marker in no_strings or []:
+            if marker and marker.strip():
+                cmd.extend(["--no-string", marker.strip()])
+        if random_agent:
+            cmd.append("--random-agent")
+        if proxy_list_file:
+            cmd.extend(["--proxy-list", proxy_list_file])
+        return cmd
+
+    @staticmethod
+    def delegate_atscan_dork(
+        dork_query: str,
+        *,
+        engines: str = "1,2",
+        level: int = 10,
+        random_agent: bool = True,
+        proxy_list_file: str | None = None,
+        getlinks: bool = False,
+        host_filter: str | None = None,
+        timeout: int = 180,
+    ) -> list[tuple[str, str]]:
+        """Run ATSCAN search-engine dorking and return harvested `(album_id, url)` seeds."""
+        if not dork_query or not dork_query.strip():
+            return []
+        atscan_cmd = AkashaIntegrator._resolve_atscan_cmd()
+        if not atscan_cmd:
+            print(
+                f"{YELLOW}[!] ATSCAN binary not found in PATH or ./ATSCAN/atscan.pl; skipping external dork harvest.{RESET}"
+            )
+            return []
+
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
+            tmp_out = tmp.name
+
+        try:
+            cmd = AkashaIntegrator.build_atscan_dork_command(
+                dork_query.strip(),
+                tmp_out,
+                engines=engines,
+                level=level,
+                random_agent=random_agent,
+                proxy_list_file=proxy_list_file,
+                getlinks=getlinks,
+                atscan_cmd=atscan_cmd,
+            )
+            print(f"{CYAN}[Ψ] Delegating dork harvest to ATSCAN:{RESET} {' '.join(cmd)}")
+            subprocess.run(cmd, check=False, timeout=timeout)
+            if not os.path.isfile(tmp_out):
+                return []
+            raw_text = Path(tmp_out).read_text(encoding="utf-8", errors="replace")
+            harvested = extract_album_urls_from_text(raw_text, host_filter=host_filter)
+            print(f"{GREEN}[+] ATSCAN Harvested {len(harvested)} album/gallery seeds.{RESET}")
+            return harvested
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"{RED}[!] ATSCAN Subsystem Failure: {e}{RESET}")
+            return []
+        finally:
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+
+    @staticmethod
+    def delegate_atscan_brute(
+        url_template: str,
+        wordlist_path: str,
+        *,
+        status_codes: str = "200",
+        no_strings: list[str] | None = None,
+        level: int = 10,
+        random_agent: bool = True,
+        proxy_list_file: str | None = None,
+        timeout: int = 180,
+    ) -> "set[str] | None":
+        """Delegate wordlist brute-force to the external `atscan` binary.
+
+        Returns the set of discovered HTTP(S) URLs on success, or ``None`` when
+        delegation is unavailable (missing binary/wordlist) so callers can fall
+        back to the internal engine.
+        """
+        if not url_template or not wordlist_path or not Path(wordlist_path).is_file():
+            print(f"{YELLOW}[!] --atscan-brute wordlist not found: {wordlist_path!r}{RESET}")
+            return None
+        atscan_cmd = AkashaIntegrator._resolve_atscan_cmd()
+        if not atscan_cmd:
+            print(
+                f"{YELLOW}[!] ATSCAN binary not found in PATH or ./ATSCAN/atscan.pl; skipping external brute delegation "
+                f"(internal engine will handle the range).{RESET}"
+            )
+            return None
+
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
+            tmp_out = tmp.name
+
+        try:
+            cmd = AkashaIntegrator.build_atscan_brute_command(
+                url_template,
+                wordlist_path,
+                tmp_out,
+                status_codes=status_codes,
+                no_strings=no_strings,
+                level=level,
+                random_agent=random_agent,
+                proxy_list_file=proxy_list_file,
+                atscan_cmd=atscan_cmd,
+            )
+            print(f"{CYAN}[Ψ] Delegating wordlist brute-force to ATSCAN:{RESET} {' '.join(cmd)}")
+            subprocess.run(cmd, check=False, timeout=timeout)
+            discovered: set[str] = set()
+            if os.path.isfile(tmp_out):
+                for line in Path(tmp_out).read_text(encoding="utf-8", errors="replace").splitlines():
+                    u = line.strip()
+                    if u.lower().startswith(("http://", "https://")):
+                        discovered.add(u)
+            print(f"{GREEN}[+] ATSCAN Brute discovered {len(discovered)} valid URL(s).{RESET}")
+            return discovered
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"{RED}[!] ATSCAN Subsystem Failure: {e}{RESET}")
+            return None
+        finally:
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+
+    @staticmethod
+    def build_ephemeral_scrapy_spider(
+        start_urls: list[str],
+        out_jsonl: str,
+        *,
+        allowed_domains: list[str] | None = None,
+        max_depth: int = 2,
+        delay: float = 0.25,
+        concurrency: int = 8,
+        user_agent: str | None = None,
+        proxies: list[str] | None = None,
+    ) -> str:
+        """Render a self-contained Scrapy spider script for `scrapy runspider`."""
+        cfg = {
+            "start_urls": list(start_urls),
+            "allowed_domains": list(allowed_domains or []),
+            "out_jsonl": str(out_jsonl),
+            "max_depth": max(0, int(max_depth)),
+            "delay": max(0.0, float(delay)),
+            "concurrency": max(1, int(concurrency)),
+            "user_agent": user_agent or _USER_AGENT_POOL[0],
+            "proxies": list(proxies or []),
+        }
+        cfg_json = json.dumps(cfg)
+        return textwrap.dedent(
+            f"""\
+            import json
+            import random
+            from urllib.parse import urljoin
+            import scrapy
+
+            CFG = json.loads({cfg_json!r})
+
+
+            class AkashaSpider(scrapy.Spider):
+                name = "akasha_ephemeral_spider"
+                start_urls = CFG["start_urls"]
+                allowed_domains = CFG["allowed_domains"]
+                custom_settings = {{
+                    "LOG_LEVEL": "ERROR",
+                    "ROBOTSTXT_OBEY": False,
+                    "DEPTH_LIMIT": CFG["max_depth"],
+                    "DOWNLOAD_DELAY": CFG["delay"],
+                    "CONCURRENT_REQUESTS": CFG["concurrency"],
+                    "AUTOTHROTTLE_ENABLED": True,
+                    "USER_AGENT": CFG["user_agent"],
+                    "FEEDS": {{
+                        CFG["out_jsonl"]: {{"format": "jsonlines", "overwrite": True}}
+                    }},
+                }}
+
+                def start_requests(self):
+                    for u in self.start_urls:
+                        meta = {{}}
+                        if CFG["proxies"]:
+                            meta["proxy"] = random.choice(CFG["proxies"])
+                        yield scrapy.Request(u, callback=self.parse, meta=meta)
+
+                def parse(self, response):
+                    urls = set()
+                    for href in response.css("a::attr(href)").getall():
+                        urls.add(urljoin(response.url, href).split("#", 1)[0])
+                    for src in response.css("img::attr(src), img::attr(data-src), img::attr(data-original)").getall():
+                        urls.add(urljoin(response.url, src).split("#", 1)[0])
+                    for u in sorted(urls):
+                        if u.startswith(("http://", "https://")):
+                            yield {{"url": u, "source": response.url}}
+                    for href in response.css("a::attr(href)").getall():
+                        nxt = urljoin(response.url, href).split("#", 1)[0]
+                        if nxt.startswith(("http://", "https://")):
+                            meta = {{}}
+                            if CFG["proxies"]:
+                                meta["proxy"] = random.choice(CFG["proxies"])
+                            yield scrapy.Request(nxt, callback=self.parse, meta=meta)
+            """
+        )
+
+    @staticmethod
+    def delegate_scrapy_crawl(
+        seed_urls: list[str],
+        *,
+        max_depth: int = 2,
+        delay: float = 0.25,
+        concurrency: int = 8,
+        user_agent: str | None = None,
+        proxies: list[str] | None = None,
+        timeout: int = 240,
+    ) -> set[str]:
+        """Run an ephemeral Scrapy spider (`scrapy runspider`) and return discovered HTTP(S) URLs."""
+        if not seed_urls:
+            return set()
+        if not shutil.which("scrapy"):
+            print(
+                f"{YELLOW}[!] Scrapy binary not found in PATH; skipping external spider crawl.{RESET}"
+            )
+            return set()
+
+        domains = sorted({
+            (urlparse(u).hostname or "").lower()
+            for u in seed_urls
+            if urlparse(u).hostname
+        })
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".py", delete=False) as sp_tmp:
+            spider_path = sp_tmp.name
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".jsonl", delete=False) as out_tmp:
+            out_path = out_tmp.name
+
+        try:
+            code = AkashaIntegrator.build_ephemeral_scrapy_spider(
+                seed_urls,
+                out_path,
+                allowed_domains=domains,
+                max_depth=max_depth,
+                delay=delay,
+                concurrency=concurrency,
+                user_agent=user_agent,
+                proxies=proxies,
+            )
+            _atomic_write_text(Path(spider_path), code)
+            cmd = ["scrapy", "runspider", spider_path]
+            print(f"{CYAN}[Ψ] Delegating multi-hop DOM spidering to Scrapy (depth={max_depth})...{RESET}")
+            subprocess.run(cmd, check=False, timeout=timeout)
+            discovered: set[str] = set()
+            if os.path.isfile(out_path):
+                for line in Path(out_path).read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        u = obj.get("url")
+                        if isinstance(u, str) and u.startswith(("http://", "https://")):
+                            discovered.add(u)
+                    except (ValueError, TypeError):
+                        continue
+            print(f"{GREEN}[+] Scrapy Discovered {len(discovered)} candidate URLs.{RESET}")
+            return discovered
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"{RED}[!] Scrapy Subsystem Failure: {e}{RESET}")
+            return set()
+        finally:
+            for p in (spider_path, out_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
 
 # --- Async Orchestrator ---
 async def execute_sequence(engine_kwargs, args_obj):
-    async with AkashaEnumerator(**engine_kwargs) as engine:
-        if args_obj.get("index"):
-            await engine.run_index(
-                args_obj["url"],
-                alphabet=args_obj.get("alphabet", "base62"),
-                steps=args_obj.get("steps", 0),
-                radius=args_obj.get("radius", 0),
-                end_id=args_obj.get("end_id"),
-                explicit_ids=args_obj.get("explicit_ids"),
-                pattern=args_obj.get("pattern"),
-                discover_from=args_obj.get("discover_from"),
-                sample_random=args_obj.get("sample_random", 0),
-                force_sequential=args_obj.get("force_sequential", False),
-                concurrency=args_obj.get("concurrency", 10),
-                delay=args_obj.get("delay", 0.0),
-                max_pages=args_obj.get("max_pages", 5),
-                max_ids=args_obj.get("max_ids", 10000),
-                max_retries=args_obj.get("max_retries", 3),
-                retry_delay=args_obj.get("retry_delay", 0.5),
-                follow_galleries=args_obj.get("follow_galleries", False),
-                walk=args_obj.get("walk", False),
-                auto_expand=args_obj.get("auto_expand", False),
-                batch_size=args_obj.get("batch_size", 25),
-                max_waves=args_obj.get("max_waves", 1),
-                max_depth=args_obj.get("max_depth", 3),
-                max_empty_streak=args_obj.get("max_empty_streak", 0),
-                index_out=args_obj.get("index_out"),
-                map_out=args_obj.get("map_out"),
-                resume=args_obj.get("resume", False),
-                overwrite=args_obj.get("overwrite", False),
-                target_type=args_obj.get("target_type", "all"),
-                checkpoint_every=args_obj.get("checkpoint_every", 25),
+    merged_kwargs = dict(engine_kwargs)
+    if args_obj.get("proxies") and "proxies" not in merged_kwargs:
+        merged_kwargs["proxies"] = args_obj["proxies"]
+    if args_obj.get("random_agent") and "random_agent" not in merged_kwargs:
+        merged_kwargs["random_agent"] = args_obj["random_agent"]
+    if args_obj.get("no_string") and "extra_soft_404_markers" not in merged_kwargs:
+        merged_kwargs["extra_soft_404_markers"] = args_obj["no_string"]
+
+    target_url = args_obj["url"]
+    target_host = (urlsplit(sanitize_input_url(target_url)).netloc or "").lower()
+    discover_sources = list(args_obj.get("discover_from") or [])
+    ephemeral_files: list[str] = []
+
+    try:
+        # Optional ATSCAN search-engine dork seed harvesting (supports 'auto')
+        dork_query = args_obj.get("atscan_dork")
+        if dork_query and str(dork_query).strip().lower() == "auto":
+            dork_query = AkashaIntegrator.build_auto_dork(target_url)
+        if dork_query:
+            dork_seeds = await asyncio.to_thread(
+                AkashaIntegrator.delegate_atscan_dork,
+                dork_query,
+                engines=args_obj.get("atscan_engine", "1,2"),
+                level=args_obj.get("atscan_level", 10),
+                random_agent=bool(merged_kwargs.get("random_agent", True)),
+                proxy_list_file=args_obj.get("proxy_list"),
+                getlinks=bool(args_obj.get("atscan_getlinks", False)),
+                host_filter=target_host or None,
             )
-        elif args_obj.get("brute"):
-            await engine.run_brute(
-                args_obj["url"],
-                args_obj["min_val"],
-                args_obj["max_val"],
-                args_obj["pad"],
-                target_type=args_obj.get("target_type", "all"),
+            if dork_seeds:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
+                    tmp.write("\n".join(u for _, u in dork_seeds) + "\n")
+                    ephemeral_files.append(tmp.name)
+                    discover_sources.append(tmp.name)
+
+        # Optional Scrapy multi-hop spider seed harvesting
+        if args_obj.get("scrapy_crawl"):
+            scrapy_urls = await asyncio.to_thread(
+                AkashaIntegrator.delegate_scrapy_crawl,
+                [sanitize_input_url(target_url).replace("{}", "1")],
+                max_depth=args_obj.get("scrapy_depth", 2),
+                delay=args_obj.get("delay", 0.25),
+                concurrency=args_obj.get("concurrency", 8),
+                proxies=merged_kwargs.get("proxies"),
             )
-        else:
-            await engine.run_recursive(
-                args_obj["url"],
-                target_type=args_obj.get("target_type", "all"),
+            if scrapy_urls:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
+                    tmp.write("\n".join(sorted(scrapy_urls)) + "\n")
+                    ephemeral_files.append(tmp.name)
+                    discover_sources.append(tmp.name)
+
+        # Optional ATSCAN wordlist brute-force delegation (falls back to internal engine)
+        atscan_brute_urls: set[str] | None = None
+        if args_obj.get("atscan_brute"):
+            if args_obj.get("index"):
+                brute_tpl, _ = extract_gallery_template(target_url)
+            else:
+                brute_tpl = target_url
+            atscan_brute_urls = await asyncio.to_thread(
+                AkashaIntegrator.delegate_atscan_brute,
+                brute_tpl,
+                args_obj["atscan_brute"],
+                status_codes="200",
+                no_strings=list(args_obj.get("no_string") or []) or None,
+                level=int(args_obj.get("atscan_level", 10)),
+                random_agent=bool(merged_kwargs.get("random_agent", True)),
+                proxy_list_file=args_obj.get("proxy_list"),
             )
 
-        return engine.found_urls
+        async with AkashaEnumerator(**merged_kwargs) as engine:
+            if args_obj.get("index"):
+                await engine.run_index(
+                    target_url,
+                    alphabet=args_obj.get("alphabet", "base62"),
+                    steps=args_obj.get("steps", 0),
+                    radius=args_obj.get("radius", 0),
+                    end_id=args_obj.get("end_id"),
+                    explicit_ids=args_obj.get("explicit_ids"),
+                    pattern=args_obj.get("pattern"),
+                    discover_from=discover_sources or None,
+                    sample_random=args_obj.get("sample_random", 0),
+                    force_sequential=args_obj.get("force_sequential", False),
+                    concurrency=args_obj.get("concurrency", 10),
+                    delay=args_obj.get("delay", 0.0),
+                    max_pages=args_obj.get("max_pages", 5),
+                    max_ids=args_obj.get("max_ids", 10000),
+                    max_retries=args_obj.get("max_retries", 3),
+                    retry_delay=args_obj.get("retry_delay", 0.5),
+                    follow_galleries=args_obj.get("follow_galleries", False),
+                    walk=args_obj.get("walk", False),
+                    auto_expand=args_obj.get("auto_expand", False),
+                    batch_size=args_obj.get("batch_size", 25),
+                    max_waves=args_obj.get("max_waves", 1),
+                    max_depth=args_obj.get("max_depth", 3),
+                    max_empty_streak=args_obj.get("max_empty_streak", 0),
+                    index_out=args_obj.get("index_out"),
+                    map_out=args_obj.get("map_out"),
+                    resume=args_obj.get("resume", False),
+                    overwrite=args_obj.get("overwrite", False),
+                    target_type=args_obj.get("target_type", "all"),
+                    checkpoint_every=args_obj.get("checkpoint_every", 25),
+                )
+            elif args_obj.get("brute"):
+                if atscan_brute_urls is not None:
+                    print(
+                        f"{CYAN}[Ψ] Brute-force matrix delegated to ATSCAN "
+                        f"({len(atscan_brute_urls)} hit(s)); internal sequential matrix skipped.{RESET}"
+                    )
+                else:
+                    await engine.run_brute(
+                        target_url,
+                        args_obj["min_val"],
+                        args_obj["max_val"],
+                        args_obj["pad"],
+                        target_type=args_obj.get("target_type", "all"),
+                    )
+            else:
+                await engine.run_recursive(
+                    target_url,
+                    target_type=args_obj.get("target_type", "all"),
+                )
+                if ephemeral_files:
+                    norm_target = normalize_target_type(args_obj.get("target_type", "all"))
+                    for ef in ephemeral_files:
+                        raw_lines = Path(ef).read_text(encoding="utf-8").splitlines()
+                        engine.found_urls.update(filter_urls_by_target_type(raw_lines, norm_target))
+
+            if atscan_brute_urls:
+                engine.found_urls.update(atscan_brute_urls)
+
+            run_mode = (
+                "index" if args_obj.get("index")
+                else ("brute" if args_obj.get("brute") else "scrape")
+            )
+            _log_event(
+                f"mode={run_mode} target={urlsplit(sanitize_input_url(target_url)).netloc or '-'} "
+                f"discovered={len(engine.found_urls)}"
+            )
+            return engine.found_urls
+    finally:
+        for ef in ephemeral_files:
+            if os.path.exists(ef):
+                os.remove(ef)
 
 
 # --- Interactive Menu System ---
@@ -2225,6 +2978,14 @@ def interactive_menu(initial_url: str | None = None):
         ask("Target filter [all/albums/images, default: all]: ", "all")
     )
 
+    ua_ans = ask("Rotate User-Agent per request? [Y/n, default: Y]: ", "y").lower()
+    random_agent = ua_ans not in ("n", "no", "0", "false")
+    proxy_list_path = ask("Optional proxy list file path (blank to skip): ", "") or None
+    proxies = _load_proxies(None, proxy_list_path) if proxy_list_path else []
+    atscan_dork = ask("Optional ATSCAN search dork (e.g., site:goonbox.cr/a/, blank to skip): ", "") or None
+    scrapy_ans = ask("Enable Scrapy multi-hop link pre-crawl if installed? [y/N, default: N]: ", "n").lower()
+    scrapy_crawl = scrapy_ans in ("y", "yes", "1", "true")
+
     is_brute = mode_choice == "2"
     is_index = mode_choice == "3"
     default_min = 1 if info["detected_pad"] > 0 else (info["detected_value"] or 1)
@@ -2236,6 +2997,7 @@ def interactive_menu(initial_url: str | None = None):
     steps = 0
     end_id = None
     pattern = None
+    no_string_markers: list[str] = []
     index_out = None
     map_out = None
     store_out = None
@@ -2279,6 +3041,9 @@ def interactive_menu(initial_url: str | None = None):
                     except ValueError:
                         print(f"{RED}[!] Invalid integer input. Aborting.{RESET}")
                         sys.exit(1)
+        custom_soft_404 = ask("Optional custom soft-404 text marker (blank to skip): ", "")
+        if custom_soft_404:
+            no_string_markers = [custom_soft_404]
         try:
             concurrency = int(ask("Concurrency [default: 4]: ", "4"))
             delay = float(ask("Polite delay in seconds [default: 0.25]: ", "0.25"))
@@ -2308,6 +3073,17 @@ def interactive_menu(initial_url: str | None = None):
         "discover_from": None,
         "sample_random": 0,
         "force_sequential": False,
+        "proxies": proxies,
+        "proxy_list": proxy_list_path,
+        "random_agent": random_agent,
+        "no_string": no_string_markers,
+        "atscan_dork": atscan_dork,
+        "atscan_engine": "1,2",
+        "atscan_level": 10,
+        "atscan_getlinks": False,
+        "atscan_brute": None,
+        "scrapy_crawl": scrapy_crawl,
+        "scrapy_depth": 2,
         "concurrency": concurrency,
         "delay": delay,
         "max_pages": 5,
@@ -2329,6 +3105,7 @@ def interactive_menu(initial_url: str | None = None):
         "checkpoint_every": 25,
         "store": store_out,
         "download": False,
+        "downloader": "auto",
         "browser": False,
     }
 
@@ -2383,23 +3160,32 @@ def main(argv=None):
     epilog_text = f"""
 {BOLD}EXAMPLES:{RESET}
   {CYAN}1. Pixhost Gallery Site-Index Crawl (Range LpsJ7..LpsK2 in Base36/Base62):{RESET}
-     python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --end-id LpsK2 --alphabet base36 --index-out site-index.json --map-out site-map.md
+     python3 url_scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --end-id LpsK2 --alphabet base36 --index-out site-index.json --map-out site-map.md
 
   {CYAN}2. Pattern-Driven Gallery Crawl (e.g., LpsJ7..LpsJ9, LpsK0..LpsK2):{RESET}
-     python3 scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --pattern "Lps[J-K][0-9]" --index-out site-index.json --map-out site-map.md --resume
+     python3 url_scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --pattern "Lps[J-K][0-9]" --index-out site-index.json --map-out site-map.md --resume
 
   {CYAN}3. Zero-Padded Sequence Brute Force (001 to 050):{RESET}
-     python3 scraper.py --brute -u "https://target.com/img_{{}}.jpg" --min 1 --max 50 --pad 3 --store valid.txt
+     python3 url_scraper.py --brute -u "https://target.com/img_{{}}.jpg" --min 1 --max 50 --pad 3 --store valid.txt
 
-  {CYAN}4. Stealth Extraction with Custom WAF/Auth Headers:{RESET}
-     python3 scraper.py --scrape -u https://target.com -A "Googlebot/2.1" -H "Authorization: Bearer token123"
+  {CYAN}4. High-Entropy Goonbox ATSCAN Dork Harvest + Walk with Proxy/UA Rotation:{RESET}
+     python3 url_scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" --atscan-dork "site:goonbox.cr/a/" --walk --random-agent --proxy-list proxies.txt --index-out goonbox.json
 
-  {CYAN}5. Launch Interactive Console Menu:{RESET}
-     python3 scraper.py --menu
+  {CYAN}5. Scrapy Multi-Hop Spider + Unified SiteIndex Ingestion:{RESET}
+     python3 url_scraper.py --index -u "https://target.com/hub" --scrapy-crawl --scrapy-depth 2 --walk --index-out site-index.json
+
+  {CYAN}6. Emit Targeted Candidate Wordlist Without Network Probes:{RESET}
+     python3 url_scraper.py -u "https://goonbox.cr/a/d3DNEwfG68R" --sample-random 5000 --emit-wordlist slugs.txt
+
+  {CYAN}7. Enumerate Unlisted /a/ Slugs on a Self-Hosted Site (wordlist + external delegate):{RESET}
+     python3 url_scraper.py --index -u "https://selfhost.example/a/Ab3x9" --ids-file slugs.txt --atscan-brute slugs.txt --walk --resume --index-out selfhost.json
+
+  {CYAN}8. Launch Interactive Console Menu:{RESET}
+     python3 url_scraper.py --menu
 """
 
     parser = argparse.ArgumentParser(
-        description=f"{MAGENTA}{BOLD}Ψ-4ndr0666 High-Performance Omni-Enumerator & Site-Index Crawler (v5.3.0-CERTIFIED){RESET}",
+        description=f"{MAGENTA}{BOLD}Ψ-4ndr0666 High-Performance Omni-Enumerator & Site-Index Crawler (v6.0.0-CERTIFIED){RESET}",
         formatter_class=argparse.RawTextHelpFormatter,
         epilog=epilog_text,
     )
@@ -2457,6 +3243,7 @@ def main(argv=None):
     parser.add_argument("--discover-from", action="append", default=[], help="Repeatable hub URL or local HTML/JSON/text file to harvest high-entropy/random album slugs from (--index)")
     parser.add_argument("--sample-random", type=int, default=0, help="Generate N CSPRNG random IDs via secrets.choice (--index)")
     parser.add_argument("--force-sequential", action="store_true", help="Override the >=48-bit high-entropy guard and allow sequential stepping/--auto-expand")
+    parser.add_argument("--emit-wordlist", type=str, metavar="FILE", help="Write candidate IDs (from --pattern/--sample-random/--radius/etc.) to FILE and exit without probing")
     parser.add_argument("--concurrency", type=int, default=10, help="Concurrent gallery requests (--index, default: 10)")
     parser.add_argument("--delay", type=float, default=0.0, help="Per-request polite delay in seconds (--index)")
     parser.add_argument("--max-pages", type=int, default=5, help="Max pagination pages per gallery (--index, default: 5)")
@@ -2492,10 +3279,84 @@ def main(argv=None):
         help="Custom headers (Format: 'Key: Value')",
     )
     parser.add_argument("-A", "--user-agent", help="Override default User-Agent")
+    parser.add_argument(
+        "--random-agent",
+        action="store_true",
+        help="Rotate User-Agent headers per request across modern browser profiles",
+    )
+    parser.add_argument(
+        "--proxy",
+        type=str,
+        default=None,
+        help="Single upstream proxy URL (e.g. http://127.0.0.1:8080 or socks5://127.0.0.1:9050)",
+    )
+    parser.add_argument(
+        "--proxy-list",
+        type=str,
+        default=None,
+        help="Path to newline-delimited proxy list for round-robin rotation",
+    )
+    parser.add_argument(
+        "--no-string",
+        action="append",
+        default=[],
+        help="Repeatable substring marking a soft-404 response body or title",
+    )
+
+    # External ATSCAN & Scrapy Subsystem Delegates (optional; degrade gracefully if absent)
+    parser.add_argument(
+        "--atscan-dork",
+        type=str,
+        default=None,
+        help="Delegate search-engine dork seed harvesting to external `atscan` binary (e.g. 'site:goonbox.cr/a/', or 'auto' to derive from -u)",
+    )
+    parser.add_argument(
+        "--atscan-engine",
+        type=str,
+        default="1,2",
+        help="Search engine IDs passed to ATSCAN -m flag (default: '1,2')",
+    )
+    parser.add_argument(
+        "--atscan-level",
+        type=int,
+        default=10,
+        help="Concurrency thread level passed to ATSCAN --level (default: 10)",
+    )
+    parser.add_argument(
+        "--atscan-getlinks",
+        action="store_true",
+        help="Pass --getlinks to ATSCAN to extract outbound links inside dorked pages",
+    )
+    parser.add_argument(
+        "--atscan-brute",
+        type=str,
+        metavar="FILE",
+        default=None,
+        help="Delegate wordlist brute-force to external `atscan` binary using FILE as candidate wordlist "
+        "(internal brute matrix is skipped in --brute mode when ATSCAN is available; discovered URLs merge into results)",
+    )
+    parser.add_argument(
+        "--scrapy-crawl",
+        action="store_true",
+        help="Delegate multi-hop link discovery to an ephemeral Scrapy spider (`scrapy runspider`) before indexing/scraping",
+    )
+    parser.add_argument(
+        "--scrapy-depth",
+        type=int,
+        default=2,
+        help="DEPTH_LIMIT for ephemeral Scrapy spider (default: 2)",
+    )
 
     parser.add_argument("--browser", action="store_true", help="Open discovered assets in browser")
     parser.add_argument("--store", type=str, metavar="FILE", help="Save discovered assets to file (Idempotent)")
-    parser.add_argument("--download", action="store_true", help="Download assets via gallery-dl subsystem")
+    parser.add_argument("--download", action="store_true", help="Download assets via gallery-dl or aria2c subsystem")
+    parser.add_argument(
+        "--downloader",
+        type=str,
+        choices=("auto", "gallery-dl", "aria2c"),
+        default="auto",
+        help="Downloader backend for --download (default: auto = gallery-dl then aria2c fallback)",
+    )
     parser.add_argument("--benchmark-workload", type=int, default=0, help=argparse.SUPPRESS)
 
     if len(effective_argv) == 0:
@@ -2503,6 +3364,9 @@ def main(argv=None):
             exec_args = interactive_menu()
             custom_headers = []
             timeout = 15.0
+            proxies = exec_args.get("proxies") or []
+            random_agent = bool(exec_args.get("random_agent", False))
+            no_string_markers = exec_args.get("no_string") or []
         else:
             parser.print_help()
             sys.exit(1)
@@ -2513,14 +3377,90 @@ def main(argv=None):
             _run_benchmark_workload(args.benchmark_workload)
             return 0
 
+        raw_url = args.url or args.positional_url
+
+        if args.emit_wordlist:
+            _, seed_id = extract_gallery_template(raw_url) if raw_url else ("", "")
+            eff_alphabet = auto_resolve_alphabet_for_seed(seed_id, args.alphabet)
+            explicit_ids = _load_ids_from_args(args.ids, args.ids_file)
+            wordlist = build_candidate_wordlist(
+                seed_id=seed_id,
+                alphabet_spec=eff_alphabet,
+                steps=args.steps,
+                radius=args.radius,
+                end_id=args.end_id,
+                explicit_ids=explicit_ids or None,
+                pattern=args.pattern,
+                sample_random=args.sample_random,
+                random_length=len(seed_id) if seed_id else 11,
+                max_ids=args.max_ids,
+            )
+            if not wordlist:
+                print(
+                    f"{RED}[!] Error: --emit-wordlist produced zero IDs. Provide a seed URL, --pattern, --ids, or --sample-random.{RESET}"
+                )
+                sys.exit(1)
+            out_path = Path(args.emit_wordlist)
+            _atomic_write_text(out_path, "\n".join(wordlist) + "\n")
+            print(f"{GREEN}[+] Wordlist Emitted: {len(wordlist)} candidate slugs -> {out_path}{RESET}")
+            _log_event(f"mode=emit-wordlist target=- emitted={len(wordlist)} -> {out_path}")
+            return 0
+
         custom_headers = list(args.header)
         if args.user_agent:
             custom_headers.append(f"User-Agent: {args.user_agent}")
         timeout = float(args.timeout)
+        proxies = _load_proxies(args.proxy, args.proxy_list)
+        random_agent = bool(args.random_agent)
+        no_string_markers = list(args.no_string)
 
-        raw_url = args.url or args.positional_url
         if args.menu:
             exec_args = interactive_menu(initial_url=raw_url)
+            if proxies:
+                exec_args["proxies"] = list(dict.fromkeys([*(exec_args.get("proxies") or []), *proxies]))
+            if args.proxy_list:
+                exec_args["proxy_list"] = args.proxy_list
+            if random_agent:
+                exec_args["random_agent"] = True
+            if no_string_markers:
+                exec_args["no_string"] = list(dict.fromkeys([*(exec_args.get("no_string") or []), *no_string_markers]))
+            if args.atscan_dork:
+                exec_args["atscan_dork"] = args.atscan_dork
+            if args.atscan_getlinks:
+                exec_args["atscan_getlinks"] = True
+            if args.atscan_brute:
+                exec_args["atscan_brute"] = args.atscan_brute
+            if args.scrapy_crawl:
+                exec_args["scrapy_crawl"] = True
+            # Honor CLI-only flags the interactive menu never prompts for
+            # (explicit CLI values override menu defaults for these fields).
+            if args.store:
+                exec_args["store"] = args.store
+            if args.download:
+                exec_args["download"] = True
+            if args.downloader != "auto":
+                exec_args["downloader"] = args.downloader
+            if args.browser:
+                exec_args["browser"] = True
+            if args.max_ids != 10000:
+                exec_args["max_ids"] = args.max_ids
+            if args.max_waves != 1:
+                exec_args["max_waves"] = args.max_waves
+            if args.checkpoint_every != 25:
+                exec_args["checkpoint_every"] = args.checkpoint_every
+            if args.radius > 0:
+                exec_args["radius"] = args.radius
+            if args.force_sequential:
+                exec_args["force_sequential"] = True
+            if args.sample_random > 0:
+                exec_args["sample_random"] = args.sample_random
+            if args.discover_from:
+                exec_args["discover_from"] = list(args.discover_from)
+            if args.overwrite:
+                exec_args["overwrite"] = True
+            proxies = exec_args.get("proxies") or []
+            random_agent = bool(exec_args.get("random_agent", False))
+            no_string_markers = exec_args.get("no_string") or []
         else:
             if not raw_url:
                 print(
@@ -2539,6 +3479,8 @@ def main(argv=None):
                 args.ids_file is not None,
                 args.pattern is not None,
                 bool(args.discover_from),
+                bool(args.atscan_dork),
+                args.atscan_brute is not None,
                 args.sample_random > 0,
                 args.index_out is not None,
                 args.map_out is not None,
@@ -2593,6 +3535,17 @@ def main(argv=None):
                 "discover_from": list(args.discover_from) or None,
                 "sample_random": args.sample_random,
                 "force_sequential": args.force_sequential,
+                "proxies": proxies,
+                "proxy_list": args.proxy_list,
+                "random_agent": random_agent,
+                "no_string": no_string_markers,
+                "atscan_dork": args.atscan_dork,
+                "atscan_engine": args.atscan_engine,
+                "atscan_level": args.atscan_level,
+                "atscan_getlinks": args.atscan_getlinks,
+                "atscan_brute": args.atscan_brute,
+                "scrapy_crawl": args.scrapy_crawl,
+                "scrapy_depth": args.scrapy_depth,
                 "concurrency": args.concurrency,
                 "delay": args.delay,
                 "max_pages": args.max_pages,
@@ -2614,13 +3567,19 @@ def main(argv=None):
                 "checkpoint_every": args.checkpoint_every,
                 "store": args.store,
                 "download": args.download,
+                "downloader": args.downloader,
                 "browser": args.browser,
             }
 
     try:
-        found_urls = asyncio.run(
-            execute_sequence({"headers": custom_headers, "timeout": timeout}, exec_args)
-        )
+        engine_kwargs = {
+            "headers": custom_headers,
+            "timeout": timeout,
+            "proxies": proxies,
+            "random_agent": random_agent,
+            "extra_soft_404_markers": no_string_markers,
+        }
+        found_urls = asyncio.run(execute_sequence(engine_kwargs, exec_args))
 
         if found_urls:
             print(f"\n{CYAN}--- Post-Exploitation Integrations ---{RESET}")
@@ -2644,7 +3603,15 @@ def main(argv=None):
                     AkashaIntegrator.store_idempotent(found_urls, store_file)
 
             if exec_args.get("download"):
-                AkashaIntegrator.delegate_gallerydl(found_urls, DOWNLOADS_DIR)
+                dl_backend = exec_args.get("downloader", "auto")
+                if dl_backend == "aria2c" or (
+                    dl_backend == "auto"
+                    and not shutil.which("gallery-dl")
+                    and shutil.which("aria2c")
+                ):
+                    AkashaIntegrator.delegate_aria2c(found_urls, DOWNLOADS_DIR)
+                else:
+                    AkashaIntegrator.delegate_gallerydl(found_urls, DOWNLOADS_DIR)
             elif sys.stdin.isatty():
                 ans = (
                     input(

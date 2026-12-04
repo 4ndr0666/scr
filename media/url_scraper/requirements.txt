@@ -1,11 +1,8 @@
-# requirements.txt
-httpx
+# requirements.txt (optional accelerators & external Python integrations for scraper.py v6.0.0)
+httpx[http2,socks]
 beautifulsoup4
 lxml
 certifi
 platformdirs
 gallery-dl
-h2
-asyncio
-async-timeout
-requests
+scrapy
