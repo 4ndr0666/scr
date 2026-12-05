@@ -693,8 +693,7 @@ check_deps() {
     fi
     local _ff_err=""
     if ! _ff_err="$(ffmpeg -version 2>&1 >/dev/null)"; then
-        printf '%s
-' "$_ff_err" >&2
+        printf '%s\n' "$_ff_err" >&2
         die "ffmpeg failed to initialize (shared library / symbol lookup mismatch). Update ffmpeg and its libraries (e.g. 'sudo pacman -Syu ffmpeg libplacebo')."
     fi
 }
@@ -972,7 +971,7 @@ run_ffmpeg() {
     local effective_timeout="${override_timeout:-$FFX_TIMEOUT}"
     debug_log "ffmpeg $(printf '%q ' "$@")"
     local ec=0 attempt=0 max_attempts=$((FFX_RETRY+1)) stage="" log
-    local -a args=("$@") base=(ffmpeg -nostdin -hide_banner) status=()
+    local -a args=("$@") base=(ffmpeg -nostdin -hide_banner)
     local encoded_with_x265=false qp_zero=false arg_index
     for ((arg_index=0; arg_index+1<${#args[@]}; arg_index++)); do
         [[ "${args[$arg_index]}" != -c:v || "${args[$((arg_index+1))]}" != libx265 ]] || encoded_with_x265=true
@@ -1019,14 +1018,16 @@ run_ffmpeg() {
             wait "$FFX_LOG_PID" || { warn "Live logging failed"; ec=1; }
             FFX_LOG_PID=""
         fi
-        cat -- "$log" >> "$LOG_FILE" || { warn "Cannot append FFmpeg log: $LOG_FILE"; return 1; }
+        cat -- "$log" >> "$LOG_FILE" || { rm -f -- "$log" 2>/dev/null || true; warn "Cannot append FFmpeg log: $LOG_FILE"; return 1; }
         if ((ec==0)) && [[ -n "$stage" ]]; then
             if [[ -s "$stage" ]] && check_moov_atom "$stage" && mv -f -- "$stage" "$output_path"; then
+                rm -f -- "$log" 2>/dev/null || true
                 return 0
             fi
             ec=1
             warn "FFmpeg returned success without a readable complete artifact: $output_path"
         elif ((ec==0)); then
+            rm -f -- "$log" 2>/dev/null || true
             return 0
         fi
         [[ -z "$stage" ]] || rm -f -- "$stage" 2>/dev/null || true
@@ -1359,8 +1360,21 @@ fps_equals() {
 # oversight.
 # =============================================================================
 check_moov_atom() {
-    ffprobe -v error -show_entries format=duration \
-        -of default=noprint_wrappers=1:nokey=1 "$1" >/dev/null 2>&1
+    local f="$1" raw_es=0 out
+    [[ -s "$f" ]] || return 1
+    case "${f##*.}" in
+        h264|H264|h265|H265|hevc|HEVC) raw_es=1 ;;
+    esac
+    out="$(ffprobe -v error -show_entries format=duration:stream=codec_type \
+        -of default=noprint_wrappers=1 "$f" 2>/dev/null)" || return 1
+    awk -v raw_es="$raw_es" '
+        /^codec_type=/ { streams++ }
+        /^duration=/ {
+            val = substr($0, 10)
+            if (val ~ /^[0-9]+(\.[0-9]+)?$/ && val + 0 > 0) dur_ok = 1
+        }
+        END { exit !(streams > 0 && (raw_es || dur_ok)) }
+    ' <<< "$out"
 }
 
 # faststart_flags_for OUTPUT: prints "-movflags" "+faststart" (one per line)
@@ -1464,7 +1478,7 @@ check_dts_for_file() {
     ffprobe -v error -select_streams v \
         -show_entries frame=pkt_dts_time \
         -of csv=p=0 "$1" 2>/dev/null |
-    awk '$1 ~ /^-?[0-9]/ { v = $1 + 0; if (seen && v < p) exit 1; p = v; seen = 1 }'
+    awk '$1 ~ /^-?[0-9]/ { v = $1 + 0; if (seen && v < p) exit 1; p = v; seen = 1 } END { exit !seen }'
 }
 
 fix_dts() {
@@ -1659,9 +1673,8 @@ record_job_failure() {
     local job_dir="$1" bad_file="$2" reason="${3:-corrupt or unreadable media stream}"
     mkdir -p -- "$job_dir" 2>/dev/null || return 0
     local abs_bad; abs_bad="$(absolute_path "$bad_file" 2>/dev/null || printf '%s' "$bad_file")"
-    reason="${reason//$'
-'/ }"
-    reason="${reason//$'	'/ }"
+    reason="${reason//$'\n'/ }"
+    reason="${reason//$'\t'/ }"
     local fail_file="$job_dir/job.failed"
     local tmp_f; tmp_f=$(mktemp -p "$job_dir" .failed.XXXXXXXX) || return 0
     if [[ -f "$fail_file" ]]; then
@@ -1721,11 +1734,11 @@ auto_repair_media_file() {
             return 0
         fi
         rm -f -- "$fixed_img" 2>/dev/null || true
-        if command_exists magick && magick "$bad_file[0]" "$fixed_img" >/dev/null 2>&1 && [[ -s "$fixed_img" ]]; then
+        if command_exists magick && magick "${bad_file}[0]" "$fixed_img" >/dev/null 2>&1 && [[ -s "$fixed_img" ]]; then
             say "Repaired image '$(basename -- "$bad_file")' via ImageMagick." >&2
             printf '%s' "$fixed_img"
             return 0
-        elif command_exists convert && convert "$bad_file[0]" "$fixed_img" >/dev/null 2>&1 && [[ -s "$fixed_img" ]]; then
+        elif command_exists convert && convert "${bad_file}[0]" "$fixed_img" >/dev/null 2>&1 && [[ -s "$fixed_img" ]]; then
             say "Repaired image '$(basename -- "$bad_file")' via convert." >&2
             printf '%s' "$fixed_img"
             return 0
@@ -2789,6 +2802,7 @@ cmd_resume() {
             cmd_resume --history
             return 0
         fi
+        [[ "$picked_idx" =~ ^[1-9][0-9]*$ ]] && (( picked_idx <= ${#rows[@]} )) || die "Invalid resume selection: $picked_idx"
         IFS=$'\t' read -r upd jid jcmd prog out cwd jdir fcnt scmd <<< "${rows[$((picked_idx-1))]}"
         _execute_resumed_job "$jdir" "interactive"
         return $?
@@ -3035,7 +3049,6 @@ build_composite() {
         || die "build_composite(${n}): ffmpeg failed." "$output"
 
     [[ "$DRY_RUN" == true ]] || check_moov_atom "$output" || die "Composite output is unreadable; no input-dropping fallback is permitted." "$output"
-    [[ "$DRY_RUN" == true ]] || check_moov_atom "$output" || die "build_composite: moov atom missing in '$(basename "$output")'"
     verbose_log "build_composite: complete -> $(basename "$output")"
 }
 
@@ -3055,8 +3068,8 @@ composite_pair_lossless() {
     verbose_log "composite_pair_lossless: canvas height=${mh}"
 
     local fc
-    fc="[0:v]scale=-2:${mh}:flags=lanczos,setsar=1[v0];"
-    fc+="[1:v]scale=-2:${mh}:flags=lanczos,setsar=1[v1];"
+    fc="[0:v]scale=-2:${mh}:flags=lanczos,format=${ADV_PIX_FMT},setsar=1[v0];"
+    fc+="[1:v]scale=-2:${mh}:flags=lanczos,format=${ADV_PIX_FMT},setsar=1[v1];"
     fc+="[v0][v1]hstack=inputs=2[vout]"
 
     local -a args=("-y" "-i" "$file1" "-i" "$file2")
@@ -3085,7 +3098,7 @@ composite_pair_lossless() {
         args+=("-filter_complex" "$fc" "-map" "[vout]" "-an")
     fi
 
-    args+=("-c:v" "$ADV_CODEC" "-qp" "0" "-preset" "$ADV_PRESET" "-r" "${SPECIFIC_FPS:-$ADV_FPS}" "-video_track_timescale" "90000" "-movflags" "+faststart" "$out")
+    args+=("-c:v" "$ADV_CODEC" "-qp" "0" "-preset" "$ADV_PRESET" "-pix_fmt" "$ADV_PIX_FMT" "-r" "${SPECIFIC_FPS:-$ADV_FPS}" "-video_track_timescale" "90000" "-movflags" "+faststart" "$out")
     run_ffmpeg --ffx-output "$out" "${args[@]}" || die "composite_pair_lossless: ffmpeg failed." "$out"
     printf '%s' "$out"
 }
@@ -3899,7 +3912,7 @@ cmd_merge() {
 
     # ── FAST PATH ─────────────────────────────────────────────────────────────
     if [[ "$uniform" == true && "$REMOVE_AUDIO" != true ]]; then
-        preflight_space "$(dirname -- "$output")" 1 "${files[@]}"
+        preflight_space "$(dirname -- "$output")" 2 "${files[@]}"
         verbose_log "merge: fast path — all ${#files[@]} inputs conformant; skipping re-encode."
         local concat_list; concat_list="$(mktemp_ffx .txt)"
         for f in "${files[@]}"; do
@@ -4111,12 +4124,15 @@ cmd_probe() {
     local sz=0 res fps dur fmt
     sz="$(stat -c '%s' "$input" 2>/dev/null || stat -f '%z' "$input" 2>/dev/null || echo 0)"
     res="$(ffprobe -v error -select_streams v:0 \
-        -show_entries stream=width,height -of csv=p=0:s=x "$input" 2>/dev/null || echo unknown)"
+        -show_entries stream=width,height -of csv=p=0:s=x "$input" 2>/dev/null | head -n 1 || true)"
+    res="${res:-unknown}"
     fps="$(get_fps "$input")"
     dur="$(ffprobe -v error -show_entries format=duration \
-        -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null || echo 0)"
+        -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -n 1 || true)"
+    dur="${dur:-0}"
     fmt="$(ffprobe -v error -show_entries format=format_name \
-        -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null || echo unknown)"
+        -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -n 1 || true)"
+    fmt="${fmt:-unknown}"
 
     printf '%b# === FFX Probe ===%b\n'  "${CYAN}${BOLD}" "${RESET}"
     printf '%bFile:%b       %s\n'       "${CYAN}" "${RESET}" "$input"
@@ -4192,8 +4208,9 @@ cmd_process() {
     local fixed; capture_value fixed ensure_dts_correct "$input" || die "DTS fix failed: $input"
 
     if [[ "$MAX_1080" == true ]]; then
-        local w h
-        IFS=' ' read -r w h < <(probe_wh "$fixed")
+        local w="" h=""
+        IFS=' ' read -r w h < <(probe_wh "$fixed") || true
+        [[ "$w" =~ ^[1-9][0-9]*$ && "$h" =~ ^[1-9][0-9]*$ ]] || die "process --max-1080: cannot determine dimensions of '$fixed'"
         ADV_RES=$(awk -v w="$w" -v h="$h" 'BEGIN{r=1; if(w>1920)r=1920/w; if(h*r>1080)r=1080/h; printf "%dx%d",int(w*r/2)*2,int(h*r/2)*2}')
     fi
 
@@ -4289,6 +4306,7 @@ cmd_looperang() {
     run_ffmpeg --ffx-output "$output" -y -i "$input" -filter_complex "$fc" -map "$video_map" "${audio[@]}" -r "$fps" \
         -c:v "$ADV_CODEC" -qp 0 -preset ultrafast "$output" || die "looperang failed" "$output"
     auto_clean "$output"
+    ensure_faststart "$output" || die "looperang: cannot establish faststart" "$output"
     say "Looperang: $output"
 }
 
@@ -4356,6 +4374,7 @@ cmd_slowmo() {
 
     run_ffmpeg --ffx-output "$output" "${ffa[@]}" || die "slowmo failed." "$output"
     [[ "$DRY_RUN" == true ]] || check_moov_atom "$output" || moov_fallback "$input" "$output"
+    [[ "$DRY_RUN" == true ]] || check_moov_atom "$output" || die "moov atom missing: $output"
     auto_clean "$output"
     say "Slow motion: $output"
 }
@@ -4366,7 +4385,7 @@ cmd_slowmo() {
 cmd_fix() {
     advanced_prompt
     [[ -z "$SPECIFIC_FPS" ]] || FORCE_CFR=true
-    local input="" output="${GLOBAL_OUTPUT_FILE:-}"
+    local input="" output="${GLOBAL_OUTPUT_FILE:-}" salvage=false
     local -a args=()
 
     while [[ $# -gt 0 ]]; do
@@ -4377,6 +4396,7 @@ cmd_fix() {
             -o|--output)        [[ $# -ge 2 && -n "$2" ]] || die "Option '$1' requires an argument."; output="$2"; shift 2 ;;
             --reference) [[ $# -ge 2 ]] || die "Missing reference"; FIX_REFERENCE="$2"; shift 2 ;;
             --cfr) FORCE_CFR=true; shift ;;
+            --salvage) salvage=true; shift ;;
             -*) die "Unknown fix option: $1" ;;
             *)                  args+=("$1"); shift ;;
         esac
@@ -4388,11 +4408,22 @@ cmd_fix() {
     [[ -f "$input" ]] || die "File not found: $input"
 
     local bare; bare="$(basename "${input%.*}")"
-    if [[ "$FORCE_CFR" == true ]]; then
-        local working="$input"
+    local working="$input"
+    if [[ "$DRY_RUN" != true || -n "$FIX_REFERENCE" ]]; then
         if [[ -n "$FIX_REFERENCE" ]]; then
-            capture_value working recover_container "$input" "$FIX_REFERENCE" || die "Container recovery failed; source retained"
+            if ! capture_value working recover_container "$input" "$FIX_REFERENCE"; then
+                if [[ "$salvage" == true ]]; then
+                    capture_value working auto_repair_media_file "$input" "$FIX_REFERENCE" || die "Container recovery and salvage failed; source retained"
+                else
+                    die "Container recovery failed; source retained"
+                fi
+            fi
+        elif [[ "$salvage" == true ]] || ! check_moov_atom "$working"; then
+            capture_value working auto_repair_media_file "$input" || die "Container/stream salvage failed; source retained"
         fi
+    fi
+
+    if [[ "$FORCE_CFR" == true ]]; then
         SPECIFIC_FPS="${SPECIFIC_FPS:-$ADV_FPS}"
         output="${output:-$OUTPUT_DIR/${bare}_fixed.$ADV_CONTAINER}"
         cmd_process "$working" -o "$output"
@@ -4408,15 +4439,13 @@ cmd_fix() {
         run_ffmpeg -y -i "$input" -c copy "$output"
         return 0
     fi
-    local working="$input" fixed
-    if [[ -n "$FIX_REFERENCE" ]]; then
-        capture_value working recover_container "$input" "$FIX_REFERENCE" || die "Container recovery failed; source retained"
-    fi
+    local fixed
     capture_value fixed ensure_dts_correct "$working" || die "fix: DTS correction failed."
     local -a audio fs
     mapfile -t audio < <(get_audio_opts_array)
     mapfile -t fs < <(faststart_flags_for "$output")
     run_ffmpeg --ffx-output "$output" -y -i "$fixed" -map 0 -c copy "${audio[@]}" "${fs[@]}" "$output" || die "fix: remux failed" "$output"
+    auto_clean "$output"
     ensure_faststart "$output" || die "fix: cannot establish faststart" "$output"
     say "Fixed: $output"
 }
@@ -4571,9 +4600,13 @@ cmd_clip() {
     awk -v a="$seconds_start" -v b="$seconds_end" 'BEGIN{exit !(b>a)}' || die "Clip end must follow start"
     [[ -z "$st" || -z "$et" ]] && die "clip: start and end times are required."
 
-    local -a aopts; mapfile -t aopts < <(get_audio_opts_array)
-    run_ffmpeg --ffx-output "$output" -y -ss "$st" -to "$et" -i "$input" -c copy "${aopts[@]}" "$output" \
+    local -a aopts clip_fs
+    mapfile -t aopts < <(get_audio_opts_array)
+    mapfile -t clip_fs < <(faststart_flags_for "$output")
+    run_ffmpeg --ffx-output "$output" -y -avoid_negative_ts make_zero -ss "$st" -to "$et" -i "$input" -c copy "${aopts[@]}" "${clip_fs[@]}" "$output" \
         || die "clip failed. If stream copy errors, process the source first." "$output"
+    auto_clean "$output"
+    ensure_faststart "$output" || die "clip: cannot establish faststart" "$output"
     say "Clip: $output"
 }
 
@@ -4650,6 +4683,7 @@ cmd_filter() {
         || die "filter: ffmpeg failed." "$output"
 
     [[ "$DRY_RUN" == true ]] || check_moov_atom "$output" || moov_fallback "$fixed" "$output"
+    [[ "$DRY_RUN" == true ]] || check_moov_atom "$output" || die "moov atom missing: $output"
     auto_clean "$output"
     say "Filtered [${preset}]: $output"
 }
@@ -5187,18 +5221,34 @@ recover_container() {
         printf '%s' "$input"; return 0
     fi
     command_exists untrunc || { warn "Unreadable container needs the optional untrunc executable and a matching reference"; return 1; }
-    local dir target recovered="" file status=0
+    preflight_space "$FFX_RUN_DIR" 2 "$input"
+    local dir target recovered="" file rc=0 ref_abs
+    ref_abs="$(absolute_path "$reference")" || return 1
     dir=$(mktemp -d -p "$FFX_RUN_DIR" recovery.XXXXXXXX) || return 1
     target="$dir/damaged.${input##*.}"
     cp -- "$input" "$target" || return 1
-    timeout --kill-after=5 "$FFX_TIMEOUT" untrunc "$(absolute_path "$reference")" "$target" >&2 &
+    timeout --kill-after=5 "$FFX_TIMEOUT" untrunc "$ref_abs" "$target" >&2 &
     FFX_WORKER_PID=$!
-    wait "$FFX_WORKER_PID" || status=$?
+    wait "$FFX_WORKER_PID" || rc=$?
     FFX_WORKER_PID=""
-    ((status==0)) || return "$status"
-    for file in "${target}_fixed.mp4" "${target%.*}_fixed.mp4" "${target}_fixed.${target##*.}"; do
-        if [[ -s "$file" ]] && check_moov_atom "$file"; then recovered="$file"; break; fi
-    done
+    if ((rc==0)); then
+        for file in "${target}_fixed.mp4" "${target%.*}_fixed.mp4" "${target}_fixed.${target##*.}"; do
+            if [[ -s "$file" ]] && check_moov_atom "$file"; then recovered="$file"; break; fi
+        done
+    fi
+    if [[ -z "$recovered" ]]; then
+        verbose_log "recover_container: initial untrunc pass failed (rc=$rc) or unreadable; retrying with -sm -s -dyn."
+        rc=0
+        timeout --kill-after=5 "$FFX_TIMEOUT" untrunc -sm -s -dyn "$ref_abs" "$target" >&2 &
+        FFX_WORKER_PID=$!
+        wait "$FFX_WORKER_PID" || rc=$?
+        FFX_WORKER_PID=""
+        if ((rc==0)); then
+            for file in "${target}_fixed.mp4" "${target%.*}_fixed.mp4" "${target}_fixed.${target##*.}"; do
+                if [[ -s "$file" ]] && check_moov_atom "$file"; then recovered="$file"; break; fi
+            done
+        fi
+    fi
     [[ -n "$recovered" ]] || { warn "untrunc produced no readable repaired container"; return 1; }
     printf '%s' "$recovered"
 }
@@ -5357,7 +5407,7 @@ cmd_web() {
     [[ -s "$input" ]] || die "web requires a nonempty input"
     is_positive_rate "$fps" || die "web FPS must be positive"
     [[ -n "$output" ]] && output=$(ensure_unique_output "$output") || output=$(get_default_filename "$(basename "${input%.*}")" web mp4)
-    [[ "${output##*.}" == mp4 ]] || die "web output must use .mp4" "$output"
+    [[ "${output##*.}" =~ ^[mM][pP]4$ ]] || die "web output must use .mp4" "$output"
     local scale="scale=w='if(gte(iw,ih),-2,min(1080,trunc(iw/2)*2))':h='if(gte(iw,ih),min(1080,trunc(ih/2)*2),-2)',setsar=1"
     local transfer; transfer=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of default=nw=1:nk=1 "$input") || die "Cannot probe web source"
     case "$transfer" in
@@ -5371,6 +5421,7 @@ cmd_web() {
         -r "$fps" -fps_mode cfr -c:v libx264 -preset medium -crf 21 -maxrate "$cap" -bufsize "$buf" \
         -pix_fmt yuv420p -profile:v high -force_key_frames 'expr:gte(t,n_forced*2)' \
         -color_trc bt709 -color_primaries bt709 -colorspace bt709 -map_metadata -1 -movflags +faststart "$output" || die "web encode failed" "$output"
+    ensure_faststart "$output" || die "web: cannot establish faststart" "$output"
     say "Web-ready: $output"
 }
 
@@ -5382,10 +5433,10 @@ cmd_ffmpeg() {
     fi
     timeout --kill-after=5 "$FFX_TIMEOUT" ffmpeg -nostdin "$@" <&0 &
     FFX_WORKER_PID=$!
-    local status=0
-    wait "$FFX_WORKER_PID" || status=$?
+    local rc=0
+    wait "$FFX_WORKER_PID" || rc=$?
     FFX_WORKER_PID=""
-    return "$status"
+    return "$rc"
 }
 
 cmd_ffprobe() {
