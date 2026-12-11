@@ -1,0 +1,16 @@
+[package]
+name = "ndr0service-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core library for 4ndr0service-rs (XDG paths, flock mutex, config, bounded exec, 9 optimizers, Python Hive, purge/prunesys, audit, plugin indexer, systemd, settings, linutil-style task registry)"
+
+[dependencies]
+chrono.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

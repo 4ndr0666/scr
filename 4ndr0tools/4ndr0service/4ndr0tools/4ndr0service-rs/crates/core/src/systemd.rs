@@ -1,0 +1,214 @@
+use std::env;
+use std::fs;
+use std::path::Path;
+
+use crate::audit::provision_auditd_rules;
+use crate::context::SuiteContext;
+use crate::error::{Result, ServiceError};
+use crate::exec::{command_exists, run_bounded};
+use crate::paths::{current_euid, ensure_dir};
+
+/// Render `env_maintenance.service` targeting the active `4ndr0service-rs` binary.
+pub fn render_systemd_service(binary_path: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=4ndr0service-rs Automated Environment Maintenance\n\
+         After=network-online.target\n\n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart={} --report\n\
+         Nice=10\n\
+         IOSchedulingClass=idle\n\n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        binary_path.display()
+    )
+}
+
+/// Render `env_maintenance.timer` (weekly randomized persistent schedule).
+pub fn render_systemd_timer() -> &'static str {
+    "[Unit]\n\
+     Description=Weekly 4ndr0service-rs Environment Maintenance Timer\n\n\
+     [Timer]\n\
+     OnCalendar=weekly\n\
+     RandomizedDelaySec=1h\n\
+     Persistent=true\n\n\
+     [Install]\n\
+     WantedBy=timers.target\n"
+}
+
+/// Deploy patched `env_maintenance.service` and `env_maintenance.timer` to `~/.config/systemd/user/`,
+/// reload systemd user daemon, enable `--now env_maintenance.timer`, and provision auditd rules.
+/// Mirrors `systemd/install_env_maintenance.sh` + `install.sh`.
+pub fn install_systemd_timer(ctx: &SuiteContext) -> Result<()> {
+    ctx.logger
+        .info("=== Installing Systemd Maintenance Timer ===");
+
+    let unit_dir = ctx.paths.systemd_user_dir();
+    let service_path = unit_dir.join("env_maintenance.service");
+    let timer_path = unit_dir.join("env_maintenance.timer");
+    let binary_path =
+        env::current_exe().unwrap_or_else(|_| ctx.paths.bin_dir.join("4ndr0service-rs"));
+
+    let service_body = render_systemd_service(&binary_path);
+    let timer_body = render_systemd_timer();
+
+    if ctx.dry_run {
+        ctx.logger.info(format!(
+            "[DRY-RUN] Would deploy {} and {}, run systemctl --user daemon-reload & enable --now env_maintenance.timer.",
+            service_path.display(),
+            timer_path.display()
+        ));
+        return Ok(());
+    }
+
+    ensure_dir(&unit_dir)?;
+    fs::write(&service_path, service_body)
+        .map_err(|e| ServiceError::io(service_path.display().to_string(), e))?;
+    fs::write(&timer_path, timer_body)
+        .map_err(|e| ServiceError::io(timer_path.display().to_string(), e))?;
+
+    let spec = ctx.exec_spec();
+    if command_exists("systemctl", &ctx.extra_paths) {
+        let _ = run_bounded(
+            &ctx.logger,
+            30,
+            "systemctl --user daemon-reload",
+            "systemctl",
+            &["--user", "daemon-reload"],
+            &spec,
+        );
+        if let Err(err) = run_bounded(
+            &ctx.logger,
+            30,
+            "systemctl --user enable --now env_maintenance.timer",
+            "systemctl",
+            &["--user", "enable", "--now", "env_maintenance.timer"],
+            &spec,
+        ) {
+            ctx.logger
+                .warn(format!("Could not activate user timer immediately: {err}"));
+        }
+    }
+
+    if let Err(err) = provision_auditd_rules(ctx) {
+        ctx.logger
+            .warn(format!("Auditd rule provisioning skipped/warn: {err}"));
+    }
+
+    ctx.logger
+        .ok(format!("Systemd units deployed to {}.", unit_dir.display()));
+    Ok(())
+}
+
+/// Disable and remove user systemd units, lock file, and `/etc/audit/rules.d/4ndr0service.rules`.
+/// Mirrors `install.sh --uninstall`.
+pub fn uninstall_systemd_timer(ctx: &SuiteContext) -> Result<()> {
+    ctx.logger
+        .info("=== Uninstalling Systemd Maintenance Timer & Auditd Rules ===");
+
+    let unit_dir = ctx.paths.systemd_user_dir();
+    let service_path = unit_dir.join("env_maintenance.service");
+    let timer_path = unit_dir.join("env_maintenance.timer");
+    let lock_path = ctx.paths.lock_file_path();
+
+    if ctx.dry_run {
+        ctx.logger.info(format!(
+            "[DRY-RUN] Would disable env_maintenance.timer and remove {}, {}, {}, and /etc/audit/rules.d/4ndr0service.rules.",
+            service_path.display(),
+            timer_path.display(),
+            lock_path.display()
+        ));
+        return Ok(());
+    }
+
+    let spec = ctx.exec_spec();
+    if command_exists("systemctl", &ctx.extra_paths) {
+        let _ = run_bounded(
+            &ctx.logger,
+            30,
+            "systemctl --user disable --now env_maintenance.timer",
+            "systemctl",
+            &["--user", "disable", "--now", "env_maintenance.timer"],
+            &spec,
+        );
+    }
+
+    for p in [&service_path, &timer_path] {
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    if command_exists("systemctl", &ctx.extra_paths) {
+        let _ = run_bounded(
+            &ctx.logger,
+            30,
+            "systemctl --user daemon-reload",
+            "systemctl",
+            &["--user", "daemon-reload"],
+            &spec,
+        );
+    }
+
+    let audit_rules = Path::new("/etc/audit/rules.d/4ndr0service.rules");
+    if audit_rules.exists() {
+        if current_euid() == 0 {
+            let _ = fs::remove_file(audit_rules);
+        } else if command_exists("sudo", &ctx.extra_paths) {
+            let _ = run_bounded(
+                &ctx.logger,
+                30,
+                "remove auditd rules",
+                "sudo",
+                &["rm", "-f", "/etc/audit/rules.d/4ndr0service.rules"],
+                &spec,
+            );
+        }
+    }
+
+    ctx.logger.ok("Systemd maintenance teardown complete.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::SuitePaths;
+    use tempfile::tempdir;
+
+    #[test]
+    fn render_and_sandbox_install_uninstall_roundtrip() {
+        let td = tempdir().expect("tempdir");
+        let paths = SuitePaths::from_sandbox(td.path());
+        let ctx = SuiteContext::init(paths, true, false).expect("init");
+
+        let svc = render_systemd_service(Path::new("/usr/local/bin/4ndr0service-rs"));
+        assert!(svc.contains("ExecStart=/usr/local/bin/4ndr0service-rs --report"));
+        assert!(render_systemd_timer().contains("OnCalendar=weekly"));
+
+        install_systemd_timer(&ctx).expect("install");
+        assert!(ctx
+            .paths
+            .systemd_user_dir()
+            .join("env_maintenance.service")
+            .is_file());
+        assert!(ctx
+            .paths
+            .systemd_user_dir()
+            .join("env_maintenance.timer")
+            .is_file());
+
+        uninstall_systemd_timer(&ctx).expect("uninstall");
+        assert!(!ctx
+            .paths
+            .systemd_user_dir()
+            .join("env_maintenance.service")
+            .exists());
+        assert!(!ctx
+            .paths
+            .systemd_user_dir()
+            .join("env_maintenance.timer")
+            .exists());
+    }
+}

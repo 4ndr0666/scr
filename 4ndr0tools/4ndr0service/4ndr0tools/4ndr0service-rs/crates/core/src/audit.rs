@@ -1,0 +1,404 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use crate::context::SuiteContext;
+use crate::error::{Result, ServiceError};
+use crate::exec::{command_exists, install_sys_pkg, run_bounded};
+use crate::paths::{current_euid, ensure_dir};
+
+/// Structured outcome of a single audit check.
+#[derive(Debug, Clone)]
+pub struct AuditFinding {
+    pub category: String,
+    pub item: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// Aggregated report returned by `run_full_audit`.
+#[derive(Debug, Clone)]
+pub struct AuditReport {
+    pub findings: Vec<AuditFinding>,
+}
+
+impl AuditReport {
+    pub fn passed_count(&self) -> usize {
+        self.findings.iter().filter(|f| f.passed).count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.findings.iter().filter(|f| !f.passed).count()
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.failed_count() == 0
+    }
+}
+
+/// Generate the canonical auditd rules file content watching XDG config/data/cache directories.
+pub fn render_auditd_rules(ctx: &SuiteContext) -> String {
+    format!(
+        "# Managed by 4ndr0service-rs\n\
+         -w {} -p wa -k config_watch\n\
+         -w {} -p wa -k data_watch\n\
+         -w {} -p wa -k cache_watch\n",
+        ctx.paths.xdg_config_home.display(),
+        ctx.paths.xdg_data_home.display(),
+        ctx.paths.xdg_cache_home.display(),
+    )
+}
+
+/// Provision `/etc/audit/rules.d/4ndr0service.rules` and reload via `augenrules --load` or `auditctl -R`.
+pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
+    let rules_path = Path::new("/etc/audit/rules.d/4ndr0service.rules");
+    let content = render_auditd_rules(ctx);
+
+    if ctx.dry_run {
+        ctx.logger.info(format!(
+            "[DRY-RUN] Would write auditd rules to {} and reload auditd.",
+            rules_path.display()
+        ));
+        return Ok(());
+    }
+
+    let spec = ctx.exec_spec();
+    if current_euid() == 0 {
+        if let Some(parent) = rules_path.parent() {
+            ensure_dir(parent)?;
+        }
+        fs::write(rules_path, &content)
+            .map_err(|e| ServiceError::io(rules_path.display().to_string(), e))?;
+    } else if command_exists("sudo", &spec.prepend_paths) {
+        let script = format!(
+            "mkdir -p /etc/audit/rules.d && cat << 'EOF' > /etc/audit/rules.d/4ndr0service.rules\n{content}EOF"
+        );
+        run_bounded(
+            &ctx.logger,
+            30,
+            "provision auditd rules",
+            "sudo",
+            &["bash", "-c", &script],
+            &spec,
+        )?;
+    } else {
+        return Err(ServiceError::MissingDependency(
+            "root privileges or sudo required to provision /etc/audit/rules.d/4ndr0service.rules"
+                .into(),
+        ));
+    }
+
+    if command_exists("augenrules", &spec.prepend_paths) {
+        let cmd = if current_euid() == 0 {
+            "augenrules"
+        } else {
+            "sudo"
+        };
+        let args: &[&str] = if current_euid() == 0 {
+            &["--load"]
+        } else {
+            &["augenrules", "--load"]
+        };
+        let _ = run_bounded(&ctx.logger, 30, "augenrules --load", cmd, args, &spec);
+    } else if command_exists("auditctl", &spec.prepend_paths) {
+        let cmd = if current_euid() == 0 {
+            "auditctl"
+        } else {
+            "sudo"
+        };
+        let args: &[&str] = if current_euid() == 0 {
+            &["-R", "/etc/audit/rules.d/4ndr0service.rules"]
+        } else {
+            &["auditctl", "-R", "/etc/audit/rules.d/4ndr0service.rules"]
+        };
+        let _ = run_bounded(&ctx.logger, 30, "auditctl -R", cmd, args, &spec);
+    }
+
+    ctx.logger
+        .ok("Provisioned /etc/audit/rules.d/4ndr0service.rules.");
+    Ok(())
+}
+
+/// Check `/var/log/pacman.log` for `"duplicated database entry"` warnings.
+pub fn check_pacman_dupes(pacman_log: &Path) -> (bool, String) {
+    let Ok(raw) = fs::read_to_string(pacman_log) else {
+        return (true, "pacman.log not present (skipped)".into());
+    };
+    let dupes = raw
+        .lines()
+        .filter(|l| l.contains("duplicated database entry"))
+        .count();
+    if dupes > 0 {
+        (
+            false,
+            format!("Found {dupes} 'duplicated database entry' line(s) in pacman.log"),
+        )
+    } else {
+        (true, "No duplicated database entries in pacman.log".into())
+    }
+}
+
+/// Run the full environment audit & verification suite (mirrors `test/verify_environment.sh` + `test/final_audit.sh`):
+/// 1. Offensive hives check (+ provisioning in `fix_mode`)
+/// 2. `required_env` resolution check
+/// 3. `directory_vars` existence & writability check (+ `ensure_dir` & `chmod u+w` in `fix_mode`)
+/// 4. `tools` PATH availability (+ `install_sys_pkg` in `fix_mode`)
+/// 5. Systemd user bus & `env_maintenance.timer` active check (+ enable/start in `fix_mode`)
+/// 6. Auditd rules check (+ `provision_auditd_rules` in `fix_mode`)
+/// 7. Pacman duplicated database entry scan
+pub fn run_full_audit(ctx: &SuiteContext) -> Result<AuditReport> {
+    ctx.logger.info(format!(
+        "=== Starting Environment Audit (fix_mode={}, report_mode={}, dry_run={}) ===",
+        ctx.fix_mode, ctx.report_mode, ctx.dry_run
+    ));
+
+    let mut findings = Vec::new();
+    let spec = ctx.exec_spec();
+
+    // 1. Offensive hives
+    for hive in &ctx.config.offensive_hives {
+        let dir = ctx.paths.venv_home.join(hive);
+        if dir.is_dir() {
+            findings.push(AuditFinding {
+                category: "offensive_hives".into(),
+                item: hive.clone(),
+                passed: true,
+                detail: format!("Present at {}", dir.display()),
+            });
+        } else if ctx.fix_mode && !ctx.dry_run {
+            let created = ensure_dir(&dir).is_ok();
+            findings.push(AuditFinding {
+                category: "offensive_hives".into(),
+                item: hive.clone(),
+                passed: created,
+                detail: if created {
+                    format!("Provisioned at {}", dir.display())
+                } else {
+                    format!("Failed provisioning {}", dir.display())
+                },
+            });
+        } else {
+            findings.push(AuditFinding {
+                category: "offensive_hives".into(),
+                item: hive.clone(),
+                passed: false,
+                detail: format!("Missing hive at {}", dir.display()),
+            });
+        }
+    }
+
+    // 2. required_env
+    for var in &ctx.config.required_env {
+        let resolved = ctx.paths.resolve_var(var);
+        let ok = resolved.is_some();
+        findings.push(AuditFinding {
+            category: "required_env".into(),
+            item: var.clone(),
+            passed: ok,
+            detail: resolved
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unset".into()),
+        });
+    }
+
+    // 3. directory_vars
+    for var in &ctx.config.directory_vars {
+        let Some(dir) = ctx.paths.resolve_var(var) else {
+            findings.push(AuditFinding {
+                category: "directory_vars".into(),
+                item: var.clone(),
+                passed: false,
+                detail: "variable unresolved".into(),
+            });
+            continue;
+        };
+
+        if !dir.is_dir() && ctx.fix_mode && !ctx.dry_run {
+            let _ = ensure_dir(&dir);
+        }
+
+        let exists = dir.is_dir();
+        let mut writable = fs::metadata(&dir)
+            .map(|m| m.permissions().mode() & 0o200 != 0)
+            .unwrap_or(false);
+
+        if exists && !writable && ctx.fix_mode && !ctx.dry_run {
+            if let Ok(meta) = fs::metadata(&dir) {
+                let mode = meta.permissions().mode() | 0o200;
+                if fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).is_ok() {
+                    writable = true;
+                }
+            }
+        }
+
+        let passed = exists && writable;
+        findings.push(AuditFinding {
+            category: "directory_vars".into(),
+            item: var.clone(),
+            passed,
+            detail: format!("{} (exists={exists}, writable={writable})", dir.display()),
+        });
+    }
+
+    // 4. tools
+    for tool in &ctx.config.tools {
+        let mut present = command_exists(tool, &ctx.extra_paths);
+        if !present && ctx.fix_mode {
+            let _ = install_sys_pkg(&ctx.logger, tool, ctx.dry_run);
+            present = ctx.dry_run || command_exists(tool, &ctx.extra_paths);
+        }
+        findings.push(AuditFinding {
+            category: "tools".into(),
+            item: tool.clone(),
+            passed: present,
+            detail: if present {
+                "reachable on PATH".into()
+            } else {
+                "not found on PATH".into()
+            },
+        });
+    }
+
+    // 5. Systemd user bus & env_maintenance.timer
+    if command_exists("systemctl", &ctx.extra_paths) {
+        let bus_ok = ctx.dry_run
+            || run_bounded(
+                &ctx.logger,
+                15,
+                "systemctl --user status",
+                "systemctl",
+                &["--user", "is-system-running"],
+                &spec,
+            )
+            .is_ok();
+        findings.push(AuditFinding {
+            category: "systemd".into(),
+            item: "user_bus".into(),
+            passed: bus_ok,
+            detail: if bus_ok {
+                "user bus reachable".into()
+            } else {
+                "systemd --user bus inactive or unavailable".into()
+            },
+        });
+
+        let mut timer_ok = ctx.dry_run
+            || run_bounded(
+                &ctx.logger,
+                15,
+                "env_maintenance.timer active",
+                "systemctl",
+                &["--user", "is-active", "env_maintenance.timer"],
+                &spec,
+            )
+            .is_ok();
+
+        if !timer_ok && ctx.fix_mode && !ctx.dry_run {
+            let _ = run_bounded(
+                &ctx.logger,
+                30,
+                "enable env_maintenance.timer",
+                "systemctl",
+                &["--user", "enable", "--now", "env_maintenance.timer"],
+                &spec,
+            );
+            timer_ok = run_bounded(
+                &ctx.logger,
+                15,
+                "env_maintenance.timer recheck",
+                "systemctl",
+                &["--user", "is-active", "env_maintenance.timer"],
+                &spec,
+            )
+            .is_ok();
+        }
+        findings.push(AuditFinding {
+            category: "systemd".into(),
+            item: "env_maintenance.timer".into(),
+            passed: timer_ok,
+            detail: if timer_ok {
+                "active".into()
+            } else {
+                "inactive or not installed".into()
+            },
+        });
+    } else {
+        findings.push(AuditFinding {
+            category: "systemd".into(),
+            item: "systemctl".into(),
+            passed: true,
+            detail: "systemctl not installed in this environment (skipped)".into(),
+        });
+    }
+
+    // 6. Auditd rules
+    let rules_file = Path::new("/etc/audit/rules.d/4ndr0service.rules");
+    let mut rules_ok = rules_file.is_file();
+    if !rules_ok && ctx.fix_mode && provision_auditd_rules(ctx).is_ok() {
+        rules_ok = ctx.dry_run || rules_file.is_file();
+    }
+    findings.push(AuditFinding {
+        category: "auditd".into(),
+        item: "4ndr0service.rules".into(),
+        passed: rules_ok,
+        detail: if rules_ok {
+            format!("Present at {}", rules_file.display())
+        } else {
+            format!("Not provisioned at {}", rules_file.display())
+        },
+    });
+
+    // 7. Pacman dupes
+    let (pacman_ok, pacman_detail) = check_pacman_dupes(Path::new("/var/log/pacman.log"));
+    findings.push(AuditFinding {
+        category: "pacman".into(),
+        item: "duplicated_database_entry".into(),
+        passed: pacman_ok,
+        detail: pacman_detail,
+    });
+
+    for f in &findings {
+        if f.passed {
+            ctx.logger
+                .ok(format!("[{}] {}: {}", f.category, f.item, f.detail));
+        } else {
+            ctx.logger
+                .warn(format!("[{}] {}: {}", f.category, f.item, f.detail));
+        }
+    }
+
+    let report = AuditReport { findings };
+    ctx.logger.info(format!(
+        "Audit complete: {} passed, {} attention required.",
+        report.passed_count(),
+        report.failed_count()
+    ));
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::SuitePaths;
+    use tempfile::tempdir;
+
+    #[test]
+    fn pacman_dupes_detector_and_auditd_renderer_work() {
+        let td = tempdir().expect("tempdir");
+        let log = td.path().join("pacman.log");
+        fs::write(&log, "[2026-01-01] [ALPM] duplicated database entry foo\n").expect("write");
+        let (ok, msg) = check_pacman_dupes(&log);
+        assert!(!ok);
+        assert!(msg.contains("Found 1"));
+
+        let paths = SuitePaths::from_sandbox(td.path());
+        let ctx = SuiteContext::init(paths, true, true).expect("init");
+        let rules = render_auditd_rules(&ctx);
+        assert!(rules.contains("config_watch"));
+        assert!(rules.contains("data_watch"));
+        assert!(rules.contains("cache_watch"));
+
+        let report = run_full_audit(&ctx).expect("audit dry-run");
+        assert!(!report.findings.is_empty());
+    }
+}

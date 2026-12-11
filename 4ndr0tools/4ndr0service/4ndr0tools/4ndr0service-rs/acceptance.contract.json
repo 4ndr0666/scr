@@ -1,0 +1,98 @@
+{
+  "version": "1.0",
+  "suite": "4ndr0service-rs",
+  "round": "phase1-round-1",
+  "criteria": [
+    {
+      "id": "cargo_fmt_check",
+      "description": "All Rust source files conform to rustfmt formatting",
+      "mandatory": true,
+      "gate": "review",
+      "owner": "engineer",
+      "command": [
+        "cargo",
+        "fmt",
+        "--manifest-path",
+        "4ndr0tools/4ndr0service-rs/Cargo.toml",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "timeout_seconds": 120
+    },
+    {
+      "id": "cargo_clippy_strict",
+      "description": "Zero clippy warnings across all workspace targets with -D warnings",
+      "mandatory": true,
+      "gate": "reliability",
+      "owner": "engineer",
+      "command": [
+        "cargo",
+        "clippy",
+        "--manifest-path",
+        "4ndr0tools/4ndr0service-rs/Cargo.toml",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "timeout_seconds": 300
+    },
+    {
+      "id": "cargo_test_workspace",
+      "description": "All unit and integration tests pass across ndr0service-core and 4ndr0service-rs",
+      "mandatory": true,
+      "gate": "functional",
+      "owner": "engineer",
+      "command": [
+        "cargo",
+        "test",
+        "--manifest-path",
+        "4ndr0tools/4ndr0service-rs/Cargo.toml",
+        "--workspace"
+      ],
+      "timeout_seconds": 300
+    },
+    {
+      "id": "zero_prod_panics",
+      "description": "Zero unwrap(), expect(), panic!(), todo!(), or unimplemented!() in production Rust code outside #[cfg(test)]",
+      "mandatory": true,
+      "gate": "security",
+      "owner": "engineer",
+      "command": [
+        "python3",
+        "-B",
+        "-c",
+        "import pathlib, re, sys; pat = re.compile(r'(\\.(?:unwrap|expect)\\s*\\(|\\b(?:panic|todo|unimplemented)!\\s*\\()'); bad = []; [bad.append(f'{p}:{i+1}:{l.strip()}') for p in sorted(pathlib.Path('4ndr0tools/4ndr0service-rs/crates').rglob('*.rs')) for i, l in enumerate(p.read_text().split('#[cfg(test)]')[0].splitlines()) if not l.lstrip().startswith('//') and pat.search(l)]; print('\\n'.join(bad)) if bad else print('OK: 0 prod panics/unwraps/todos'); sys.exit(1 if bad else 0)"
+      ],
+      "timeout_seconds": 60
+    },
+    {
+      "id": "cli_smoke_version_help_tasks",
+      "description": "Built 4ndr0service-rs binary passes --version, --help, and tasks --json with complete 9-service + hive + purge + prune + audit + plugin + systemd registry",
+      "mandatory": true,
+      "gate": "integration",
+      "owner": "engineer",
+      "command": [
+        "bash",
+        "-c",
+        "set -euo pipefail; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
+      ],
+      "timeout_seconds": 300
+    },
+    {
+      "id": "isolated_dry_run_report_test",
+      "description": "Isolated sandbox execution of --dry-run --report and --dry-run --test creates config.json, restores Ghost Link, and emits ANSI-free service.log",
+      "mandatory": true,
+      "gate": "persistence",
+      "owner": "engineer",
+      "command": [
+        "bash",
+        "-c",
+        "set -euo pipefail; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" --dry-run --report >/dev/null; test -f \"$TD/.config/4ndr0service/config.json\"; test -f \"$TD/.cache/4ndr0service/service.log\"; ! grep -Pq '\\x1b\\[' \"$TD/.cache/4ndr0service/service.log\"; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" --dry-run --test | grep -q '\\[INFO\\]'; echo 'OK: isolated dry-run report+test verified'"
+      ],
+      "timeout_seconds": 120
+    }
+  ]
+}

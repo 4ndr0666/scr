@@ -1,0 +1,20 @@
+[package]
+name = "ndr0service-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI and Ratatui TUI binary for 4ndr0service-rs"
+
+[[bin]]
+name = "4ndr0service-rs"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+crossterm.workspace = true
+ndr0service-core = { path = "../core" }
+ratatui.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

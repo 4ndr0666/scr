@@ -1351,3 +1351,7 @@ For a problem:
 ```
 
 This keeps normal operation, targeted maintenance, and recovery paths separate and makes the source of a failure easier to identify.
+
+## Rust Variant (Phase 1)
+
+A native Rust rewrite with full v1.5.1 feature parity and a `linutil`-style Ratatui TUI lives in the sibling directory [`../4ndr0service-rs/`](../4ndr0service-rs/).

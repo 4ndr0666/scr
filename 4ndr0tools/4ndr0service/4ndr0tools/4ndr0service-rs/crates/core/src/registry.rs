@@ -1,0 +1,244 @@
+use serde::Serialize;
+
+/// High-level categories for the `linutil`-style 4ndr0tools Phase 1 task registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCategory {
+    Services,
+    PythonHive,
+    Cleanup,
+    AuditAndSystemd,
+    ConfigAndPlugins,
+}
+
+impl TaskCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Services => "Optimization Services",
+            Self::PythonHive => "Python Hive (Ascension)",
+            Self::Cleanup => "Deep Clean & Prunesys",
+            Self::AuditAndSystemd => "Audit & Systemd",
+            Self::ConfigAndPlugins => "Config & Plugins",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Services,
+            Self::PythonHive,
+            Self::Cleanup,
+            Self::AuditAndSystemd,
+            Self::ConfigAndPlugins,
+        ]
+    }
+}
+
+/// Risk classification surfaced in TUI/CLI badges and confirmation modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSafety {
+    ReadOnly,
+    Mutating,
+    Destructive,
+}
+
+impl TaskSafety {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "SAFE",
+            Self::Mutating => "MUTATING",
+            Self::Destructive => "DESTRUCTIVE",
+        }
+    }
+}
+
+/// Declarative metadata for every operational vector in `4ndr0service-rs`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskDescriptor {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: TaskCategory,
+    pub safety: TaskSafety,
+    pub summary: &'static str,
+    pub requires_arg: Option<&'static str>,
+}
+
+/// Canonical catalog of all 20 operational tasks in Phase 1 (`4ndr0service-rs`).
+pub fn canonical_tasks() -> Vec<TaskDescriptor> {
+    vec![
+        TaskDescriptor {
+            id: "svc.go",
+            name: "Go Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Ensure Go toolchain, align GOPATH/GOMODCACHE, sync go_tools, prune build cache.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.ruby",
+            name: "Ruby Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Ensure Ruby, align X.Y.0 GEM_HOME, sync ruby_gems (--no-document), run gem cleanup.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.cargo",
+            name: "Cargo Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Ensure rustup/stable, age-prune registry index (>7d) & cache (>30d), delta-sync cargo_tools.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.node",
+            name: "Node.js Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Run NVM prerequisite, refresh corepack shims, sync npm_global_packages (skipping yarn/pnpm), prune pnpm store.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.nvm",
+            name: "NVM Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Sanitize ~/.npmrc & env conflicts, install/activate NVM, align configured node_version.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.meson",
+            name: "Meson Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Ensure meson & ninja via pacman, surgically purge .ninja_log and .ninja_deps under XDG_CACHE_HOME.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.python",
+            name: "Python Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Bootstrap pyenv, enforce Ghost Link, run Ghost Exorcism, repair pipx shebang, sync python_tools.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.electron",
+            name: "Electron Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Deploy electron + electron_tools into NVM sector, check unprivileged_userns_clone, scrub >7d cache.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.venv",
+            name: "Venv Optimization",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Guard against pre-release Python, update Main Hive pip, Nuclear Amputation for pipx metadata, scrub GPUCache/Code Cache.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "hive.sync",
+            name: "Sync Python Hive & Ghost Links",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::Mutating,
+            summary: "Liquidate --site-packages/.venv anomalies, restore Ghost Link, and run Ghost Exorcism.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "hive.inject",
+            name: "Install Isolated Python Tool",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::Mutating,
+            summary: "Create isolated Hive venv for a package, install it, and bridge binary into ~/.local/bin.",
+            requires_arg: Some("package_name"),
+        },
+        TaskDescriptor {
+            id: "hive.eject",
+            name: "Remove Isolated Python Tool",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::Destructive,
+            summary: "Remove Hive venv, unlink ~/.local/bin Ghost Link if owned, and prune from config.json.",
+            requires_arg: Some("package_name"),
+        },
+        TaskDescriptor {
+            id: "hive.list",
+            name: "List Injected Hive Tools",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::ReadOnly,
+            summary: "Report registered config.json tools (present vs orphaned) and untracked live venvs.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "hive.clean_ghosts",
+            name: "Clean Pip Ghost Artifacts",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::Mutating,
+            summary: "Detect and exorcise ~irtual*, -irtual*, *virtualenvondemand*, *virtualenv-tools3* ghosts.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "cleanup.purge",
+            name: "Deep Clean (Purge Matrix)",
+            category: TaskCategory::Cleanup,
+            safety: TaskSafety::Destructive,
+            summary: "Sterilize hive anomalies, prune broken BIN_DIR symlinks, rebuild dead Python AUR orphans, liquidate __pycache__.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "cleanup.prunesys",
+            name: "Unified System Cache Prune (prunesys)",
+            category: TaskCategory::Cleanup,
+            safety: TaskSafety::Mutating,
+            summary: "Non-destructive 6-ecosystem cache prune: Node/Yarn/NPM, Cargo, Ruby/Bundler, Go, Docker/Podman, Python.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "audit.full",
+            name: "Audit / Verification",
+            category: TaskCategory::AuditAndSystemd,
+            safety: TaskSafety::ReadOnly,
+            summary: "Run full audit: offensive hives, required_env, directory_vars, tools, systemd bus/timer, auditd rules, pacman dupes.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "systemd.install",
+            name: "Install Systemd Maintenance Timer",
+            category: TaskCategory::AuditAndSystemd,
+            safety: TaskSafety::Mutating,
+            summary: "Deploy patched env_maintenance.service & .timer to ~/.config/systemd/user, reload, enable --now, provision auditd.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "systemd.uninstall",
+            name: "Uninstall Systemd Timer & Auditd Rules",
+            category: TaskCategory::AuditAndSystemd,
+            safety: TaskSafety::Destructive,
+            summary: "Disable and remove user systemd units, lock files, and /etc/audit/rules.d/4ndr0service.rules.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "plugin.scr_aliases",
+            name: "Index SCR Zsh Tool Aliases",
+            category: TaskCategory::ConfigAndPlugins,
+            safety: TaskSafety::Mutating,
+            summary: "Generate collision-safe Zsh alias manifest for custom SCR executables (hyphen/underscore, not on PATH).",
+            requires_arg: None,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn canonical_registry_has_unique_ids_and_full_coverage() {
+        let tasks = canonical_tasks();
+        assert_eq!(tasks.len(), 20);
+        let ids: HashSet<&str> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), tasks.len());
+    }
+}
