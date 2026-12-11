@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
@@ -40,39 +40,79 @@ impl AuditReport {
 /// Canonical auditd watch keys managed by `4ndr0service-rs`.
 pub const AUDITD_WATCH_KEYS: &[&str] = &["config_watch", "data_watch", "cache_watch"];
 
+/// Return the canonical `(path, perms, key)` watch tuples matching `test/final_audit.sh`.
+pub fn canonical_auditd_watches(ctx: &SuiteContext) -> Vec<(PathBuf, &'static str, &'static str)> {
+    vec![
+        (
+            ctx.paths.xdg_config_home.join("4ndr0service"),
+            "rwxa",
+            "config_watch",
+        ),
+        (ctx.paths.xdg_data_home.clone(), "rwxa", "data_watch"),
+        (ctx.paths.xdg_cache_home.clone(), "rwxa", "cache_watch"),
+    ]
+}
+
 /// Generate the canonical auditd rules file content watching XDG config/data/cache directories.
-/// Intentionally omits `-D` so loading never wipes unrelated rules in `/etc/audit/rules.d/`.
+/// Matches `test/final_audit.sh` (`rwxa` + `xdg_config_home/4ndr0service`) and intentionally
+/// omits `-D` so loading never wipes unrelated rules in `/etc/audit/rules.d/`.
 pub fn render_auditd_rules(ctx: &SuiteContext) -> String {
-    format!(
-        "# Managed by 4ndr0service-rs\n\
-         -w {} -p wa -k config_watch\n\
-         -w {} -p wa -k data_watch\n\
-         -w {} -p wa -k cache_watch\n",
-        ctx.paths.xdg_config_home.display(),
-        ctx.paths.xdg_data_home.display(),
-        ctx.paths.xdg_cache_home.display(),
-    )
+    let mut out = String::from(
+        "# Managed by 4ndr0service-rs
+",
+    );
+    for (path, perms, key) in canonical_auditd_watches(ctx) {
+        out.push_str(&format!(
+            "-w {} -p {} -k {}
+",
+            path.display(),
+            perms,
+            key
+        ));
+    }
+    out
 }
 
-/// Return `true` if `augenrules`/`auditctl` error output indicates a benign duplicate-rule error
-/// (`Error sending add rule data request (Rule exists)`).
+/// Return `true` if `augenrules`/`auditctl` error output indicates a benign idempotency state
+/// (`Rule exists` or `No change`).
 pub fn is_rule_exists_error(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("rule exists")
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rule exists") || lower.contains("no change")
 }
 
-/// Return `true` if every expected auditd watch key is present in `auditctl -l` output
-/// (supports both `-k <key>` and `key=<key>` kernel rule renderings).
+/// Return `true` if a specific `(path, key)` watch is active in `auditctl -l` output
+/// (supports both `-w <path> ... -k <key>` and `-F dir=<path> ... -F key=<key>` formats).
+pub fn auditd_watch_present(auditctl_list: &str, path: &Path, key: &str) -> bool {
+    let path_str = path.to_string_lossy();
+    let eq_dir = format!("dir={path_str}");
+    let eq_key = format!("key={key}");
+    auditctl_list.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let has_path = tokens
+            .windows(2)
+            .any(|w| w[0] == "-w" && w[1] == path_str.as_ref())
+            || tokens.contains(&eq_dir.as_str());
+        let has_key = tokens.windows(2).any(|w| w[0] == "-k" && w[1] == key)
+            || tokens.contains(&eq_key.as_str());
+        has_path && has_key
+    })
+}
+
+/// Return `true` if every expected `(path, perms, key)` watch is active in `auditctl -l` output.
+pub fn auditd_all_watches_present(auditctl_list: &str, watches: &[(PathBuf, &str, &str)]) -> bool {
+    watches
+        .iter()
+        .all(|(path, _perms, key)| auditd_watch_present(auditctl_list, path, key))
+}
+
+/// Return `true` if every expected auditd watch key is present in `auditctl -l` output.
 pub fn auditd_rules_already_loaded(auditctl_list: &str, expected_keys: &[&str]) -> bool {
     expected_keys.iter().all(|key| {
-        let dash_k = format!("-k {key}");
         let eq_key = format!("key={key}");
         auditctl_list.lines().any(|line| {
-            line.split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0] == "-k" && w[1] == *key)
-                || line.split_whitespace().any(|tok| tok == eq_key)
-                || line.trim_end().ends_with(&dash_k)
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            tokens.windows(2).any(|w| w[0] == "-k" && w[1] == *key)
+                || tokens.contains(&eq_key.as_str())
         })
     })
 }
@@ -87,19 +127,42 @@ fn run_privileged(
     let spec = ctx.exec_spec();
     if current_euid() == 0 {
         run_bounded(&ctx.logger, timeout_secs, label, program, args, &spec)
-    } else {
+    } else if command_exists("sudo", &spec.prepend_paths) {
         let mut sudo_args = Vec::with_capacity(args.len() + 1);
         sudo_args.push(program);
         sudo_args.extend_from_slice(args);
         run_bounded(&ctx.logger, timeout_secs, label, "sudo", &sudo_args, &spec)
+    } else {
+        Err(ServiceError::MissingDependency(format!(
+            "root privileges or sudo required for {label}"
+        )))
     }
 }
 
-/// Provision `/etc/audit/rules.d/4ndr0service.rules` and reload idempotently via
-/// `augenrules --load` (with `auditctl -c -R` + `auditctl -l` verification on `Rule exists`),
-/// failing closed on genuine reload errors instead of swallowing them.
+fn read_rules_file_content(ctx: &SuiteContext, rules_path: &Path) -> Option<String> {
+    match fs::read_to_string(rules_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let path_str = rules_path.to_string_lossy().into_owned();
+            run_privileged(ctx, 15, "read auditd rules", "cat", &[&path_str])
+                .ok()
+                .map(|o| o.stdout)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Provision `/etc/audit/rules.d/4ndr0service.rules` and reload idempotently:
+/// - Skips rewriting when `/etc/audit/rules.d/4ndr0service.rules` is already byte-identical
+///   (supporting `0750 root:root` `/etc/audit/rules.d/` via privileged read).
+/// - Short-circuits cleanly when the file matches AND all 3 canonical `(path, key)` watches
+///   are already active in `auditctl -l` (zero unnecessary `augenrules --load` churn).
+/// - On `augenrules --load` `Rule exists` / `No change`, inserts ONLY missing watches via
+///   valid `auditctl -w <path> -p <perms> -k <key>` commands and verifies via `auditctl -l`.
+/// - Fails closed on any genuine reload error.
 pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
     let rules_path = Path::new("/etc/audit/rules.d/4ndr0service.rules");
+    let watches = canonical_auditd_watches(ctx);
     let content = render_auditd_rules(ctx);
 
     if ctx.dry_run {
@@ -111,7 +174,15 @@ pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
     }
 
     let spec = ctx.exec_spec();
-    let already_matches = fs::read_to_string(rules_path)
+    let has_auditctl = command_exists("auditctl", &spec.prepend_paths);
+    let has_augenrules = command_exists("augenrules", &spec.prepend_paths);
+    if !has_auditctl && !has_augenrules {
+        ctx.logger
+            .warn("auditd tools (auditctl/augenrules) not installed — skipping rule provisioning.");
+        return Ok(());
+    }
+
+    let already_matches = read_rules_file_content(ctx, rules_path)
         .map(|existing| existing == content)
         .unwrap_or(false);
 
@@ -124,7 +195,8 @@ pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
                 .map_err(|e| ServiceError::io(rules_path.display().to_string(), e))?;
         } else if command_exists("sudo", &spec.prepend_paths) {
             let script = format!(
-                "mkdir -p /etc/audit/rules.d && cat << 'EOF' > /etc/audit/rules.d/4ndr0service.rules\n{content}EOF"
+                "mkdir -p /etc/audit/rules.d && cat << 'EOF' > /etc/audit/rules.d/4ndr0service.rules
+{content}EOF"
             );
             run_bounded(
                 &ctx.logger,
@@ -142,32 +214,41 @@ pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
         }
     }
 
-    let has_auditctl = command_exists("auditctl", &spec.prepend_paths);
-    if has_auditctl {
-        if let Ok(list_out) = run_privileged(ctx, 15, "auditctl -l", "auditctl", &["-l"]) {
-            if auditd_rules_already_loaded(&list_out.stdout, AUDITD_WATCH_KEYS) && already_matches {
-                ctx.logger
-                    .ok("Auditd rules already provisioned and active in kernel.");
-                return Ok(());
-            }
-        }
+    let mut current_rules = if has_auditctl {
+        run_privileged(ctx, 15, "auditctl -l", "auditctl", &["-l"])
+            .ok()
+            .map(|o| o.stdout)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if has_auditctl && already_matches && auditd_all_watches_present(&current_rules, &watches) {
+        ctx.logger
+            .ok("Auditd rules already provisioned and active in kernel.");
+        return Ok(());
     }
 
-    if command_exists("augenrules", &spec.prepend_paths) {
+    if has_augenrules {
         match run_privileged(ctx, 30, "augenrules --load", "augenrules", &["--load"]) {
             Ok(_) => {}
             Err(err) if is_rule_exists_error(&err.to_string()) && has_auditctl => {
-                // `/etc/audit/rules.d/` may omit a `-D` flush rule; continue-load remaining rules
-                // without wiping unrelated watches, then verify our 3 keys are active in kernel.
-                let _ = run_privileged(
-                    ctx,
-                    30,
-                    "auditctl -c -R /etc/audit/audit.rules",
-                    "auditctl",
-                    &["-c", "-R", "/etc/audit/audit.rules"],
-                );
-                let list_out = run_privileged(ctx, 15, "auditctl -l", "auditctl", &["-l"])?;
-                if auditd_rules_already_loaded(&list_out.stdout, AUDITD_WATCH_KEYS) {
+                // Insert only missing canonical watches via valid `auditctl -w` syntax
+                // (never `-D`, never invalid `-c -R`), then verify via `auditctl -l`.
+                for (path, perms, key) in &watches {
+                    if !auditd_watch_present(&current_rules, path, key) {
+                        let p_str = path.to_string_lossy().into_owned();
+                        run_privileged(
+                            ctx,
+                            15,
+                            &format!("auditctl -w {p_str}"),
+                            "auditctl",
+                            &["-w", &p_str, "-p", perms, "-k", key],
+                        )?;
+                    }
+                }
+                current_rules = run_privileged(ctx, 15, "auditctl -l", "auditctl", &["-l"])?.stdout;
+                if auditd_all_watches_present(&current_rules, &watches) {
                     ctx.logger.ok(
                         "Auditd rules verified active in kernel (idempotent reload; pre-existing rules preserved).",
                     );
@@ -178,26 +259,73 @@ pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
             Err(err) => return Err(err),
         }
     } else if has_auditctl {
-        match run_privileged(
-            ctx,
-            30,
-            "auditctl -c -R",
-            "auditctl",
-            &["-c", "-R", "/etc/audit/rules.d/4ndr0service.rules"],
-        ) {
-            Ok(_) => {}
-            Err(err) if is_rule_exists_error(&err.to_string()) => {
-                let list_out = run_privileged(ctx, 15, "auditctl -l", "auditctl", &["-l"])?;
-                if !auditd_rules_already_loaded(&list_out.stdout, AUDITD_WATCH_KEYS) {
-                    return Err(err);
-                }
+        for (path, perms, key) in &watches {
+            if !auditd_watch_present(&current_rules, path, key) {
+                let p_str = path.to_string_lossy().into_owned();
+                run_privileged(
+                    ctx,
+                    15,
+                    &format!("auditctl -w {p_str}"),
+                    "auditctl",
+                    &["-w", &p_str, "-p", perms, "-k", key],
+                )?;
             }
-            Err(err) => return Err(err),
         }
     }
 
     ctx.logger
         .ok("Provisioned /etc/audit/rules.d/4ndr0service.rules.");
+    Ok(())
+}
+
+/// Remove `/etc/audit/rules.d/4ndr0service.rules` and unload only our managed watches
+/// via `auditctl -W` (never wiping unrelated kernel rules via `-D`).
+pub fn remove_auditd_rules(ctx: &SuiteContext) -> Result<()> {
+    let rules_path = Path::new("/etc/audit/rules.d/4ndr0service.rules");
+    if ctx.dry_run {
+        ctx.logger.info(format!(
+            "[DRY-RUN] Would remove {} and unload managed auditd watches.",
+            rules_path.display()
+        ));
+        return Ok(());
+    }
+
+    let spec = ctx.exec_spec();
+    let has_auditctl = command_exists("auditctl", &spec.prepend_paths);
+    let has_augenrules = command_exists("augenrules", &spec.prepend_paths);
+
+    if rules_path.exists() || read_rules_file_content(ctx, rules_path).is_some() {
+        if current_euid() == 0 {
+            let _ = fs::remove_file(rules_path);
+        } else if command_exists("sudo", &spec.prepend_paths) {
+            if let Err(err) = run_privileged(
+                ctx,
+                30,
+                "remove auditd rules",
+                "rm",
+                &["-f", "/etc/audit/rules.d/4ndr0service.rules"],
+            ) {
+                ctx.logger
+                    .warn(format!("Could not remove auditd rules file: {err}"));
+            }
+        }
+    }
+
+    if has_auditctl {
+        for (path, perms, key) in canonical_auditd_watches(ctx) {
+            let p_str = path.to_string_lossy().into_owned();
+            let _ = run_privileged(
+                ctx,
+                15,
+                &format!("auditctl -W {p_str}"),
+                "auditctl",
+                &["-W", &p_str, "-p", perms, "-k", key],
+            );
+        }
+    }
+    if has_augenrules {
+        let _ = run_privileged(ctx, 30, "augenrules --load", "augenrules", &["--load"]);
+    }
     Ok(())
 }
 
@@ -555,32 +683,51 @@ mod tests {
             !rules.lines().any(|l| l.trim() == "-D"),
             "4ndr0service.rules must never emit -D and clobber other rules.d files"
         );
+        assert!(rules.contains("4ndr0service -p rwxa -k config_watch"));
+        assert!(rules.contains("-p rwxa -k data_watch"));
+        assert!(rules.contains("-p rwxa -k cache_watch"));
 
         assert!(is_rule_exists_error(
             "Error sending add rule data request (Rule exists)"
         ));
+        assert!(is_rule_exists_error("/usr/bin/augenrules: No change"));
         assert!(!is_rule_exists_error(
             "Error sending add rule data request (Operation not permitted)"
         ));
 
-        let dash_k_list = "-w /home/andro/.config -p wa -k config_watch
--w /home/andro/.local/share -p wa -k data_watch
--w /home/andro/.cache -p wa -k cache_watch
-";
-        assert!(auditd_rules_already_loaded(dash_k_list, AUDITD_WATCH_KEYS));
+        let watches = canonical_auditd_watches(&ctx);
+        let exact_list = render_auditd_rules(&ctx);
+        assert!(auditd_all_watches_present(&exact_list, &watches));
+        assert!(auditd_rules_already_loaded(&exact_list, AUDITD_WATCH_KEYS));
 
-        let eq_key_list =
-            "-a always,exit -S all -F dir=/home/andro/.config -F perm=wa -F key=config_watch
--a always,exit -S all -F dir=/home/andro/.local/share -F perm=wa -F key=data_watch
--a always,exit -S all -F dir=/home/andro/.cache -F perm=wa -F key=cache_watch
-";
-        assert!(auditd_rules_already_loaded(eq_key_list, AUDITD_WATCH_KEYS));
+        // Stale path with matching key must NOT satisfy exact watch presence
+        let wrong_path_list = format!(
+            "-w {} -p wa -k config_watch
+-w {} -p rwxa -k data_watch
+-w {} -p rwxa -k cache_watch
+",
+            ctx.paths.xdg_config_home.display(),
+            ctx.paths.xdg_data_home.display(),
+            ctx.paths.xdg_cache_home.display()
+        );
+        assert!(!auditd_all_watches_present(&wrong_path_list, &watches));
 
-        let partial_list = "-w /home/andro/.config -p wa -k config_watch
-";
-        assert!(!auditd_rules_already_loaded(
-            partial_list,
-            AUDITD_WATCH_KEYS
-        ));
+        let eq_key_list = format!(
+            "-a always,exit -S all -F dir={} -F perm=rwxa -F key=config_watch
+             -a always,exit -S all -F dir={} -F perm=rwxa -F key=data_watch
+             -a always,exit -S all -F dir={} -F perm=rwxa -F key=cache_watch
+",
+            ctx.paths.xdg_config_home.join("4ndr0service").display(),
+            ctx.paths.xdg_data_home.display(),
+            ctx.paths.xdg_cache_home.display()
+        );
+        assert!(auditd_all_watches_present(&eq_key_list, &watches));
+
+        let partial_list = format!(
+            "-w {} -p rwxa -k config_watch
+",
+            ctx.paths.xdg_config_home.join("4ndr0service").display()
+        );
+        assert!(!auditd_all_watches_present(&partial_list, &watches));
     }
 }

@@ -2,11 +2,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::audit::provision_auditd_rules;
+use crate::audit::{provision_auditd_rules, remove_auditd_rules};
 use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
 use crate::exec::{command_exists, run_bounded};
-use crate::paths::{current_euid, ensure_dir};
+use crate::paths::ensure_dir;
 use crate::plugin::is_in_excluded_dir;
 
 /// Resolve the canonical installed `4ndr0service-rs` binary path for systemd `ExecStart`.
@@ -48,7 +48,9 @@ pub fn render_systemd_service(binary_path: &Path) -> String {
          After=network-online.target\n\n\
          [Service]\n\
          Type=oneshot\n\
-         ExecStart={} --report\n\
+         ExecStart={} --fix --report\n\
+         StandardOutput=journal\n\
+         StandardError=journal\n\
          Nice=10\n\
          IOSchedulingClass=idle\n\n\
          [Install]\n\
@@ -102,14 +104,17 @@ pub fn install_systemd_timer(ctx: &SuiteContext) -> Result<()> {
 
     let spec = ctx.exec_spec();
     if command_exists("systemctl", &ctx.extra_paths) {
-        let _ = run_bounded(
+        if let Err(err) = run_bounded(
             &ctx.logger,
             30,
             "systemctl --user daemon-reload",
             "systemctl",
             &["--user", "daemon-reload"],
             &spec,
-        );
+        ) {
+            ctx.logger
+                .warn(format!("systemctl --user daemon-reload warning: {err}"));
+        }
         if let Err(err) = run_bounded(
             &ctx.logger,
             30,
@@ -173,30 +178,30 @@ pub fn uninstall_systemd_timer(ctx: &SuiteContext) -> Result<()> {
     }
 
     if command_exists("systemctl", &ctx.extra_paths) {
-        let _ = run_bounded(
+        if let Err(err) = run_bounded(
             &ctx.logger,
             30,
             "systemctl --user daemon-reload",
             "systemctl",
             &["--user", "daemon-reload"],
             &spec,
-        );
+        ) {
+            ctx.logger
+                .warn(format!("systemctl --user daemon-reload warning: {err}"));
+        }
     }
 
-    let audit_rules = Path::new("/etc/audit/rules.d/4ndr0service.rules");
-    if audit_rules.exists() {
-        if current_euid() == 0 {
-            let _ = fs::remove_file(audit_rules);
-        } else if command_exists("sudo", &ctx.extra_paths) {
-            let _ = run_bounded(
-                &ctx.logger,
-                30,
-                "remove auditd rules",
-                "sudo",
-                &["rm", "-f", "/etc/audit/rules.d/4ndr0service.rules"],
-                &spec,
-            );
+    if lock_path.exists() {
+        if let Err(err) = fs::remove_file(&lock_path) {
+            ctx.logger.warn(format!(
+                "Could not remove lock {}: {err}",
+                lock_path.display()
+            ));
         }
+    }
+    if let Err(err) = remove_auditd_rules(ctx) {
+        ctx.logger
+            .warn(format!("Auditd rule teardown warning: {err}"));
     }
 
     ctx.logger.ok("Systemd maintenance teardown complete.");
@@ -222,7 +227,7 @@ mod tests {
         assert_eq!(resolve_installed_binary(&ctx), installed);
 
         let svc = render_systemd_service(Path::new("/usr/local/bin/4ndr0service-rs"));
-        assert!(svc.contains("ExecStart=/usr/local/bin/4ndr0service-rs --report"));
+        assert!(svc.contains("ExecStart=/usr/local/bin/4ndr0service-rs --fix --report"));
         assert!(render_systemd_timer().contains("OnCalendar=weekly"));
 
         install_systemd_timer(&ctx).expect("install");

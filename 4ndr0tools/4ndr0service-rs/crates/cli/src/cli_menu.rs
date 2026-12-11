@@ -93,8 +93,7 @@ pub fn run_cli_menu(ctx: &mut SuiteContext) -> Result<()> {
                 println!("  Registered present : {:?}", inv.registered_present);
                 println!("  Registered orphaned: {:?}", inv.registered_orphaned);
                 println!("  Untracked live     : {:?}", inv.untracked_live);
-                let _ = clean_pip_ghosts(ctx);
-                Ok(())
+                clean_pip_ghosts(ctx).map(|_| ())
             }
             "16" => {
                 let confirm = prompt_line(
@@ -110,10 +109,9 @@ pub fn run_cli_menu(ctx: &mut SuiteContext) -> Result<()> {
             }
             "17" => run_prunesys(ctx),
             "18" => {
-                let _ = run_full_audit(ctx)?;
-                let _ = generate_scr_aliases(ctx, false);
-                let _ = install_systemd_timer(ctx);
-                Ok(())
+                run_full_audit(ctx)?;
+                generate_scr_aliases(ctx, false)?;
+                install_systemd_timer(ctx)
             }
             "c" | "config" => log_config_summary(ctx),
             "i" | "init" => init_config(ctx),
