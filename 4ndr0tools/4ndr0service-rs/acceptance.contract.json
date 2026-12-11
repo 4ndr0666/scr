@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "suite": "4ndr0service-rs",
-  "round": "phase1-round-5",
+  "round": "phase1-round-6",
   "criteria": [
     {
       "id": "cargo_fmt_check",
@@ -70,14 +70,14 @@
     },
     {
       "id": "cli_smoke_version_help_tasks",
-      "description": "Built 4ndr0service-rs binary passes --version (1.6.3), --help, and tasks --json with complete 26-task superset registry",
+      "description": "Built 4ndr0service-rs binary passes --version (1.6.4), --help, and tasks --json with complete 26-task superset registry",
       "mandatory": true,
       "gate": "integration",
       "owner": "engineer",
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.6.3'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
+        "set -euo pipefail; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.6.4'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
       ],
       "timeout_seconds": 300
     },
@@ -150,6 +150,19 @@
         "auditd_idempotent_detection_and_rule_exists_matching"
       ],
       "timeout_seconds": 120
+    },
+    {
+      "id": "install_sh_syntax_dry_run_and_sandbox_roundtrip",
+      "description": "install.sh passes bash -n, --dry-run (exit 0, zero writes), and sandboxed install/version/uninstall roundtrip",
+      "mandatory": true,
+      "gate": "integration",
+      "owner": "engineer",
+      "command": [
+        "bash",
+        "-c",
+        "set -euo pipefail; INST=4ndr0tools/4ndr0service-rs/install.sh; bash -n \"$INST\"; test -x \"$INST\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --dry-run --yes --bin-dir \"$TD/drybin\" >/dev/null; test ! -e \"$TD/drybin\"; cargo build --release --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --bin 4ndr0service-rs --quiet; HOME=\"$TD\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$INST\" --no-build --skip-systemd --skip-report --yes --bin-dir \"$TD/bin\" >/dev/null; test -x \"$TD/bin/4ndr0service-rs\"; \"$TD/bin/4ndr0service-rs\" --version | grep -q '1.6.4'; test -f \"$TD/.config/4ndr0service/config.json\"; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --uninstall --skip-systemd --yes --bin-dir \"$TD/bin\" >/dev/null; test ! -e \"$TD/bin/4ndr0service-rs\"; echo 'OK: install.sh dry-run, install, version, and uninstall verified'"
+      ],
+      "timeout_seconds": 240
     }
   ]
 }

@@ -223,7 +223,11 @@ pub fn provision_auditd_rules(ctx: &SuiteContext) -> Result<()> {
         String::new()
     };
 
-    if has_auditctl && already_matches && auditd_all_watches_present(&current_rules, &watches) {
+    if has_auditctl && auditd_all_watches_present(&current_rules, &watches) {
+        if !already_matches && has_augenrules {
+            // Recompile /etc/audit/audit.rules for next boot without re-inserting already-active kernel watches.
+            run_privileged(ctx, 30, "augenrules (compile)", "augenrules", &[])?;
+        }
         ctx.logger
             .ok("Auditd rules already provisioned and active in kernel.");
         return Ok(());

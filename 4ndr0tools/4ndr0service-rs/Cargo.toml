@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.6.3"
+version = "1.6.4"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -21,3 +21,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.14"
 thiserror = "2.0"
+
+[profile.release]
+opt-level = "z"
+debug = false
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
