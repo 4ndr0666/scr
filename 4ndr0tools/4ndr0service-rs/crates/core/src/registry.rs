@@ -183,7 +183,7 @@ pub fn canonical_tasks() -> Vec<TaskDescriptor> {
             name: "List Injected Hive Tools",
             category: TaskCategory::PythonHive,
             safety: TaskSafety::ReadOnly,
-            summary: "Report registered config.json tools (present vs orphaned) and untracked live venvs.",
+            summary: "Display all registered config.json tools (present + link status, orphaned) and untracked live venvs.",
             requires_arg: None,
         },
         TaskDescriptor {
@@ -252,10 +252,10 @@ pub fn canonical_tasks() -> Vec<TaskDescriptor> {
         },
         TaskDescriptor {
             id: "config.edit",
-            name: "Edit config.json in Configured Editor",
+            name: "Interactive Config Editor",
             category: TaskCategory::ConfigAndPlugins,
             safety: TaskSafety::Mutating,
-            summary: "Suspend TUI cleanly, open ~/.config/4ndr0service/config.json in configured editor, and reload on exit.",
+            summary: "Open native in-TUI interactive config editor (edit scalars & tool lists, atomic save + live reload; Shift+E for $EDITOR).",
             requires_arg: None,
         },
         TaskDescriptor {

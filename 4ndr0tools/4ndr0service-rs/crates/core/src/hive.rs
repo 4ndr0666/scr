@@ -301,9 +301,9 @@ pub fn remove_hive_tool(ctx: &mut SuiteContext, package: &str) -> Result<()> {
     Ok(())
 }
 
-/// Inspect `config.json::python_tools` against live directories under `VENV_HOME`.
-/// Mirrors `ascension.sh::list_hive_tools`.
-pub fn list_hive_tools(ctx: &SuiteContext) -> HiveInventory {
+/// Pure read-only scan of `config.json::python_tools` against live directories under `VENV_HOME`.
+/// Safe to call from TUI panels without emitting log noise.
+pub fn scan_hive_inventory(ctx: &SuiteContext) -> HiveInventory {
     let mut registered_present = Vec::new();
     let mut registered_orphaned = Vec::new();
 
@@ -315,6 +315,8 @@ pub fn list_hive_tools(ctx: &SuiteContext) -> HiveInventory {
             registered_orphaned.push(tool.clone());
         }
     }
+    registered_present.sort();
+    registered_orphaned.sort();
 
     let mut untracked_live = Vec::new();
     if let Ok(entries) = fs::read_dir(&ctx.paths.venv_home) {
@@ -334,18 +336,77 @@ pub fn list_hive_tools(ctx: &SuiteContext) -> HiveInventory {
     }
     untracked_live.sort();
 
-    ctx.logger.info(format!(
-        "Hive Inventory: {} present, {} orphaned, {} untracked live venv(s).",
-        registered_present.len(),
-        registered_orphaned.len(),
-        untracked_live.len()
-    ));
-
     HiveInventory {
         registered_present,
         registered_orphaned,
         untracked_live,
     }
+}
+
+/// Inspect `config.json::python_tools` against live directories under `VENV_HOME`
+/// and log every present, orphaned, and untracked app name with Ghost Link status.
+/// Mirrors `ascension.sh::list_hive_tools`.
+pub fn list_hive_tools(ctx: &SuiteContext) -> HiveInventory {
+    let inv = scan_hive_inventory(ctx);
+
+    ctx.logger.info(format!(
+        "Hive Inventory ({}): {} present, {} orphaned, {} untracked live venv(s).",
+        ctx.paths.venv_home.display(),
+        inv.registered_present.len(),
+        inv.registered_orphaned.len(),
+        inv.untracked_live.len()
+    ));
+
+    if inv.registered_present.is_empty() {
+        ctx.logger.info("  Present (registered & live): (none)");
+    } else {
+        ctx.logger
+            .ok(format!("  Present ({}):", inv.registered_present.len()));
+        for tool in &inv.registered_present {
+            let venv_dir = ctx.paths.venv_home.join(tool);
+            let ghost_bin = ctx.paths.bin_dir.join(tool);
+            let link_state = match fs::symlink_metadata(&ghost_bin) {
+                Ok(m) if m.file_type().is_symlink() && ghost_bin.exists() => "linked",
+                Ok(_) if ghost_bin.exists() => "bin-present",
+                Ok(_) => "broken-link",
+                Err(_) => "unlinked",
+            };
+            ctx.logger.info(format!(
+                "    • {tool} [{link_state}] ({})",
+                venv_dir.display()
+            ));
+        }
+    }
+
+    if inv.registered_orphaned.is_empty() {
+        ctx.logger
+            .info("  Orphaned (in config.json, missing venv): (none)");
+    } else {
+        ctx.logger
+            .warn(format!("  Orphaned ({}):", inv.registered_orphaned.len()));
+        for tool in &inv.registered_orphaned {
+            ctx.logger.warn(format!(
+                "    • {tool} (registered in config.json; venv missing)"
+            ));
+        }
+    }
+
+    if inv.untracked_live.is_empty() {
+        ctx.logger
+            .info("  Untracked live venvs (not in config.json): (none)");
+    } else {
+        ctx.logger.info(format!(
+            "  Untracked live venvs ({}):",
+            inv.untracked_live.len()
+        ));
+        for tool in &inv.untracked_live {
+            let venv_dir = ctx.paths.venv_home.join(tool);
+            ctx.logger
+                .info(format!("    • {tool} ({})", venv_dir.display()));
+        }
+    }
+
+    inv
 }
 
 #[cfg(test)]
@@ -382,6 +443,19 @@ mod tests {
         let inv = list_hive_tools(&ctx);
         assert!(inv.registered_present.contains(&"black".to_string()));
         assert!(inv.untracked_live.contains(&"customtool".to_string()));
+        let logged = ctx.logger.recent_lines().join("\n");
+        assert!(
+            logged.contains("black [linked]"),
+            "missing present tool name in logs: {logged}"
+        );
+        assert!(
+            logged.contains("flake8 (registered in config.json"),
+            "missing orphaned tool name in logs: {logged}"
+        );
+        assert!(
+            logged.contains("customtool ("),
+            "missing untracked tool name in logs: {logged}"
+        );
 
         // Eject black and confirm symlink + venv + config entry are all cleaned
         remove_hive_tool(&mut ctx, "black").expect("eject black");
