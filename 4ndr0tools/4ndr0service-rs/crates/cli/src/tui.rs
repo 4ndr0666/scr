@@ -1,4 +1,5 @@
-use std::io;
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +16,9 @@ use ndr0service_core::config::SuiteConfig;
 use ndr0service_core::context::SuiteContext;
 use ndr0service_core::error::{Result, ServiceError};
 use ndr0service_core::execute_task_by_id;
-use ndr0service_core::hive::{scan_hive_inventory, HiveInventory};
+use ndr0service_core::hive::{
+    adopt_hive_tool, prune_orphaned_hive_tool, scan_hive_inventory, HiveInventory,
+};
 use ndr0service_core::registry::{canonical_tasks, TaskCategory, TaskDescriptor, TaskSafety};
 use ndr0service_core::ui::{CYAN_256, ORANGE_256, RED_256};
 use ratatui::backend::CrosstermBackend;
@@ -434,6 +437,130 @@ impl ConfigEditorState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiveEntryKind {
+    Present,
+    Orphaned,
+    Untracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HiveManagerEntry {
+    name: String,
+    kind: HiveEntryKind,
+}
+
+#[derive(Debug, Clone)]
+struct HiveManagerState {
+    entries: Vec<HiveManagerEntry>,
+    selected: usize,
+    notice: String,
+}
+
+impl HiveManagerState {
+    fn from_inventory(inv: &HiveInventory) -> Self {
+        let mut entries = Vec::new();
+        for name in &inv.registered_present {
+            entries.push(HiveManagerEntry {
+                name: name.clone(),
+                kind: HiveEntryKind::Present,
+            });
+        }
+        for name in &inv.registered_orphaned {
+            entries.push(HiveManagerEntry {
+                name: name.clone(),
+                kind: HiveEntryKind::Orphaned,
+            });
+        }
+        for name in &inv.untracked_live {
+            entries.push(HiveManagerEntry {
+                name: name.clone(),
+                kind: HiveEntryKind::Untracked,
+            });
+        }
+        Self {
+            entries,
+            selected: 0,
+            notice: "a: Adopt untracked | p: Prune orphaned | e: Eject present | r: Refresh | Esc: Close"
+                .into(),
+        }
+    }
+
+    fn refresh(&mut self, inv: &HiveInventory) {
+        let prev = self.selected;
+        let updated = Self::from_inventory(inv);
+        self.entries = updated.entries;
+        if self.entries.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = prev.min(self.entries.len() - 1);
+        }
+    }
+
+    fn current(&self) -> Option<&HiveManagerEntry> {
+        self.entries.get(self.selected)
+    }
+}
+
+/// Pure stdlib Base64 encoder (RFC 4648) used by the OSC 52 clipboard fallback.
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn try_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+/// Copy text to the host clipboard (`wl-copy` -> `xclip` -> `xsel` -> OSC 52 terminal escape).
+fn copy_text_to_clipboard(text: &str) -> &'static str {
+    if try_clipboard_cmd("wl-copy", &[], text) {
+        return "wl-copy";
+    }
+    if try_clipboard_cmd("xclip", &["-selection", "clipboard"], text) {
+        return "xclip";
+    }
+    if try_clipboard_cmd("xsel", &["--clipboard", "--input"], text) {
+        return "xsel";
+    }
+    let encoded = base64_encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+    let _ = stdout.flush();
+    "OSC-52"
+}
+
 #[derive(Debug)]
 struct WorkerCompletion {
     label: String,
@@ -448,6 +575,7 @@ enum UiMode {
     Search,
     FullscreenOutput,
     ConfigEditor(Box<ConfigEditorState>),
+    HiveManager(Box<HiveManagerState>),
     Running {
         label: String,
         started_at: Instant,
@@ -478,6 +606,7 @@ struct TuiApp {
     /// Wrapped rows scrolled upward from the bottom of the Output viewport (`0` = auto-follow tail).
     log_scroll_offset: usize,
     hive_inventory: HiveInventory,
+    mouse_capture_enabled: bool,
     layout: UiLayoutRects,
     worker_rx: Option<Receiver<WorkerCompletion>>,
 }
@@ -492,9 +621,10 @@ impl TuiApp {
             selected_batch: Vec::new(),
             filter: String::new(),
             mode: UiMode::Normal,
-            status_line: "Ready — Tab: switch pane | Space: multi-select | Enter: run | o: full log | c: config editor".into(),
+            status_line: "Ready — Tab: pane | Space: multi-select | y: copy log | m: mouse select/scroll | H: hive | c: config".into(),
             log_scroll_offset: 0,
             hive_inventory: scan_hive_inventory(ctx),
+            mouse_capture_enabled: true,
             layout: UiLayoutRects::default(),
             worker_rx: None,
         }
@@ -545,7 +675,7 @@ impl TuiApp {
     }
 
     fn toggle_batch_selection(&mut self, task: &TaskDescriptor) -> bool {
-        if task.requires_arg.is_some() || task.id == "config.edit" {
+        if task.requires_arg.is_some() || task.id == "config.edit" || task.id == "pac.ui" {
             self.status_line = format!(
                 "'{}' requires interactive input; press Enter directly to run it.",
                 task.name
@@ -733,6 +863,32 @@ fn event_loop(
     Ok(())
 }
 
+fn toggle_mouse_capture(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut TuiApp) {
+    app.mouse_capture_enabled = !app.mouse_capture_enabled;
+    if app.mouse_capture_enabled {
+        let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+        app.status_line =
+            "Mouse mode: SCROLL (wheel scrolls panes; press 'm' for text select/copy).".into();
+    } else {
+        let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+        app.status_line = "Mouse mode: SELECT (click-and-drag highlights text natively; press 'm' for wheel scroll).".into();
+    }
+}
+
+fn yank_output_to_clipboard(app: &mut TuiApp, ctx: &SuiteContext) {
+    let lines = ctx.logger.recent_lines();
+    if lines.is_empty() {
+        app.status_line = "Output buffer is empty — nothing to copy.".into();
+        return;
+    }
+    let payload = lines.join("\n");
+    let backend = copy_text_to_clipboard(&payload);
+    app.status_line = format!(
+        "OK: Copied {} log line(s) to clipboard via {backend}.",
+        lines.len()
+    );
+}
+
 fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp, max_scroll: usize) {
     let col = mouse.column;
     let row = mouse.row;
@@ -832,6 +988,8 @@ fn handle_key_event(
             KeyCode::Char('o') | KeyCode::Char('f') => {
                 *fullscreen_output = !*fullscreen_output;
             }
+            KeyCode::Char('y') => yank_output_to_clipboard(app, ctx),
+            KeyCode::Char('m') => toggle_mouse_capture(terminal, app),
             KeyCode::Up | KeyCode::Char('k') => app.scroll_log_up(1, max_scroll),
             KeyCode::Down | KeyCode::Char('j') => app.scroll_log_down(1),
             KeyCode::PageUp | KeyCode::Char('[') => app.scroll_log_up(page_step, max_scroll),
@@ -844,6 +1002,8 @@ fn handle_key_event(
             KeyCode::Esc | KeyCode::Char('o') | KeyCode::Char('f') | KeyCode::Char('q') => {
                 app.mode = UiMode::Normal;
             }
+            KeyCode::Char('y') => yank_output_to_clipboard(app, ctx),
+            KeyCode::Char('m') => toggle_mouse_capture(terminal, app),
             KeyCode::Up | KeyCode::Char('k') => app.scroll_log_up(1, max_scroll),
             KeyCode::Down | KeyCode::Char('j') => app.scroll_log_down(1),
             KeyCode::PageUp | KeyCode::Char('[') => app.scroll_log_up(page_step, max_scroll),
@@ -966,6 +1126,95 @@ fn handle_key_event(
                 _ => {}
             }
         }
+        UiMode::HiveManager(mgr) => match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.mode = UiMode::Normal;
+                app.status_line = "Closed Interactive Hive Manager.".into();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !mgr.entries.is_empty() {
+                    mgr.selected = (mgr.selected + 1) % mgr.entries.len();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !mgr.entries.is_empty() {
+                    mgr.selected = (mgr.selected + mgr.entries.len() - 1) % mgr.entries.len();
+                }
+            }
+            KeyCode::Char('r') => {
+                app.hive_inventory = scan_hive_inventory(ctx);
+                mgr.refresh(&app.hive_inventory);
+                mgr.notice = "Refreshed live Hive inventory.".into();
+            }
+            KeyCode::Char('a') => {
+                if let Some(entry) = mgr.current().cloned() {
+                    if entry.kind == HiveEntryKind::Untracked {
+                        match adopt_hive_tool(ctx, &entry.name) {
+                            Ok(()) => {
+                                app.hive_inventory = scan_hive_inventory(ctx);
+                                mgr.refresh(&app.hive_inventory);
+                                mgr.notice =
+                                    format!("OK: Adopted '{}' into config.json.", entry.name);
+                            }
+                            Err(e) => {
+                                mgr.notice = format!("ERR: Adopt failed: {e}");
+                            }
+                        }
+                    } else {
+                        mgr.notice =
+                            format!("'{}' is not untracked — nothing to adopt.", entry.name);
+                    }
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(entry) = mgr.current().cloned() {
+                    if entry.kind == HiveEntryKind::Orphaned {
+                        match prune_orphaned_hive_tool(ctx, &entry.name) {
+                            Ok(()) => {
+                                app.hive_inventory = scan_hive_inventory(ctx);
+                                mgr.refresh(&app.hive_inventory);
+                                mgr.notice = format!(
+                                    "OK: Pruned orphaned '{}' from config.json.",
+                                    entry.name
+                                );
+                            }
+                            Err(e) => {
+                                mgr.notice = format!("ERR: Prune failed: {e}");
+                            }
+                        }
+                    } else {
+                        mgr.notice = format!(
+                            "'{}' is not orphaned — use 'e' to eject present tools.",
+                            entry.name
+                        );
+                    }
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(entry) = mgr.current().cloned() {
+                    if entry.kind == HiveEntryKind::Present {
+                        let name = entry.name;
+                        app.mode = UiMode::Normal;
+                        spawn_batch_worker(
+                            app,
+                            ctx,
+                            vec![(
+                                "hive.eject".to_string(),
+                                format!("Eject Hive Tool ({name})"),
+                            )],
+                            Some(name),
+                            true,
+                        );
+                    } else {
+                        mgr.notice = format!(
+                            "'{}' is not present — use 'p' for orphaned or 'a' for untracked.",
+                            entry.name
+                        );
+                    }
+                }
+            }
+            _ => {}
+        },
         UiMode::Normal => match code {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => return Ok(true),
@@ -1037,6 +1286,14 @@ fn handle_key_event(
                 app.mode =
                     UiMode::ConfigEditor(Box::new(ConfigEditorState::new(ctx.config.clone())));
             }
+            KeyCode::Char('H') => {
+                app.refresh_hive_inventory(ctx);
+                app.mode = UiMode::HiveManager(Box::new(HiveManagerState::from_inventory(
+                    &app.hive_inventory,
+                )));
+            }
+            KeyCode::Char('y') => yank_output_to_clipboard(app, ctx),
+            KeyCode::Char('m') => toggle_mouse_capture(terminal, app),
             KeyCode::Char('/') => {
                 app.mode = UiMode::Search;
                 app.focus = FocusPane::Tasks;
@@ -1067,7 +1324,7 @@ fn handle_key_event(
                 } else if app.focus == FocusPane::Output {
                     app.mode = UiMode::FullscreenOutput;
                 } else {
-                    trigger_selected_execution(app, ctx);
+                    trigger_selected_execution(terminal, app, ctx)?;
                 }
             }
             _ => {}
@@ -1142,7 +1399,11 @@ fn handle_key_event(
     Ok(false)
 }
 
-fn trigger_selected_execution(app: &mut TuiApp, ctx: &mut SuiteContext) {
+fn trigger_selected_execution(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut TuiApp,
+    ctx: &mut SuiteContext,
+) -> Result<()> {
     if !app.selected_batch.is_empty() {
         let mut queued = Vec::new();
         let mut any_destructive = false;
@@ -1156,7 +1417,7 @@ fn trigger_selected_execution(app: &mut TuiApp, ctx: &mut SuiteContext) {
         }
         if queued.is_empty() {
             app.selected_batch.clear();
-            return;
+            return Ok(());
         }
         if any_destructive && !ctx.dry_run {
             app.mode = UiMode::ConfirmDestructive { tasks: queued };
@@ -1164,16 +1425,21 @@ fn trigger_selected_execution(app: &mut TuiApp, ctx: &mut SuiteContext) {
             app.selected_batch.clear();
             spawn_batch_worker(app, ctx, queued, None, false);
         }
-        return;
+        return Ok(());
     }
 
     let Some(task) = app.filtered_tasks().get(app.selected).copied().cloned() else {
-        return;
+        return Ok(());
     };
 
     if task.id == "config.edit" {
         app.mode = UiMode::ConfigEditor(Box::new(ConfigEditorState::new(ctx.config.clone())));
-        return;
+        return Ok(());
+    }
+
+    if task.id == "pac.ui" && !ctx.dry_run {
+        run_interactive_handoff(terminal, app, ctx, "pac.ui", "4ndr0pac Interactive UI")?;
+        return Ok(());
     }
 
     if let Some(arg_prompt) = task.requires_arg {
@@ -1196,12 +1462,23 @@ fn trigger_selected_execution(app: &mut TuiApp, ctx: &mut SuiteContext) {
             false,
         );
     }
+    Ok(())
 }
 
 fn open_external_editor_from_tui(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
     ctx: &mut SuiteContext,
+) -> Result<()> {
+    run_interactive_handoff(terminal, app, ctx, "config.edit", "External $EDITOR")
+}
+
+fn run_interactive_handoff(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut TuiApp,
+    ctx: &mut SuiteContext,
+    task_id: &str,
+    label: &str,
 ) -> Result<()> {
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -1211,24 +1488,23 @@ fn open_external_editor_from_tui(
     );
     let _ = terminal.show_cursor();
 
-    let res = execute_task_by_id(ctx, "config.edit", None, false);
+    let res = execute_task_by_id(ctx, task_id, None, false);
 
     let _ = enable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    );
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    if app.mouse_capture_enabled {
+        let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+    }
     let _ = terminal.clear();
 
     app.refresh_hive_inventory(ctx);
     match res {
         Ok(()) => {
-            app.status_line = "OK: External editor exited and config.json reloaded.".into();
+            app.status_line = format!("OK: Returned from {label}.");
         }
         Err(e) => {
-            ctx.logger.fail(format!("External editor error: {e}"));
-            app.status_line = format!("ERR: External editor failed: {e}");
+            ctx.logger.fail(format!("{label} error: {e}"));
+            app.status_line = format!("ERR: {label} failed: {e}");
         }
     }
     Ok(())
@@ -1404,6 +1680,11 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp, ctx: &SuiteContext) {
     } else {
         "cfg:NEW"
     };
+    let mouse_tag = if app.mouse_capture_enabled {
+        "MOUSE:SCROLL"
+    } else {
+        "MOUSE:SELECT"
+    };
     let batch_tag = if app.selected_batch.is_empty() {
         String::new()
     } else {
@@ -1433,7 +1714,15 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp, ctx: &SuiteContext) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" {cfg_tag}{batch_tag}{filter_tag}"),
+            format!(" [{mouse_tag}] "),
+            Style::default().fg(if app.mouse_capture_enabled {
+                Color::Indexed(CYAN_256)
+            } else {
+                Color::Indexed(ORANGE_256)
+            }),
+        ),
+        Span::styled(
+            format!("{cfg_tag}{batch_tag}{filter_tag}"),
             Style::default().fg(Color::Gray),
         ),
     ]);
@@ -1494,7 +1783,7 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp, ctx: &SuiteContext) {
         .map(|t| {
             let checked = if app.is_batch_selected(t.id) {
                 "[x] "
-            } else if t.requires_arg.is_some() || t.id == "config.edit" {
+            } else if t.requires_arg.is_some() || t.id == "config.edit" || t.id == "pac.ui" {
                 " ·  "
             } else {
                 "[ ] "
@@ -1668,13 +1957,13 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp, ctx: &SuiteContext) {
     };
     let hints = match app.focus {
         FocusPane::Categories => {
-            "Tab: Pane | ↑↓: Category | →/Enter: Tasks | o: Full Log | c: Config Editor | /: Search | d: Dry-Run | q: Quit"
+            "Tab: Pane | ↑↓: Category | Enter: Tasks | y: Copy Log | m: Mouse Select/Scroll | H: Hive | c: Config | q: Quit"
         }
         FocusPane::Tasks => {
-            "Tab: Pane | ↑↓: Task | Space: Select | x: Clear | Enter: Run | o: Full Log | c: Config Editor | /: Search | q: Quit"
+            "Tab: Pane | Space: Batch | Enter: Run | y: Copy Log | m: Mouse Select/Scroll | o: Full Log | H: Hive | c: Config"
         }
         FocusPane::Output => {
-            "Tab: Pane | ↑↓/PgUp/PgDn/Wheel: Scroll | g/G: Top/Tail | o/Enter: Fullscreen Log | c: Config Editor | q: Quit"
+            "Tab: Pane | ↑↓/PgUp/PgDn: Scroll | g/G: Top/Tail | y: Copy Log | m: Mouse Select/Scroll | o: Fullscreen | q: Quit"
         }
     };
     let footer_lines = vec![
@@ -1699,6 +1988,9 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp, ctx: &SuiteContext) {
         }
         UiMode::ConfigEditor(editor) => {
             draw_config_editor_modal(frame, area, editor, ctx);
+        }
+        UiMode::HiveManager(mgr) => {
+            draw_hive_manager_modal(frame, area, mgr);
         }
         UiMode::ConfirmDestructive { tasks } => {
             let popup = centered_rect(64, 34, area);
@@ -2047,6 +2339,87 @@ fn draw_config_editor_modal(
     frame.render_widget(footer, rows[1]);
 }
 
+fn draw_hive_manager_modal(frame: &mut Frame, area: Rect, mgr: &HiveManagerState) {
+    let popup = centered_rect(82, 78, area);
+    frame.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(CYAN_256)))
+        .title(" Interactive Python Hive Manager (Adopt / Prune / Eject) ");
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(3)])
+        .split(inner);
+
+    let items: Vec<ListItem> = if mgr.entries.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "(no registered or untracked Hive venvs found)",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        mgr.entries
+            .iter()
+            .map(|e| {
+                let (badge, color, hint) = match e.kind {
+                    HiveEntryKind::Present => ("[PRESENT  ]", Color::Green, "press 'e' to eject"),
+                    HiveEntryKind::Orphaned => (
+                        "[ORPHANED ]",
+                        Color::Indexed(ORANGE_256),
+                        "press 'p' to prune from config.json",
+                    ),
+                    HiveEntryKind::Untracked => (
+                        "[UNTRACKED]",
+                        Color::Indexed(CYAN_256),
+                        "press 'a' to adopt & bridge link",
+                    ),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{badge} "), Style::default().fg(color)),
+                    Span::styled(
+                        format!("{:<24} ", e.name),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(hint, Style::default().fg(Color::DarkGray)),
+                ]))
+            })
+            .collect()
+    };
+
+    let mut state = ListState::default();
+    if !mgr.entries.is_empty() {
+        state.select(Some(mgr.selected.min(mgr.entries.len().saturating_sub(1))));
+    }
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(pane_border_style(true))
+                .title(format!(" Hive Entries ({}) ", mgr.entries.len())),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Indexed(236))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    frame.render_stateful_widget(list, rows[0], &mut state);
+
+    let footer = Paragraph::new(mgr.notice.as_str()).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(" Quick Actions: a:Adopt | p:Prune | e:Eject | r:Refresh | Esc:Close "),
+    );
+    frame.render_widget(footer, rows[1]);
+}
+
 fn format_app_list(items: &[String]) -> String {
     if items.is_empty() {
         "(none)".into()
@@ -2209,5 +2582,28 @@ mod tests {
         editor.save_to_context(&mut ctx).expect("save after delete");
         ctx.reload_config().expect("reload after delete");
         assert!(!ctx.config.python_tools.contains(&"ruff".to_string()));
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"4ndr0service-rs"), "NG5kcjBzZXJ2aWNlLXJz");
+    }
+
+    #[test]
+    fn hive_manager_lists_present_orphaned_and_untracked_entries() {
+        let inv = HiveInventory {
+            registered_present: vec!["black".into()],
+            registered_orphaned: vec!["flake8".into()],
+            untracked_live: vec!["ruff".into()],
+        };
+        let mgr = HiveManagerState::from_inventory(&inv);
+        assert_eq!(mgr.entries.len(), 3);
+        assert_eq!(mgr.entries[0].kind, HiveEntryKind::Present);
+        assert_eq!(mgr.entries[1].kind, HiveEntryKind::Orphaned);
+        assert_eq!(mgr.entries[2].kind, HiveEntryKind::Untracked);
     }
 }

@@ -8,6 +8,12 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ndr0service_core::audit::run_full_audit;
 use ndr0service_core::context::SuiteContext;
+use ndr0service_core::hive::{adopt_hive_tool, prune_orphaned_hive_tool};
+use ndr0service_core::pac::{
+    launch_pac_interactive, resolve_pac_backend, resolve_pac_frontend, run_pac_directive,
+    PacDirective,
+};
+
 use ndr0service_core::error::{Result, ServiceError};
 use ndr0service_core::execute_task_by_id;
 use ndr0service_core::hive::{
@@ -78,6 +84,11 @@ enum Commands {
         #[command(subcommand)]
         action: HiveAction,
     },
+    /// Modular 4ndr0pac (Pacman & AUR) orchestration
+    Pac {
+        #[command(subcommand)]
+        action: PacAction,
+    },
     /// Destructive Deep Clean (Purge Matrix)
     Purge {
         /// Required confirmation flag for live execution
@@ -128,8 +139,38 @@ enum HiveAction {
     Sync,
     Inject { package: String },
     Eject { package: String },
+    Adopt { package: String },
+    PruneOrphan { package: String },
     List,
     CleanGhosts,
+}
+
+#[derive(Debug, Subcommand)]
+enum PacAction {
+    /// Print resolved modular 4ndr0pac backend/frontend paths
+    Status,
+    /// Read-only system health analyze (4ndr0pac.sh s)
+    Analyze,
+    /// Latest Arch Linux news (4ndr0pac.sh news)
+    News,
+    /// List manually installed & AUR packages (4ndr0pac.sh n)
+    ListAur,
+    /// List installed packages sorted by size (4ndr0pac.sh x)
+    BySize,
+    /// Detailed info for a package (4ndr0pac.sh p <pkg>)
+    Info { package: String },
+    /// Find which package owns a file (4ndr0pac.sh f <path>)
+    FindFile { path: String },
+    /// Update system & AUR packages (4ndr0pac.sh u)
+    Update,
+    /// Maintain system, mirrors, stale locks (4ndr0pac.sh m)
+    Maintain,
+    /// Fix pacman/mirror/keyring errors (4ndr0pac.sh z)
+    Fix,
+    /// Deep cleanup of cache, orphans, logs (4ndr0pac.sh k)
+    Cleanup,
+    /// Launch interactive 4ndr0pac frontend/menu
+    Ui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -278,6 +319,8 @@ fn dispatch_subcommand(ctx: &mut SuiteContext, cmd: Commands) -> Result<()> {
             HiveAction::Sync => run_sync(ctx),
             HiveAction::Inject { package } => install_resilient_tool(ctx, &package).map(|_| ()),
             HiveAction::Eject { package } => remove_hive_tool(ctx, &package),
+            HiveAction::Adopt { package } => adopt_hive_tool(ctx, &package),
+            HiveAction::PruneOrphan { package } => prune_orphaned_hive_tool(ctx, &package),
             HiveAction::List => {
                 let inv = list_hive_tools(ctx);
                 println!("Registered present : {:?}", inv.registered_present);
@@ -286,6 +329,34 @@ fn dispatch_subcommand(ctx: &mut SuiteContext, cmd: Commands) -> Result<()> {
                 Ok(())
             }
             HiveAction::CleanGhosts => clean_pip_ghosts(ctx).map(|_| ()),
+        },
+        Commands::Pac { action } => match action {
+            PacAction::Status => {
+                let backend = resolve_pac_backend(ctx)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "NOT FOUND".into());
+                let frontend = resolve_pac_frontend(ctx)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "NOT FOUND".into());
+                println!("4ndr0pac backend : {backend}");
+                println!("4ndr0pac frontend: {frontend}");
+                Ok(())
+            }
+            PacAction::Analyze => run_pac_directive(ctx, PacDirective::Analyze, None),
+            PacAction::News => run_pac_directive(ctx, PacDirective::ArchNews, None),
+            PacAction::ListAur => run_pac_directive(ctx, PacDirective::ListAur, None),
+            PacAction::BySize => run_pac_directive(ctx, PacDirective::BySize, None),
+            PacAction::Info { package } => {
+                run_pac_directive(ctx, PacDirective::PackageInfo, Some(&package))
+            }
+            PacAction::FindFile { path } => {
+                run_pac_directive(ctx, PacDirective::FindFileOwner, Some(&path))
+            }
+            PacAction::Update => run_pac_directive(ctx, PacDirective::UpdateSystem, None),
+            PacAction::Maintain => run_pac_directive(ctx, PacDirective::MaintainSystem, None),
+            PacAction::Fix => run_pac_directive(ctx, PacDirective::FixErrors, None),
+            PacAction::Cleanup => run_pac_directive(ctx, PacDirective::Cleanup, None),
+            PacAction::Ui => launch_pac_interactive(ctx),
         },
         Commands::Purge { force } => run_purge_matrix(ctx, force),
         Commands::Prune => run_prunesys(ctx),

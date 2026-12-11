@@ -2,4 +2,4 @@
 
 ## 4ndr0tools Rust Suite (Phase 1)
 
-- `4ndr0tools/4ndr0service-rs` (`v1.7.0`): Self-contained Rust suite (linutil-inspired Ratatui TUI with mouse/keyboard log scrolling, live Hive inventory, native Config Editor, CLI menu, scriptable CLI, and out-of-tree enterprise installer) for XDG environment optimization, Python Hive, cleanup matrix, audit, and config lifecycle.
+- `4ndr0tools/4ndr0service-rs` (`v1.8.0`): Self-contained Rust suite (linutil-inspired Ratatui TUI with clipboard yank, live mouse select/scroll toggle, Interactive Hive Manager, native Config Editor, modular 4ndr0pac orchestration, CLI menu, scriptable CLI, and out-of-tree enterprise installer) for XDG environment optimization, Python Hive, Pacman/AUR, cleanup matrix, audit, and config lifecycle.

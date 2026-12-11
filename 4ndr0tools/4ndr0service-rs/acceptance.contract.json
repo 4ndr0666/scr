@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "suite": "4ndr0service-rs",
-  "round": "phase1-round-8",
+  "round": "phase1-round-9",
   "criteria": [
     {
       "id": "cargo_fmt_check",
@@ -76,14 +76,14 @@
     },
     {
       "id": "cli_smoke_version_help_tasks",
-      "description": "Built 4ndr0service-rs binary passes --version (1.7.0), --help, and tasks --json with complete 26-task superset registry",
+      "description": "Built 4ndr0service-rs binary passes --version (1.8.0), --help, and tasks --json with complete 39-task superset registry",
       "mandatory": true,
       "gate": "integration",
       "owner": "engineer",
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; BIN=\"$TDIR/debug/4ndr0service-rs\"; CARGO_TARGET_DIR=\"$TDIR\" cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.7.0'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
+        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; BIN=\"$TDIR/debug/4ndr0service-rs\"; CARGO_TARGET_DIR=\"$TDIR\" cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.8.0'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
       ],
       "timeout_seconds": 300
     },
@@ -161,7 +161,7 @@
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; INST=4ndr0tools/4ndr0service-rs/install.sh; bash -n \"$INST\"; test -x \"$INST\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --dry-run --yes --bin-dir \"$TD/drybin\" >/dev/null; test ! -e \"$TD/drybin\"; CARGO_TARGET_DIR=\"$TDIR\" cargo build --release --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --bin 4ndr0service-rs --quiet; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$INST\" --no-build --skip-systemd --skip-report --yes --bin-dir \"$TD/bin\" >/dev/null; test -x \"$TD/bin/4ndr0service-rs\"; \"$TD/bin/4ndr0service-rs\" --version | grep -q '1.7.0'; test -f \"$TD/.config/4ndr0service/config.json\"; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --uninstall --skip-systemd --yes --bin-dir \"$TD/bin\" >/dev/null; test ! -e \"$TD/bin/4ndr0service-rs\"; echo 'OK: install.sh dry-run, out-of-tree install, version, and uninstall verified'"
+        "set -euo pipefail; INST=4ndr0tools/4ndr0service-rs/install.sh; bash -n \"$INST\"; test -x \"$INST\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --dry-run --yes --bin-dir \"$TD/drybin\" >/dev/null; test ! -e \"$TD/drybin\"; CARGO_TARGET_DIR=\"$TDIR\" cargo build --release --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --bin 4ndr0service-rs --quiet; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$INST\" --no-build --skip-systemd --skip-report --yes --bin-dir \"$TD/bin\" >/dev/null; test -x \"$TD/bin/4ndr0service-rs\"; \"$TD/bin/4ndr0service-rs\" --version | grep -q '1.8.0'; test -f \"$TD/.config/4ndr0service/config.json\"; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --uninstall --skip-systemd --yes --bin-dir \"$TD/bin\" >/dev/null; test ! -e \"$TD/bin/4ndr0service-rs\"; echo 'OK: install.sh dry-run, out-of-tree install, version, and uninstall verified'"
       ],
       "timeout_seconds": 240
     },
@@ -175,6 +175,19 @@
         "bash",
         "-c",
         "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core hive_sync_ghosts_inventory_and_safe_eject; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli wrap_log_lines_handles_ascii_utf8_and_empty_lines; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli log_scroll_clamps_and_follows_tail; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli multi_select_toggles_and_clears_batch; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli config_editor_edits_scalars_lists_and_persists_atomically"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "round9_clipboard_hive_manager_and_modular_pac",
+      "description": "Unit regressions pass for modular 4ndr0pac discovery/execution, Hive adopt/prune, RFC4648 base64 OSC-52 yank, and HiveManagerState",
+      "mandatory": true,
+      "gate": "regression",
+      "owner": "engineer",
+      "command": [
+        "bash",
+        "-c",
+        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core resolve_pac_backend_finds_scr_root_script; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core pac_directive_validates_operands_and_executes_modular_backend; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli base64_encode_matches_rfc4648_vectors; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli hive_manager_lists_present_orphaned_and_untracked_entries"
       ],
       "timeout_seconds": 180
     }

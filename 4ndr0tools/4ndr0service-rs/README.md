@@ -1,4 +1,4 @@
-# 4ndr0service-rs (v1.7.0)
+# 4ndr0service-rs (v1.8.0)
 
 Self-contained Rust suite for XDG environment optimization, Python Hive management, cleanup matrix, and audit verification — featuring a `linutil`-inspired Ratatui TUI, interactive CLI menu, scriptable CLI, and out-of-tree enterprise `install.sh` + `Makefile`.
 

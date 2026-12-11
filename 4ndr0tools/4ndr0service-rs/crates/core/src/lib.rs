@@ -6,6 +6,7 @@ pub mod exec;
 pub mod hive;
 pub mod lock;
 pub mod logging;
+pub mod pac;
 pub mod paths;
 pub mod plugin;
 pub mod purge;
@@ -57,6 +58,31 @@ pub fn execute_task_by_id(
             Ok(())
         }
         "hive.clean_ghosts" => hive::clean_pip_ghosts(ctx).map(|_| ()),
+        "hive.adopt" => {
+            let pkg = arg.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                ServiceError::Validation("hive.adopt requires a package_name argument".into())
+            })?;
+            hive::adopt_hive_tool(ctx, pkg)
+        }
+        "hive.prune_orphan" => {
+            let pkg = arg.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                ServiceError::Validation(
+                    "hive.prune_orphan requires a package_name argument".into(),
+                )
+            })?;
+            hive::prune_orphaned_hive_tool(ctx, pkg)
+        }
+        "pac.analyze" => pac::run_pac_directive(ctx, pac::PacDirective::Analyze, None),
+        "pac.news" => pac::run_pac_directive(ctx, pac::PacDirective::ArchNews, None),
+        "pac.list_aur" => pac::run_pac_directive(ctx, pac::PacDirective::ListAur, None),
+        "pac.by_size" => pac::run_pac_directive(ctx, pac::PacDirective::BySize, None),
+        "pac.info" => pac::run_pac_directive(ctx, pac::PacDirective::PackageInfo, arg),
+        "pac.find_file" => pac::run_pac_directive(ctx, pac::PacDirective::FindFileOwner, arg),
+        "pac.update" => pac::run_pac_directive(ctx, pac::PacDirective::UpdateSystem, None),
+        "pac.maintain" => pac::run_pac_directive(ctx, pac::PacDirective::MaintainSystem, None),
+        "pac.fix" => pac::run_pac_directive(ctx, pac::PacDirective::FixErrors, None),
+        "pac.cleanup" => pac::run_pac_directive(ctx, pac::PacDirective::Cleanup, None),
+        "pac.ui" => pac::launch_pac_interactive(ctx),
         "cleanup.purge" => purge::run_purge_matrix(ctx, force),
         "cleanup.prunesys" => purge::run_prunesys(ctx),
         "audit.full" => audit::run_full_audit(ctx).map(|_| ()),

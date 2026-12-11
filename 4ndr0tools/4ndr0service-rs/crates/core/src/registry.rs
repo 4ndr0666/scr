@@ -6,6 +6,7 @@ use serde::Serialize;
 pub enum TaskCategory {
     Services,
     PythonHive,
+    PacmanAur,
     Cleanup,
     AuditAndSystemd,
     ConfigAndPlugins,
@@ -16,6 +17,7 @@ impl TaskCategory {
         match self {
             Self::Services => "Optimization Services",
             Self::PythonHive => "Python Hive (Ascension)",
+            Self::PacmanAur => "Pacman & AUR (4ndr0pac)",
             Self::Cleanup => "Deep Clean & Prunesys",
             Self::AuditAndSystemd => "Audit & Systemd",
             Self::ConfigAndPlugins => "Config & Plugins",
@@ -26,6 +28,7 @@ impl TaskCategory {
         &[
             Self::Services,
             Self::PythonHive,
+            Self::PacmanAur,
             Self::Cleanup,
             Self::AuditAndSystemd,
             Self::ConfigAndPlugins,
@@ -195,6 +198,110 @@ pub fn canonical_tasks() -> Vec<TaskDescriptor> {
             requires_arg: None,
         },
         TaskDescriptor {
+            id: "hive.adopt",
+            name: "Adopt Untracked Hive Tool",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::Mutating,
+            summary: "Register an untracked live VENV_HOME tool into config.json and bridge its ~/.local/bin Ghost Link.",
+            requires_arg: Some("package_name"),
+        },
+        TaskDescriptor {
+            id: "hive.prune_orphan",
+            name: "Prune Orphaned Hive Entry",
+            category: TaskCategory::PythonHive,
+            safety: TaskSafety::Mutating,
+            summary: "Remove an orphaned python_tools entry (missing venv) from config.json atomically.",
+            requires_arg: Some("package_name"),
+        },
+        TaskDescriptor {
+            id: "pac.analyze",
+            name: "4ndr0pac: System Analyze (Read-Only)",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::ReadOnly,
+            summary: "Orchestrate 4ndr0pac.sh 's': read-only health report (updates, orphans, disks, failed units).",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.news",
+            name: "4ndr0pac: Arch Linux News",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::ReadOnly,
+            summary: "Orchestrate 4ndr0pac.sh 'news': fetch latest Arch Linux news advisories.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.list_aur",
+            name: "4ndr0pac: List AUR & Manual Packages",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::ReadOnly,
+            summary: "Orchestrate 4ndr0pac.sh 'n': list all manually installed and AUR packages.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.by_size",
+            name: "4ndr0pac: Packages by Size",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::ReadOnly,
+            summary: "Orchestrate 4ndr0pac.sh 'x': list installed packages sorted by install size.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.info",
+            name: "4ndr0pac: Package Info",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::ReadOnly,
+            summary: "Orchestrate 4ndr0pac.sh 'p <pkg>': detailed repository/local info for a package.",
+            requires_arg: Some("package_name"),
+        },
+        TaskDescriptor {
+            id: "pac.find_file",
+            name: "4ndr0pac: Find File Owner",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::ReadOnly,
+            summary: "Orchestrate 4ndr0pac.sh 'f <path>': identify which package owns a filesystem path.",
+            requires_arg: Some("file_path"),
+        },
+        TaskDescriptor {
+            id: "pac.update",
+            name: "4ndr0pac: Update System (Pacman + AUR)",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::Mutating,
+            summary: "Orchestrate 4ndr0pac.sh 'u': full system & AUR update plus snap/flatpak refresh.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.maintain",
+            name: "4ndr0pac: Maintain System & Mirrors",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::Mutating,
+            summary: "Orchestrate 4ndr0pac.sh 'm': clear stale db.lck/.part, rank mirrors, -Syyuu, repair flatpaks.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.fix",
+            name: "4ndr0pac: Fix Pacman/Keyring Errors",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::Mutating,
+            summary: "Orchestrate 4ndr0pac.sh 'z': repair mirrors, DB lock, keyring, GPG, and update failures.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.cleanup",
+            name: "4ndr0pac: Deep Package & Cache Cleanup",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::Destructive,
+            summary: "Orchestrate 4ndr0pac.sh 'k': deep cleanup of package cache, orphans, logs (pacman.log kept), trash.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "pac.ui",
+            name: "4ndr0pac: Launch Interactive UI",
+            category: TaskCategory::PacmanAur,
+            safety: TaskSafety::Mutating,
+            summary: "Suspend TUI cleanly and hand off to the modular 4ndr0pac interactive frontend/menu, returning on exit.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
             id: "cleanup.purge",
             name: "Deep Clean (Purge Matrix)",
             category: TaskCategory::Cleanup,
@@ -285,7 +392,7 @@ mod tests {
     #[test]
     fn canonical_registry_has_unique_ids_and_full_coverage() {
         let tasks = canonical_tasks();
-        assert_eq!(tasks.len(), 26);
+        assert_eq!(tasks.len(), 39);
         let ids: HashSet<&str> = tasks.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), tasks.len());
     }

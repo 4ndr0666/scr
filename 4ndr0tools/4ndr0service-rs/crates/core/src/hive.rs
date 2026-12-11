@@ -301,6 +301,97 @@ pub fn remove_hive_tool(ctx: &mut SuiteContext, package: &str) -> Result<()> {
     Ok(())
 }
 
+/// Adopt an untracked live venv under `VENV_HOME/<pkg>` into `config.json::python_tools`
+/// and bridge its executable into `BIN_DIR/<pkg>` if present and unlinked.
+pub fn adopt_hive_tool(ctx: &mut SuiteContext, package: &str) -> Result<()> {
+    let pkg = package.trim();
+    if pkg.is_empty() || pkg.contains('/') || pkg.contains("..") {
+        return Err(ServiceError::Validation(format!(
+            "Invalid Hive package name: '{package}'"
+        )));
+    }
+
+    let target_venv = ctx.paths.venv_home.join(pkg);
+    let venv_bin = target_venv.join("bin").join(pkg);
+    let ghost_bin = ctx.paths.bin_dir.join(pkg);
+
+    if ctx.dry_run {
+        ctx.logger.info(format!(
+            "[DRY-RUN] Would adopt '{}' from {} into config.json and check Ghost Link {}",
+            pkg,
+            target_venv.display(),
+            ghost_bin.display()
+        ));
+        return Ok(());
+    }
+
+    if !target_venv.is_dir() {
+        return Err(ServiceError::Validation(format!(
+            "Cannot adopt '{pkg}': live venv directory not found at {}",
+            target_venv.display()
+        )));
+    }
+
+    if !ctx.config.python_tools.iter().any(|t| t == pkg) {
+        ctx.config.python_tools.push(pkg.to_string());
+        ctx.config.python_tools.sort();
+        ctx.config.python_tools.dedup();
+        ctx.save_config()?;
+        ctx.logger
+            .ok(format!("Adopted '{pkg}' into config.json python_tools."));
+    } else {
+        ctx.logger
+            .info(format!("'{pkg}' is already registered in config.json."));
+    }
+
+    if venv_bin.is_file() && fs::symlink_metadata(&ghost_bin).is_err() {
+        ensure_dir(&ctx.paths.bin_dir)?;
+        symlink(&venv_bin, &ghost_bin).map_err(|e| {
+            ServiceError::io(
+                format!("linking {} -> {}", ghost_bin.display(), venv_bin.display()),
+                e,
+            )
+        })?;
+        ctx.logger.ok(format!(
+            "Bridged adopted Ghost Link: {} -> {}",
+            ghost_bin.display(),
+            venv_bin.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Prune an orphaned `config.json::python_tools` entry whose venv directory no longer exists.
+pub fn prune_orphaned_hive_tool(ctx: &mut SuiteContext, package: &str) -> Result<()> {
+    let pkg = package.trim();
+    if pkg.is_empty() || pkg.contains('/') || pkg.contains("..") {
+        return Err(ServiceError::Validation(format!(
+            "Invalid Hive package name: '{package}'"
+        )));
+    }
+
+    if ctx.dry_run {
+        ctx.logger.info(format!(
+            "[DRY-RUN] Would prune orphaned entry '{}' from config.json python_tools",
+            pkg
+        ));
+        return Ok(());
+    }
+
+    if ctx.config.remove_python_tool(pkg) {
+        ctx.save_config()?;
+        ctx.logger.ok(format!(
+            "Pruned orphaned '{pkg}' from config.json python_tools."
+        ));
+    } else {
+        ctx.logger.info(format!(
+            "'{pkg}' was not present in config.json python_tools."
+        ));
+    }
+    Ok(())
+}
+
 /// Pure read-only scan of `config.json::python_tools` against live directories under `VENV_HOME`.
 /// Safe to call from TUI panels without emitting log noise.
 pub fn scan_hive_inventory(ctx: &SuiteContext) -> HiveInventory {
@@ -462,5 +553,22 @@ mod tests {
         assert!(!black_venv.exists());
         assert!(fs::symlink_metadata(ctx.paths.bin_dir.join("black")).is_err());
         assert!(!ctx.config.python_tools.contains(&"black".to_string()));
+
+        // Adopt untracked 'customtool' and verify registration + Ghost Link creation
+        let custom_bin = ctx
+            .paths
+            .venv_home
+            .join("customtool")
+            .join("bin")
+            .join("customtool");
+        fs::create_dir_all(custom_bin.parent().expect("parent")).expect("mkdir bin");
+        fs::write(&custom_bin, b"#!/bin/sh\n").expect("write custom bin");
+        adopt_hive_tool(&mut ctx, "customtool").expect("adopt customtool");
+        assert!(ctx.config.python_tools.contains(&"customtool".to_string()));
+        assert!(ctx.paths.bin_dir.join("customtool").is_symlink());
+
+        // Prune orphaned 'flake8' from config.json
+        prune_orphaned_hive_tool(&mut ctx, "flake8").expect("prune flake8");
+        assert!(!ctx.config.python_tools.contains(&"flake8".to_string()));
     }
 }
