@@ -1,11 +1,11 @@
 {
   "version": "1.0",
   "suite": "4ndr0service-rs",
-  "round": "phase1-round-6",
+  "round": "phase1-round-7",
   "criteria": [
     {
       "id": "cargo_fmt_check",
-      "description": "All Rust source files across ndr0libs, ndr0service-core, and ndr0service-cli conform to rustfmt formatting",
+      "description": "All Rust source files across ndr0service-core and ndr0service-cli conform to rustfmt formatting",
       "mandatory": true,
       "gate": "review",
       "owner": "engineer",
@@ -22,41 +22,33 @@
     },
     {
       "id": "cargo_clippy_strict",
-      "description": "Zero clippy warnings across all workspace targets (including ndr0libs) with -D warnings",
+      "description": "Zero clippy warnings across all workspace targets with -D warnings",
       "mandatory": true,
       "gate": "reliability",
       "owner": "engineer",
       "command": [
-        "cargo",
-        "clippy",
-        "--manifest-path",
-        "4ndr0tools/4ndr0service-rs/Cargo.toml",
-        "--workspace",
-        "--all-targets",
-        "--",
-        "-D",
-        "warnings"
+        "bash",
+        "-c",
+        "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\" cargo clippy --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --workspace --all-targets -- -D warnings"
       ],
       "timeout_seconds": 300
     },
     {
       "id": "cargo_test_workspace",
-      "description": "All unit and integration tests pass across ndr0libs, ndr0service-core, and 4ndr0service-rs",
+      "description": "All unit and integration tests pass across ndr0service-core and 4ndr0service-rs",
       "mandatory": true,
       "gate": "functional",
       "owner": "engineer",
       "command": [
-        "cargo",
-        "test",
-        "--manifest-path",
-        "4ndr0tools/4ndr0service-rs/Cargo.toml",
-        "--workspace"
+        "bash",
+        "-c",
+        "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --workspace"
       ],
       "timeout_seconds": 300
     },
     {
       "id": "zero_prod_panics",
-      "description": "Zero unwrap(), expect(), panic!(), todo!(), or unimplemented!() in production Rust code across 4ndr0service-rs and 4ndr0libs-rs outside #[cfg(test)]",
+      "description": "Zero unwrap(), expect(), panic!(), todo!(), or unimplemented!() in production Rust code across 4ndr0service-rs outside #[cfg(test)]",
       "mandatory": true,
       "gate": "security",
       "owner": "engineer",
@@ -64,33 +56,47 @@
         "python3",
         "-B",
         "-c",
-        "import pathlib, re, sys; pat = re.compile(r'(\\.(?:unwrap|expect)\\s*\\(|\\b(?:panic|todo|unimplemented)!\\s*\\()'); roots = [pathlib.Path('4ndr0tools/4ndr0service-rs/crates'), pathlib.Path('4ndr0tools/4ndr0libs/4ndr0libs-rs/src')]; bad = []; [bad.append(f'{p}:{i+1}:{l.strip()}') for r in roots for p in sorted(r.rglob('*.rs')) for i, l in enumerate(p.read_text().split('#[cfg(test)]')[0].splitlines()) if not l.lstrip().startswith('//') and pat.search(l)]; print('\\n'.join(bad)) if bad else print('OK: 0 prod panics/unwraps/todos across 4ndr0service-rs + 4ndr0libs-rs'); sys.exit(1 if bad else 0)"
+        "import pathlib, re, sys; pat = re.compile(r'(\\.(?:unwrap|expect)\\s*\\(|\\b(?:panic|todo|unimplemented)!\\s*\\()'); roots = [pathlib.Path('4ndr0tools/4ndr0service-rs/crates')]; bad = []; [bad.append(f'{p}:{i+1}:{l.strip()}') for r in roots for p in sorted(r.rglob('*.rs')) for i, l in enumerate(p.read_text().split('#[cfg(test)]')[0].splitlines()) if not l.lstrip().startswith('//') and pat.search(l)]; print('\\n'.join(bad)) if bad else print('OK: 0 prod panics/unwraps/todos across 4ndr0service-rs'); sys.exit(1 if bad else 0)"
+      ],
+      "timeout_seconds": 60
+    },
+    {
+      "id": "zero_4ndr0libs_pollution",
+      "description": "Verify 4ndr0tools/4ndr0libs/4ndr0libs-rs does not exist and 4ndr0service-rs is 100% self-contained with zero ndr0libs references",
+      "mandatory": true,
+      "gate": "integration",
+      "owner": "engineer",
+      "command": [
+        "python3",
+        "-B",
+        "-c",
+        "import pathlib, sys; assert not pathlib.Path('4ndr0tools/4ndr0libs/4ndr0libs-rs').exists(), '4ndr0libs-rs must be removed'; hits = [str(p) for p in pathlib.Path('4ndr0tools/4ndr0service-rs').rglob('*') if p.is_file() and p.name != 'acceptance.contract.json' and p.name != 'Cargo.lock' and 'ndr0libs' in p.read_text(errors='ignore')]; assert not hits, f'unexpected ndr0libs refs: {hits}'; print('OK: 4ndr0service-rs is 100% self-contained; 4ndr0libs clean')"
       ],
       "timeout_seconds": 60
     },
     {
       "id": "cli_smoke_version_help_tasks",
-      "description": "Built 4ndr0service-rs binary passes --version (1.6.4), --help, and tasks --json with complete 26-task superset registry",
+      "description": "Built 4ndr0service-rs binary passes --version (1.6.5), --help, and tasks --json with complete 26-task superset registry",
       "mandatory": true,
       "gate": "integration",
       "owner": "engineer",
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.6.4'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
+        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; BIN=\"$TDIR/debug/4ndr0service-rs\"; CARGO_TARGET_DIR=\"$TDIR\" cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.6.5'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
       ],
       "timeout_seconds": 300
     },
     {
       "id": "isolated_dry_run_report_test",
-      "description": "Isolated sandbox execution of --dry-run --report and --dry-run --test creates config.json, restores Ghost Link, and emits ANSI-free service.log",
+      "description": "Isolated sandbox execution of --dry-run --report runs audit-only (never touches .scr_dirty or runs services), creates config.json, and emits ANSI-free service.log",
       "mandatory": true,
       "gate": "persistence",
       "owner": "engineer",
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" --dry-run --report >/dev/null; test -f \"$TD/.config/4ndr0service/config.json\"; test -f \"$TD/.cache/4ndr0service/service.log\"; ! grep -Pq '\\x1b\\[' \"$TD/.cache/4ndr0service/service.log\"; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" --dry-run --test | grep -q '\\[INFO\\]'; echo 'OK: isolated dry-run report+test verified'"
+        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; BIN=\"$TDIR/debug/4ndr0service-rs\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" --dry-run --report >/dev/null; test -f \"$TD/.config/4ndr0service/config.json\"; test -f \"$TD/.cache/4ndr0service/service.log\"; test ! -e \"$TD/.cache/.scr_dirty\"; ! grep -q 'Running All Optimization Services' \"$TD/.cache/4ndr0service/service.log\"; ! grep -Pq '\\x1b\\[' \"$TD/.cache/4ndr0service/service.log\"; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" --dry-run --test | grep -q '\\[INFO\\]'; echo 'OK: isolated dry-run audit-only report+test verified'"
       ],
       "timeout_seconds": 120
     },
@@ -103,23 +109,9 @@
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; test -f 4ndr0tools/4ndr0service-rs/config.default.json; python3 -B -c 'import json; d=json.load(open(\"4ndr0tools/4ndr0service-rs/config.default.json\")); assert \"settings_editor\" in d and \"go_tools\" in d'; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; ENV=\"HOME=$TD XDG_CONFIG_HOME=$TD/.config XDG_DATA_HOME=$TD/.local/share XDG_STATE_HOME=$TD/.local/state XDG_CACHE_HOME=$TD/.cache XDG_BIN_HOME=$TD/.local/bin\"; P=$(env $ENV \"$BIN\" settings path); test \"$P\" = \"$TD/.config/4ndr0service/config.json\"; env $ENV \"$BIN\" settings init >/dev/null; test -f \"$P\"; env $ENV \"$BIN\" settings set node_version 22.11.0 >/dev/null; env $ENV \"$BIN\" settings show | grep -q '22.11.0'; env $ENV \"$BIN\" settings reset >/dev/null; env $ENV \"$BIN\" settings show | grep -q 'lts/\\*'; echo 'OK: config lifecycle & default template verified'"
+        "set -euo pipefail; test -f 4ndr0tools/4ndr0service-rs/config.default.json; python3 -B -c 'import json; d=json.load(open(\"4ndr0tools/4ndr0service-rs/config.default.json\")); assert \"settings_editor\" in d and \"go_tools\" in d'; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; BIN=\"$TDIR/debug/4ndr0service-rs\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; ENV=\"HOME=$TD XDG_CONFIG_HOME=$TD/.config XDG_DATA_HOME=$TD/.local/share XDG_STATE_HOME=$TD/.local/state XDG_CACHE_HOME=$TD/.cache XDG_BIN_HOME=$TD/.local/bin\"; P=$(env $ENV \"$BIN\" settings path); test \"$P\" = \"$TD/.config/4ndr0service/config.json\"; env $ENV \"$BIN\" settings init >/dev/null; test -f \"$P\"; env $ENV \"$BIN\" settings set node_version 22.11.0 >/dev/null; env $ENV \"$BIN\" settings show | grep -q '22.11.0'; env $ENV \"$BIN\" settings reset >/dev/null; env $ENV \"$BIN\" settings show | grep -q 'lts/\\*'; echo 'OK: config lifecycle & default template verified'"
       ],
       "timeout_seconds": 120
-    },
-    {
-      "id": "ndr0libs_shared_crate_verified",
-      "description": "Verify shared 4ndr0tools/4ndr0libs/4ndr0libs-rs crate compiles and passes all unit tests standalone",
-      "mandatory": true,
-      "gate": "integration",
-      "owner": "engineer",
-      "command": [
-        "cargo",
-        "test",
-        "--manifest-path",
-        "4ndr0tools/4ndr0libs/4ndr0libs-rs/Cargo.toml"
-      ],
-      "timeout_seconds": 180
     },
     {
       "id": "scr_alias_self_heal_and_target_exclusion",
@@ -130,7 +122,7 @@
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; mkdir -p \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release\" \"$TD/scr/tools\" \"$TD/.cache/4ndr0service\"; printf '#!/bin/sh\\nexit 0\\n' > \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs\"; chmod +x \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs\"; printf '#!/bin/sh\\nexit 0\\n' > \"$TD/scr/tools/my_custom_tool\"; chmod +x \"$TD/scr/tools/my_custom_tool\"; printf \"alias 4ndr0service-rs='%s/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs'\\n\" \"$TD\" > \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; HOME=\"$TD\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" plugin scr-aliases >/dev/null; grep -q 'unalias 4ndr0service-rs 2>/dev/null || true' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; ! grep -q 'alias 4ndr0service-rs=' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; grep -q 'alias my_custom_tool=' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; echo 'OK: target/ exclusion & self-healing unalias verified'"
+        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; BIN=\"$TDIR/debug/4ndr0service-rs\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; mkdir -p \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release\" \"$TD/scr/tools\" \"$TD/.cache/4ndr0service\"; printf '#!/bin/sh\\nexit 0\\n' > \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs\"; chmod +x \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs\"; printf '#!/bin/sh\\nexit 0\\n' > \"$TD/scr/tools/my_custom_tool\"; chmod +x \"$TD/scr/tools/my_custom_tool\"; printf \"alias 4ndr0service-rs='%s/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs'\\n\" \"$TD\" > \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; HOME=\"$TD\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" plugin scr-aliases >/dev/null; grep -q 'unalias 4ndr0service-rs 2>/dev/null || true' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; ! grep -q 'alias 4ndr0service-rs=' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; grep -q 'alias my_custom_tool=' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; echo 'OK: target/ exclusion & self-healing unalias verified'"
       ],
       "timeout_seconds": 120
     },
@@ -141,26 +133,35 @@
       "gate": "regression",
       "owner": "engineer",
       "command": [
-        "cargo",
-        "test",
-        "--manifest-path",
-        "4ndr0tools/4ndr0service-rs/Cargo.toml",
-        "-p",
-        "ndr0service-core",
-        "auditd_idempotent_detection_and_rule_exists_matching"
+        "bash",
+        "-c",
+        "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core auditd_idempotent_detection_and_rule_exists_matching"
       ],
       "timeout_seconds": 120
     },
     {
+      "id": "round7_runtime_defect_regressions",
+      "description": "Unit regressions pass for nvm --delete-prefix syntax, electron NVM-first npm sourcing, single-query pipx inventory parsing, and audit-only --report workflow",
+      "mandatory": true,
+      "gate": "regression",
+      "owner": "engineer",
+      "command": [
+        "bash",
+        "-c",
+        "set -euo pipefail; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core nvm_install_command_applies_delete_prefix_only_to_nvm_use; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core electron_npm_install_command_always_sources_nvm_first; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-core parse_pipx_short_inventory_extracts_exact_names; CARGO_TARGET_DIR=\"$TDIR\" cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml -p ndr0service-cli report_workflow_runs_audit_only_and_never_touches_scr_dirty"
+      ],
+      "timeout_seconds": 180
+    },
+    {
       "id": "install_sh_syntax_dry_run_and_sandbox_roundtrip",
-      "description": "install.sh passes bash -n, --dry-run (exit 0, zero writes), and sandboxed install/version/uninstall roundtrip",
+      "description": "install.sh passes bash -n, --dry-run (exit 0, zero writes), out-of-tree release build, and sandboxed install/version/uninstall roundtrip",
       "mandatory": true,
       "gate": "integration",
       "owner": "engineer",
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; INST=4ndr0tools/4ndr0service-rs/install.sh; bash -n \"$INST\"; test -x \"$INST\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --dry-run --yes --bin-dir \"$TD/drybin\" >/dev/null; test ! -e \"$TD/drybin\"; cargo build --release --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --bin 4ndr0service-rs --quiet; HOME=\"$TD\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$INST\" --no-build --skip-systemd --skip-report --yes --bin-dir \"$TD/bin\" >/dev/null; test -x \"$TD/bin/4ndr0service-rs\"; \"$TD/bin/4ndr0service-rs\" --version | grep -q '1.6.4'; test -f \"$TD/.config/4ndr0service/config.json\"; HOME=\"$TD\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --uninstall --skip-systemd --yes --bin-dir \"$TD/bin\" >/dev/null; test ! -e \"$TD/bin/4ndr0service-rs\"; echo 'OK: install.sh dry-run, install, version, and uninstall verified'"
+        "set -euo pipefail; INST=4ndr0tools/4ndr0service-rs/install.sh; bash -n \"$INST\"; test -x \"$INST\"; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; TDIR=\"${CARGO_TARGET_DIR:-/tmp/4ndr0service-rs-gate-target}\"; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --dry-run --yes --bin-dir \"$TD/drybin\" >/dev/null; test ! -e \"$TD/drybin\"; CARGO_TARGET_DIR=\"$TDIR\" cargo build --release --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --bin 4ndr0service-rs --quiet; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$INST\" --no-build --skip-systemd --skip-report --yes --bin-dir \"$TD/bin\" >/dev/null; test -x \"$TD/bin/4ndr0service-rs\"; \"$TD/bin/4ndr0service-rs\" --version | grep -q '1.6.5'; test -f \"$TD/.config/4ndr0service/config.json\"; HOME=\"$TD\" CARGO_TARGET_DIR=\"$TDIR\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_CACHE_HOME=\"$TD/.cache\" \"$INST\" --uninstall --skip-systemd --yes --bin-dir \"$TD/bin\" >/dev/null; test ! -e \"$TD/bin/4ndr0service-rs\"; echo 'OK: install.sh dry-run, out-of-tree install, version, and uninstall verified'"
       ],
       "timeout_seconds": 240
     }

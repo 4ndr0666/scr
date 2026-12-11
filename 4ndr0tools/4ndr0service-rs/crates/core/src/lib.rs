@@ -13,6 +13,7 @@ pub mod registry;
 pub mod services;
 pub mod settings;
 pub mod systemd;
+pub mod ui;
 
 use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};

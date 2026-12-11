@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
-use crate::exec::{command_exists, pipx_package_is_installed, run_bounded, PipxPresence};
+use crate::exec::{command_exists, fetch_pipx_inventory, run_bounded};
 use crate::paths::ensure_dir;
 
 /// Returns true if a Python version string looks like a pre-release (alpha/beta/rc/dev).
@@ -195,8 +195,13 @@ pub fn optimize_venv(ctx: &SuiteContext) -> Result<()> {
         }
     }
 
-    // Sync config.venv_pipx_packages via exact pipx list --short
+    // Sync config.venv_pipx_packages via single pipx list --short query
     if !ctx.config.venv_pipx_packages.is_empty() {
+        let pipx_inventory = if ctx.dry_run {
+            None
+        } else {
+            fetch_pipx_inventory(&ctx.logger, &spec)
+        };
         for pkg in &ctx.config.venv_pipx_packages {
             if ctx.is_cancelled() {
                 return Err(ServiceError::Cancelled("optimize_venv".into()));
@@ -211,9 +216,12 @@ pub fn optimize_venv(ctx: &SuiteContext) -> Result<()> {
                 ));
                 continue;
             }
-            match pipx_package_is_installed(&ctx.logger, trimmed, &spec.prepend_paths) {
-                PipxPresence::Installed => {}
-                PipxPresence::Missing => {
+            match &pipx_inventory {
+                Some(inv) if inv.contains(trimmed) => {
+                    ctx.logger
+                        .info(format!("venv pipx package '{trimmed}' already installed."));
+                }
+                Some(_) => {
                     let _ = run_bounded(
                         &ctx.logger,
                         600,
@@ -223,7 +231,7 @@ pub fn optimize_venv(ctx: &SuiteContext) -> Result<()> {
                         &spec,
                     );
                 }
-                PipxPresence::InventoryUnavailable => {
+                None => {
                     ctx.logger.warn(format!(
                         "Skipping venv pipx package '{trimmed}': pipx inventory unavailable."
                     ));

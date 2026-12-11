@@ -15,6 +15,14 @@ pub const NPM_CONFLICT_ENV_VARS: &[&str] = &[
     "npm_config_globalconfig",
 ];
 
+/// Build the NVM install + prefix-safe activation shell snippet.
+/// Note: `--delete-prefix` is an `nvm use` option, never an `nvm install` option.
+pub fn nvm_install_command(node_ver: &str) -> String {
+    format!(
+        r#"set -e; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; nvm install "{node_ver}" && nvm use --delete-prefix --silent "{node_ver}""#
+    )
+}
+
 /// Strip `prefix=...` and `globalconfig=...` lines from `~/.npmrc` (D-25 fix).
 /// Returns the number of conflicting lines removed.
 pub fn remove_npmrc_prefix_conflict(npmrc_path: &Path, dry_run: bool) -> Result<usize> {
@@ -59,7 +67,8 @@ pub fn apply_nvm_env(spec: &mut ExecSpec, nvm_dir: &Path) {
 /// Optimize NVM and align the configured `node_version` (mirrors `service/optimize_nvm.sh`):
 /// 1. Neutralize `~/.npmrc` prefix/globalconfig lines and conflicting env vars (D-25)
 /// 2. Install NVM from latest GitHub release tag if `$NVM_DIR/nvm.sh` is missing
-/// 3. Run `nvm install <node_version>` (900s) and `nvm alias default <node_version>` (60s)
+/// 3. Run `nvm install <node_version>` + `nvm use --delete-prefix --silent <node_version>` (900s)
+///    and `nvm alias default <node_version>` (60s)
 pub fn optimize_nvm(ctx: &SuiteContext) -> Result<()> {
     ctx.logger.info("=== Starting NVM Optimization ===");
 
@@ -108,9 +117,7 @@ PROFILE=/dev/null curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${TAG
 
     ctx.logger
         .info(format!("Aligning Node.js version via NVM: {node_ver}..."));
-    let install_cmd = format!(
-        r#"set -e; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; nvm install --delete-prefix "{node_ver}" --silent || nvm install "{node_ver}""#
-    );
+    let install_cmd = nvm_install_command(node_ver);
     run_bounded(
         &ctx.logger,
         900,
@@ -141,6 +148,14 @@ mod tests {
     use super::*;
     use crate::paths::SuitePaths;
     use tempfile::tempdir;
+
+    #[test]
+    fn nvm_install_command_applies_delete_prefix_only_to_nvm_use() {
+        let cmd = nvm_install_command("22.11.0");
+        assert!(cmd.contains(r#"nvm install "22.11.0""#));
+        assert!(cmd.contains(r#"nvm use --delete-prefix --silent "22.11.0""#));
+        assert!(!cmd.contains("nvm install --delete-prefix"));
+    }
 
     #[test]
     fn remove_npmrc_prefix_conflict_strips_only_conflicting_keys() {

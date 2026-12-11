@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # File: install.sh
-# Description: Enterprise-grade installer for 4ndr0service-rs (Rust Phase 1 Suite).
+# Description: Enterprise-grade installer for 4ndr0service-rs (Self-Contained Rust Suite).
 #
 # Capabilities:
 #   - Idempotent:  safe to run repeatedly; detects existing installs and updates atomically.
@@ -9,6 +9,8 @@
 #   - Dry-run:     full simulation with zero filesystem writes and guaranteed exit 0.
 #   - Uninstall:   Scorch Protocol teardown — disables/removes systemd user units, lock files,
 #                  managed auditd rules (via targeted auditctl -W, never -D), and installed binary.
+#   - Out-of-tree: compiles into $XDG_CACHE_HOME/4ndr0service-rs/target and purges any stale
+#                  in-tree target/ directory so Zsh PATH indexers never overflow ARG_MAX.
 #   - SUDO-safe:   preserves real user ownership for cargo build, XDG config, and systemd --user.
 #   - Verified:    checks installed --version against Cargo.toml, initializes config.json,
 #                  self-heals SCR aliases, deploys systemd + auditd, and gates on --report.
@@ -165,8 +167,8 @@ Options:
   -u, --uninstall     Scorch Protocol teardown: remove binary, systemd units, lock, auditd rules.
   --bin-dir <DIR>     Target directory for ${BIN_NAME} (default: ${DEFAULT_BIN_DIR}).
   --skip-systemd      Skip systemd user timer and auditd rule deployment.
-  --skip-report       Skip post-install --report verification gate.
-  --no-build          Install from existing target/release/${BIN_NAME} without running cargo build.
+  --skip-report       Skip post-install --report audit verification gate.
+  --no-build          Install from existing release binary without running cargo build.
   -y, --yes           Non-interactive mode (accept default target without prompting).
   -h, --help          Show this help.
 
@@ -283,19 +285,22 @@ if [[ ! -f "${SOURCE_DIR}/Cargo.toml" || ! -f "${SOURCE_DIR}/crates/cli/Cargo.to
     exit 1
 fi
 
-_SHARED_LIB_TOML="$(normalize_path "${SOURCE_DIR}/../4ndr0libs/4ndr0libs-rs/Cargo.toml")"
-if [[ ! -f "$_SHARED_LIB_TOML" ]]; then
-    log_error "Shared ndr0libs crate missing at ${_SHARED_LIB_TOML}"
-    exit 1
-fi
-
 EXPECTED_VER="$(expected_cargo_version)"
 log_step "Workspace version: ${EXPECTED_VER}"
 
 HOST_ARCH="$(find_arch)"
 log_step "Architecture: ${HOST_ARCH}"
+_REAL_CARGO_TARGET_DIR="$(normalize_path "${_REAL_CARGO_TARGET_DIR}")"
 log_step "Build cache:  ${_REAL_CARGO_TARGET_DIR}"
 RELEASE_BIN="${_REAL_CARGO_TARGET_DIR}/release/${BIN_NAME}"
+
+# Purge any legacy in-tree Cargo target/ directory when building out-of-tree so
+# Zsh SCR PATH indexers never traverse thousands of build dirs and overflow ARG_MAX.
+_LEGACY_IN_TREE_TARGET="${SOURCE_DIR}/target"
+if [[ "$_REAL_CARGO_TARGET_DIR" != "$_LEGACY_IN_TREE_TARGET" && -d "$_LEGACY_IN_TREE_TARGET" ]]; then
+    log_step "Removing legacy in-tree build dir ${_LEGACY_IN_TREE_TARGET} (out-of-tree cache active)..."
+    run_cmd rm -rf "$_LEGACY_IN_TREE_TARGET"
+fi
 
 if [[ "$NO_BUILD" == "false" ]]; then
     log_step "Verifying Rust toolchain..."
@@ -311,9 +316,6 @@ else
     log_info "Skipping cargo build (--no-build)."
 fi
 
-if [[ "$NO_BUILD" == "true" && ! -x "$RELEASE_BIN" && -x "${SOURCE_DIR}/target/release/${BIN_NAME}" ]]; then
-    RELEASE_BIN="${SOURCE_DIR}/target/release/${BIN_NAME}"
-fi
 if [[ "$DRY_RUN" == "false" && ! -x "$RELEASE_BIN" ]]; then
     log_error "Expected compiled binary not found or not executable at ${RELEASE_BIN}"
     exit 1
@@ -371,7 +373,7 @@ else
 fi
 
 if [[ "$SKIP_REPORT" == "false" ]]; then
-    log_step "Running post-install verification (--report)..."
+    log_step "Running post-install audit verification (--report)..."
     run_as_real_user "$TARGET_BIN" --report
 else
     log_info "Skipping post-install --report verification (--skip-report)."

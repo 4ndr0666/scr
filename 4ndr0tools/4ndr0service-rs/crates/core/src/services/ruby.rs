@@ -1,9 +1,10 @@
+use std::env;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
-use crate::exec::{command_exists, install_sys_pkg, run_bounded};
+use crate::exec::{command_exists, install_sys_pkg, run_bounded, ExecSpec};
 use crate::paths::ensure_dir;
 
 /// Derive Arch-style `X.Y.0` Ruby API directory (`<GEM_HOME>/ruby/<X.Y.0>/bin`).
@@ -28,6 +29,38 @@ fn detect_ruby_version() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "3.0.0".to_string())
+}
+
+/// Quiet boolean probe for whether a Ruby gem is installed under `spec`'s `GEM_HOME`/`GEM_PATH`.
+/// Avoids emitting false `[FAIL]` log lines when a gem is simply not installed yet.
+fn gem_is_installed(gem_name: &str, spec: &ExecSpec) -> bool {
+    let mut cmd = Command::new("gem");
+    cmd.args(["list", "-i", gem_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in &spec.env_overrides {
+        cmd.env(k, v);
+    }
+    if !spec.prepend_paths.is_empty() {
+        let mut merged: Vec<PathBuf> = spec
+            .prepend_paths
+            .iter()
+            .filter(|d| d.is_dir())
+            .cloned()
+            .collect();
+        if let Some(existing) = env::var_os("PATH") {
+            for entry in env::split_paths(&existing) {
+                if !merged.contains(&entry) {
+                    merged.push(entry);
+                }
+            }
+        }
+        if let Ok(joined) = env::join_paths(&merged) {
+            cmd.env("PATH", joined);
+        }
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 /// Optimize the Ruby environment and gems (mirrors `service/optimize_ruby.sh`):
@@ -80,19 +113,7 @@ pub fn optimize_ruby(ctx: &SuiteContext) -> Result<()> {
             if trimmed.is_empty() {
                 continue;
             }
-            let installed = if ctx.dry_run {
-                false
-            } else {
-                run_bounded(
-                    &ctx.logger,
-                    30,
-                    &format!("gem list -i {trimmed}"),
-                    "gem",
-                    &["list", "-i", trimmed],
-                    &spec,
-                )
-                .is_ok()
-            };
+            let installed = !ctx.dry_run && gem_is_installed(trimmed, &spec);
 
             if installed {
                 ctx.logger.info(format!("Updating gem: {trimmed}..."));

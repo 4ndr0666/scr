@@ -1,26 +1,29 @@
-# 4ndr0service-rs (v1.6.0)
+# 4ndr0service-rs (v1.6.5)
 
-Phase 1 of the **4ndr0tools Rust Suite** — a `linutil`-style Ratatui TUI, interactive CLI menu, and scriptable CLI mirroring `4ndr0tools/4ndr0service` with zero shell-eval hazards, bounded process execution, live streaming output, cancellation, and shared foundation primitives in `4ndr0tools/4ndr0libs/4ndr0libs-rs` (`ndr0libs`).
+Self-contained Rust suite for XDG environment optimization, Python Hive management, cleanup matrix, and audit verification — featuring a `linutil`-inspired Ratatui TUI, interactive CLI menu, scriptable CLI, and out-of-tree enterprise `install.sh` + `Makefile`.
 
 ## Architecture
 
-- **`4ndr0tools/4ndr0libs/4ndr0libs-rs` (`ndr0libs`)**: Shared Rust foundation crate living alongside `4ndr0libs-bash`, providing:
-  - Verbatim `4ndr0libs-bash` 256-color palette (`CYAN_256`, `ORANGE_256`, `RED_256`), box-framed headers, log formatters, and ANSI CSI stripping (`ndr0libs::ui`).
-  - XDG Base Directory resolution and POSIX EUID helpers (`ndr0libs::xdg`).
-  - User-scoped RAII `flock(2)` mutex (`ndr0libs::lock::SuiteLock`).
-  - Thread-safe dual-sink logger with 4,000-line live ring buffer and 512 KiB log rotation (`ndr0libs::logging::SuiteLogger`).
-- **`crates/core` (`ndr0service-core`)**: Config lifecycle, bounded live-streaming command runner with `SIGTERM -> 3s -> SIGKILL` cancellation, 9 ecosystem optimizers, Python Hive manager, Purge Matrix & `prunesys`, environment audit, SCR Zsh alias indexer, systemd user timer manager, and the 26-task canonical registry.
+- **`crates/core` (`ndr0service-core`)**: Self-contained core library providing XDG path resolution (`paths`), RAII `flock(2)` mutex (`lock`), thread-safe dual-sink logger with 4,000-line ring buffer and 512 KiB rotation (`logging`), terminal UI/palette primitives (`ui`), config lifecycle (`config`/`settings`), bounded live-streaming command runner with `SIGTERM -> 3s -> SIGKILL` cancellation (`exec`), 9 ecosystem optimizers (`services`), Python Hive manager (`hive`), Purge Matrix & `prunesys` (`purge`), environment & auditd verification (`audit`), SCR Zsh alias indexer (`plugin`), systemd user timer lifecycle (`systemd`), and the 26-task canonical registry (`registry`).
 - **`crates/cli` (`4ndr0service-rs`)**: Non-blocking Ratatui TUI (background worker thread, braille spinner, live elapsed timer, scrollable color-coded Live Log Viewport, `c`/`Esc` live cancellation, visible `.config` status), interactive CLI menu (`--cli`), and full subcommand CLI.
+- **`install.sh` & `Makefile`**: Idempotent, atomic, rollback-guarded installer compiling out-of-tree into `${XDG_CACHE_HOME:-$HOME/.cache}/4ndr0service-rs/target` and automatically removing stale in-tree `target/` trees.
 - **`config.default.json`**: Reference configuration template documenting the canonical `$XDG_CONFIG_HOME/4ndr0service/config.json` schema.
 
-## Quick Start
+## Quick Start (Zsh / POSIX)
 
-```bash
-# Build & test (includes shared ndr0libs)
-cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --workspace
+```zsh
+# Build & test (uses out-of-tree CARGO_TARGET_DIR automatically via Makefile)
+make check
+
+# Dry-run and live enterprise install
+make install-dry
+make install
 
 # Launch the non-blocking Ratatui TUI (default)
 4ndr0service-rs
+
+# Fast read-only environment audit report
+4ndr0service-rs --report
 
 # Inspect or initialize configuration
 4ndr0service-rs settings path
@@ -32,8 +35,7 @@ cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --workspace
 # List all 26 canonical tasks
 4ndr0service-rs tasks --json
 
-# Run a single optimization service or dry-run report
-4ndr0service-rs --dry-run --report
+# Run a single optimization service
 4ndr0service-rs service go
 ```
 

@@ -4,9 +4,7 @@ use std::path::Path;
 use crate::config::detect_python_version;
 use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
-use crate::exec::{
-    command_exists, install_sys_pkg, pipx_package_is_installed, run_bounded, PipxPresence,
-};
+use crate::exec::{command_exists, fetch_pipx_inventory, install_sys_pkg, run_bounded};
 use crate::hive::clean_pip_ghosts;
 use crate::paths::ensure_dir;
 
@@ -163,10 +161,15 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
         let _ = install_sys_pkg(&ctx.logger, "python-pipx", ctx.dry_run);
     }
 
-    // Exact pipx list --short sync (D-23 fix)
+    // Exact pipx list --short sync queried once per run (D-23 fix)
     if !ctx.config.python_tools.is_empty() {
         ctx.logger
             .info("Synchronizing Python CLI tools via pipx...");
+        let pipx_inventory = if ctx.dry_run {
+            None
+        } else {
+            fetch_pipx_inventory(&ctx.logger, &spec)
+        };
         for tool in &ctx.config.python_tools {
             if ctx.is_cancelled() {
                 return Err(ServiceError::Cancelled("optimize_python".into()));
@@ -181,12 +184,12 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
                 ));
                 continue;
             }
-            match pipx_package_is_installed(&ctx.logger, trimmed, &spec.prepend_paths) {
-                PipxPresence::Installed => {
+            match &pipx_inventory {
+                Some(inv) if inv.contains(trimmed) => {
                     ctx.logger
                         .info(format!("pipx tool '{trimmed}' already installed."));
                 }
-                PipxPresence::Missing => {
+                Some(_) => {
                     ctx.logger
                         .info(format!("Installing pipx tool: {trimmed}..."));
                     if let Err(err) = run_bounded(
@@ -204,7 +207,7 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
                             .warn(format!("Failed installing pipx tool {trimmed}: {err}"));
                     }
                 }
-                PipxPresence::InventoryUnavailable => {
+                None => {
                     ctx.logger.warn(format!(
                         "Skipping '{trimmed}' because pipx inventory query failed."
                     ));

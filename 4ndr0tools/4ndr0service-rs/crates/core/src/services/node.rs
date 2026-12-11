@@ -2,7 +2,7 @@ use std::fs;
 
 use crate::context::SuiteContext;
 use crate::error::Result;
-use crate::exec::{command_exists, run_bounded};
+use crate::exec::run_bounded;
 use crate::services::nvm::{apply_nvm_env, optimize_nvm};
 
 /// Packages owned by Corepack that must NOT be overwritten via `npm install -g` (D-12 fix).
@@ -13,9 +13,9 @@ pub fn is_corepack_managed(pkg: &str) -> bool {
 /// Optimize the Node.js ecosystem (mirrors `service/optimize_node.sh`):
 /// 1. Delegate to `optimize_nvm` prerequisite (D-04 fix)
 /// 2. Prune stale Corepack and `_npx` caches
-/// 3. Enable Corepack (120s)
+/// 3. Refresh Corepack (`npm install -g corepack@latest`) and enable shims (prevents Node 22.x keyid mismatch)
 /// 4. Sync `config.npm_global_packages` while skipping Corepack-managed `yarn`/`pnpm` (D-12)
-/// 5. Activate `yarn@stable` & `pnpm@latest` via Corepack (300s) and prune pnpm store (300s)
+/// 5. Activate `yarn@stable` & `pnpm@latest` via Corepack (300s) and prune pnpm store only when pnpm activated cleanly
 pub fn optimize_node(ctx: &SuiteContext) -> Result<()> {
     ctx.logger.info("=== Starting Node.js Optimization ===");
 
@@ -41,7 +41,25 @@ pub fn optimize_node(ctx: &SuiteContext) -> Result<()> {
 
     let nvm_preamble = r#"set -e; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; "#;
 
-    ctx.logger.info("Enabling Corepack shims...");
+    // Refresh Corepack before enabling/preparing so older bundled keyrings (e.g. Node 22.11.0)
+    // do not fail with `Cannot find matching keyid` on current npm registry signatures.
+    ctx.logger
+        .info("Refreshing Corepack runtime and enabling shims...");
+    if let Err(err) = run_bounded(
+        &ctx.logger,
+        180,
+        "npm install -g corepack@latest",
+        "bash",
+        &[
+            "-c",
+            &format!("{nvm_preamble}npm install -g corepack@latest"),
+        ],
+        &spec,
+    ) {
+        ctx.logger
+            .warn(format!("corepack@latest refresh warning: {err}"));
+    }
+
     if let Err(err) = run_bounded(
         &ctx.logger,
         120,
@@ -86,9 +104,10 @@ pub fn optimize_node(ctx: &SuiteContext) -> Result<()> {
 
     ctx.logger
         .info("Preparing yarn@stable and pnpm@latest via Corepack...");
+    let mut pnpm_ready = ctx.dry_run;
     for target in ["yarn@stable", "pnpm@latest"] {
         let cmd = format!("{nvm_preamble}corepack prepare {target} --activate");
-        if let Err(err) = run_bounded(
+        match run_bounded(
             &ctx.logger,
             300,
             &format!("corepack prepare {target}"),
@@ -96,12 +115,19 @@ pub fn optimize_node(ctx: &SuiteContext) -> Result<()> {
             &["-c", &cmd],
             &spec,
         ) {
-            ctx.logger
-                .warn(format!("corepack prepare {target} warning: {err}"));
+            Ok(_) => {
+                if target.starts_with("pnpm@") {
+                    pnpm_ready = true;
+                }
+            }
+            Err(err) => {
+                ctx.logger
+                    .warn(format!("corepack prepare {target} warning: {err}"));
+            }
         }
     }
 
-    if ctx.dry_run || command_exists("pnpm", &spec.prepend_paths) {
+    if pnpm_ready {
         ctx.logger.info("Pruning pnpm store...");
         if let Err(err) = run_bounded(
             &ctx.logger,
@@ -113,6 +139,9 @@ pub fn optimize_node(ctx: &SuiteContext) -> Result<()> {
         ) {
             ctx.logger.warn(format!("pnpm store prune warning: {err}"));
         }
+    } else {
+        ctx.logger
+            .warn("Skipping pnpm store prune because Corepack pnpm activation did not complete.");
     }
 
     ctx.logger.ok("Node.js optimization complete.");
@@ -141,6 +170,7 @@ mod tests {
         optimize_node(&ctx).expect("dry-run node optimization should succeed");
         let joined = ctx.logger.recent_lines().join("\n");
         assert!(joined.contains("NVM optimization complete."));
+        assert!(joined.contains("npm install -g corepack@latest"));
         assert!(joined.contains("Node.js optimization complete."));
     }
 }

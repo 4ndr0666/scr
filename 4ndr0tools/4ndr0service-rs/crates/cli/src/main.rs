@@ -26,7 +26,7 @@ use ndr0service_core::settings::{
 };
 use ndr0service_core::systemd::{install_systemd_timer, uninstall_systemd_timer};
 
-/// 4ndr0service-rs — Phase 1 of the 4ndr0tools Rust Suite (v1.6.0: async TUI + config lifecycle + ndr0libs).
+/// 4ndr0service-rs — Self-contained Rust environment optimizer, Python Hive manager, cleanup matrix, and audit suite (v1.6.5).
 #[derive(Debug, Parser)]
 #[command(
     name = "4ndr0service-rs",
@@ -34,7 +34,7 @@ use ndr0service_core::systemd::{install_systemd_timer, uninstall_systemd_timer};
     about = "4ndr0service-rs: XDG environment optimizer, Python Hive manager, cleanup matrix, and audit suite"
 )]
 struct Cli {
-    /// Run full optimization suite in report-only / audit-report mode
+    /// Run read-only environment verification & audit report (mirrors main.sh --report)
     #[arg(long)]
     report: bool,
 
@@ -250,10 +250,7 @@ fn run_app(cli: Cli) -> Result<()> {
     }
 
     if cli.report || cli.fix {
-        ctx.ensure_ghost_link()?;
-        run_all_services(&mut ctx)?;
-        let _ = run_full_audit(&ctx)?;
-        return Ok(());
+        return run_report_or_fix_workflow(&ctx);
     }
 
     if cli.cli {
@@ -334,5 +331,43 @@ fn dispatch_subcommand(ctx: &mut SuiteContext, cmd: Commands) -> Result<()> {
             force,
         } => execute_task_by_id(ctx, &task_id, arg.as_deref(), force),
         Commands::Tasks { .. } => Ok(()),
+    }
+}
+
+/// Mirrors `main.sh` `--report` / `--fix` contract:
+/// verifies Ghost Link integrity, runs full environment audit (with optional remediation when `fix_mode` is set),
+/// touches `.scr_dirty` only when `fix_mode` ran live, and fails closed if any audit checks remain failed.
+fn run_report_or_fix_workflow(ctx: &SuiteContext) -> Result<()> {
+    ctx.ensure_ghost_link()?;
+    let report = run_full_audit(ctx)?;
+    if ctx.fix_mode && !ctx.dry_run {
+        let _ = ctx.paths.mark_scr_dirty();
+    }
+    if !report.is_clean() && !ctx.dry_run {
+        return Err(ServiceError::Operation(format!(
+            "Audit found {} issue(s).",
+            report.failed_count()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn report_workflow_runs_audit_only_and_never_touches_scr_dirty() {
+        let td = tempdir().expect("tempdir");
+        let paths = SuitePaths::from_sandbox(td.path());
+        let mut ctx = SuiteContext::init(paths, true, true).expect("init");
+        ctx.report_mode = true;
+        ctx.fix_mode = false;
+        run_report_or_fix_workflow(&ctx).expect("dry-run report workflow must succeed");
+        assert!(!ctx.paths.scr_dirty_flag().exists());
+        let joined = ctx.logger.recent_lines().join("\n");
+        assert!(joined.contains("Starting Environment Audit"));
+        assert!(!joined.contains("Running All Optimization Services"));
     }
 }

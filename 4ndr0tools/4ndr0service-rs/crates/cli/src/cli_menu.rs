@@ -1,7 +1,6 @@
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
-use ndr0libs::ui::{format_err, format_ok, format_op, header_banner, ready_banner};
 use ndr0service_core::audit::run_full_audit;
 use ndr0service_core::context::SuiteContext;
 use ndr0service_core::error::Result;
@@ -17,8 +16,9 @@ use ndr0service_core::settings::{
     init_config, log_config_summary, open_config_in_editor, reset_config,
 };
 use ndr0service_core::systemd::install_systemd_timer;
+use ndr0service_core::ui::{format_err, format_ok, format_op, header_banner, ready_banner};
 
-/// Interactive CLI menu mirroring `view/cli.sh` + `4ndr0libs-bash` branding,
+/// Interactive CLI menu inspired by `view/cli.sh`,
 /// live elapsed status banners, config lifecycle actions, and clean EOF exit.
 pub fn run_cli_menu(ctx: &mut SuiteContext) -> Result<()> {
     let stdin = io::stdin();

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -403,13 +403,42 @@ pub fn install_sys_pkg(logger: &SuiteLogger, pkg: &str, dry_run: bool) -> Result
     Ok(())
 }
 
+/// Parse exact package names from `pipx list --short` stdout (first whitespace-delimited token per line).
+pub fn parse_pipx_short_inventory(stdout: &str) -> HashSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Fetch the full installed pipx package set once via `pipx list --short` (D-23 fix).
+/// Returns `None` when the inventory query fails so callers fail closed instead of assuming absence.
+pub fn fetch_pipx_inventory(logger: &SuiteLogger, spec: &ExecSpec) -> Option<HashSet<String>> {
+    match run_bounded(
+        logger,
+        30,
+        "pipx list --short",
+        "pipx",
+        &["list", "--short"],
+        spec,
+    ) {
+        Ok(out) => Some(parse_pipx_short_inventory(&out.stdout)),
+        Err(_) => {
+            logger.fail("pipx inventory query failed; refusing to assume packages are absent.");
+            None
+        }
+    }
+}
+
 /// Exact package-name lookup against `pipx list --short` (D-23 fix).
 pub fn pipx_package_is_installed(
     logger: &SuiteLogger,
     package: &str,
     extra_dirs: &[PathBuf],
 ) -> PipxPresence {
-    if package.trim().is_empty() {
+    let trimmed = package.trim();
+    if trimmed.is_empty() {
         logger.fail("pipx_package_is_installed requires a package name.");
         return PipxPresence::InventoryUnavailable;
     }
@@ -417,31 +446,11 @@ pub fn pipx_package_is_installed(
         prepend_paths: extra_dirs.to_vec(),
         ..ExecSpec::default()
     };
-    let out = match run_bounded(
-        logger,
-        30,
-        "pipx list --short",
-        "pipx",
-        &["list", "--short"],
-        &spec,
-    ) {
-        Ok(o) => o,
-        Err(_) => {
-            logger.fail(format!(
-                "pipx inventory query failed; refusing to assume '{package}' is absent."
-            ));
-            return PipxPresence::InventoryUnavailable;
-        }
-    };
-
-    for line in out.stdout.lines() {
-        if let Some(first) = line.split_whitespace().next() {
-            if first == package {
-                return PipxPresence::Installed;
-            }
-        }
+    match fetch_pipx_inventory(logger, &spec) {
+        Some(inv) if inv.contains(trimmed) => PipxPresence::Installed,
+        Some(_) => PipxPresence::Missing,
+        None => PipxPresence::InventoryUnavailable,
     }
-    PipxPresence::Missing
 }
 
 #[cfg(test)]
@@ -518,5 +527,15 @@ mod tests {
         )
         .expect("dry-run must succeed without spawning");
         assert!(out.dry_run);
+    }
+
+    #[test]
+    fn parse_pipx_short_inventory_extracts_exact_names() {
+        let sample = "black 25.1.0\nruff 0.9.6\npoetry 2.1.1\n";
+        let inv = parse_pipx_short_inventory(sample);
+        assert!(inv.contains("black"));
+        assert!(inv.contains("ruff"));
+        assert!(inv.contains("poetry"));
+        assert!(!inv.contains("poet"));
     }
 }

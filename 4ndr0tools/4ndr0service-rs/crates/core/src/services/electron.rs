@@ -4,9 +4,16 @@ use std::time::{Duration, SystemTime};
 
 use crate::context::SuiteContext;
 use crate::error::Result;
-use crate::exec::{command_exists, run_bounded};
+use crate::exec::run_bounded;
 use crate::paths::ensure_dir;
 use crate::services::nvm::apply_nvm_env;
+
+/// Build the NVM-first global npm install command for Electron packages.
+/// Always sources `$NVM_DIR/nvm.sh` when present so user-writable NVM prefixes are
+/// preferred over root-owned `/usr/lib/node_modules` (prevents `EACCES`).
+pub fn electron_npm_install_command(pkg: &str) -> String {
+    format!(r#"set -e; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; npm install -g "{pkg}""#)
+}
 
 /// Scrub files older than `max_age_days` inside `dir` (used for `ELECTRON_CACHE`).
 pub fn scrub_old_files(dir: &Path, max_age_days: u64, dry_run: bool) -> usize {
@@ -43,7 +50,7 @@ fn scrub_recursive(dir: &Path, cutoff: SystemTime, dry_run: bool) -> usize {
 
 /// Optimize Electron runtime & cache (mirrors `service/optimize_electron.sh`):
 /// 1. Set `ELECTRON_CACHE` and `ELECTRON_OZONE_PLATFORM_HINT=wayland-egl`
-/// 2. Deploy `electron` + `config.electron_tools` globally via `npm` (with NVM fallback)
+/// 2. Deploy `electron` + `config.electron_tools` globally via NVM-sourced `npm`
 /// 3. Check `kernel.unprivileged_userns_clone` (sandbox health advisory)
 /// 4. Scrub `ELECTRON_CACHE` files older than 7 days
 pub fn optimize_electron(ctx: &SuiteContext) -> Result<()> {
@@ -70,15 +77,10 @@ pub fn optimize_electron(ctx: &SuiteContext) -> Result<()> {
         }
     }
 
-    let nvm_preamble = r#"set -e; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; "#;
     for pkg in &packages {
         ctx.logger
             .info(format!("Deploying Electron package globally: {pkg}..."));
-        let cmd = if command_exists("npm", &spec.prepend_paths) {
-            format!("npm install -g \"{pkg}\"")
-        } else {
-            format!("{nvm_preamble}npm install -g \"{pkg}\"")
-        };
+        let cmd = electron_npm_install_command(pkg);
         if let Err(err) = run_bounded(
             &ctx.logger,
             600,
@@ -119,6 +121,13 @@ mod tests {
     use super::*;
     use crate::paths::SuitePaths;
     use tempfile::tempdir;
+
+    #[test]
+    fn electron_npm_install_command_always_sources_nvm_first() {
+        let cmd = electron_npm_install_command("electron-builder");
+        assert!(cmd.contains(r#"[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh""#));
+        assert!(cmd.ends_with(r#"npm install -g "electron-builder""#));
+    }
 
     #[test]
     fn optimize_electron_dry_run_succeeds_in_sandbox() {

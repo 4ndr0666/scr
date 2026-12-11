@@ -8,12 +8,12 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ndr0libs::ui::{CYAN_256, ORANGE_256, RED_256};
 use ndr0service_core::config::SuiteConfig;
 use ndr0service_core::context::SuiteContext;
 use ndr0service_core::error::{Result, ServiceError};
 use ndr0service_core::execute_task_by_id;
 use ndr0service_core::registry::{canonical_tasks, TaskCategory, TaskDescriptor, TaskSafety};
+use ndr0service_core::ui::{CYAN_256, ORANGE_256, RED_256};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -133,7 +133,7 @@ impl TuiApp {
 
 /// Launch the `linutil`-style Ratatui TUI with non-blocking background execution,
 /// live stdout/stderr log streaming, spinner + elapsed timer, live cancellation,
-/// visible `.config` status, and `4ndr0libs` 256-color styling.
+/// visible `.config` status, and high-contrast 256-color styling.
 pub fn run_tui(ctx: &mut SuiteContext) -> Result<()> {
     enable_raw_mode().map_err(|e| ServiceError::io("enable_raw_mode", e))?;
     let mut stdout = io::stdout();

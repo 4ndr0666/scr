@@ -15,8 +15,8 @@ INSTALL_ARGS := $(if $(BIN_DIR),--bin-dir "$(BIN_DIR)",)
 
 help:
 	@printf "4ndr0service-rs targets:\n"
-	@printf "  make build        Compile optimized release binary\n"
-	@printf "  make test         Run all workspace and ndr0libs unit tests\n"
+	@printf "  make build        Compile optimized release binary (out-of-tree target)\n"
+	@printf "  make test         Run all workspace unit tests\n"
 	@printf "  make check        Run cargo fmt --check, clippy -D warnings, and tests\n"
 	@printf "  make install      Build and atomically install via install.sh (set BIN_DIR=... to override)\n"
 	@printf "  make install-dry  Simulate full install via install.sh --dry-run\n"
@@ -33,7 +33,6 @@ clippy:
 	$(CARGO) clippy --all-targets -- -D warnings
 
 test:
-	$(CARGO) test --manifest-path ../4ndr0libs/4ndr0libs-rs/Cargo.toml
 	$(CARGO) test --workspace
 
 check: fmt clippy test
