@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use crate::config::detect_python_version;
 use crate::context::SuiteContext;
-use crate::error::Result;
+use crate::error::{Result, ServiceError};
 use crate::exec::{
     command_exists, install_sys_pkg, pipx_package_is_installed, run_bounded, PipxPresence,
 };
@@ -29,7 +30,7 @@ pub fn has_broken_shebang(script_path: &Path) -> bool {
 /// Optimize the Python toolchain (mirrors `service/optimize_python.sh`):
 /// 1. Ensure `pyenv` is present (install if absent)
 /// 2. Enforce Ghost Link (`${PYENV_ROOT}/env -> ${VENV_HOME}/venv`, D-06/D-13)
-/// 3. Enforce configured `python_version` (`pyenv install -s` 3600s, `pyenv global`, `pyenv rehash`)
+/// 3. Detect/enforce configured `python_version` (`pyenv install -s` 3600s, `pyenv global`, `pyenv rehash`) + persist to `config.json`
 /// 4. Run Ghost Exorcism (`clean_pip_ghosts`)
 /// 5. Initialize Main Hive venv (`python3 -m venv` 300s)
 /// 6. Ensure PEP-668 `pipx` is installed and repair broken pipx shebangs
@@ -79,6 +80,18 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
     // Enforce Ghost Link before any venv/pipx operations (D-06/D-13)
     ctx.ensure_ghost_link()?;
 
+    // Persist detected python_version if config currently records "unknown"
+    if ctx.config.python_version.trim().is_empty() || ctx.config.python_version == "unknown" {
+        let detected = detect_python_version();
+        if detected != "unknown" {
+            ctx.logger.info(format!(
+                "Detected active Python version {detected}; persisting to config.json."
+            ));
+            ctx.config.python_version = detected;
+            let _ = ctx.save_config();
+        }
+    }
+
     let target_ver = ctx.config.python_version.trim().to_string();
     if !target_ver.is_empty()
         && target_ver != "unknown"
@@ -94,6 +107,9 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
             &["install", "-s", &target_ver],
             &spec,
         ) {
+            if matches!(err, ServiceError::Cancelled(_)) {
+                return Err(err);
+            }
             ctx.logger
                 .warn(format!("pyenv install -s {target_ver} warning: {err}"));
         } else {
@@ -127,6 +143,9 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
             &["-m", "venv", &main_venv.to_string_lossy()],
             &spec,
         ) {
+            if matches!(err, ServiceError::Cancelled(_)) {
+                return Err(err);
+            }
             ctx.logger
                 .warn(format!("Main Hive venv initialization warning: {err}"));
         }
@@ -149,6 +168,9 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
         ctx.logger
             .info("Synchronizing Python CLI tools via pipx...");
         for tool in &ctx.config.python_tools {
+            if ctx.is_cancelled() {
+                return Err(ServiceError::Cancelled("optimize_python".into()));
+            }
             let trimmed = tool.trim();
             if trimmed.is_empty() {
                 continue;
@@ -175,6 +197,9 @@ pub fn optimize_python(ctx: &mut SuiteContext) -> Result<()> {
                         &["install", trimmed],
                         &spec,
                     ) {
+                        if matches!(err, ServiceError::Cancelled(_)) {
+                            return Err(err);
+                        }
                         ctx.logger
                             .warn(format!("Failed installing pipx tool {trimmed}: {err}"));
                     }

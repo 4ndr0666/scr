@@ -1,6 +1,8 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::config::SuiteConfig;
 use crate::error::{Result, ServiceError};
@@ -19,16 +21,20 @@ pub struct SuiteContext {
     pub fix_mode: bool,
     pub report_mode: bool,
     pub extra_paths: Vec<PathBuf>,
+    pub cancel_flag: Arc<AtomicBool>,
 }
 
 impl SuiteContext {
     /// Initialize the suite from live environment paths:
-    /// 1. Ensure XDG directories exist
+    /// 1. Ensure XDG directories exist (including `~/.config/4ndr0service`)
     /// 2. Rotate `service.log` if > 512 KiB
-    /// 3. Prepend `XDG_BIN_HOME`
-    /// 4. Load or create `config.json` (fail-closed on corrupt JSON)
+    /// 3. Prepend `XDG_BIN_HOME`, pyenv, cargo, and go bin dirs
+    /// 4. Load or atomically create `~/.config/4ndr0service/config.json` (fail-closed on corrupt JSON)
     pub fn init(paths: SuitePaths, quiet_console: bool, dry_run: bool) -> Result<Self> {
         paths.ensure_xdg_dirs()?;
+        if let Some(cfg_dir) = paths.config_file.parent() {
+            ensure_dir(cfg_dir)?;
+        }
         let logger = SuiteLogger::new(paths.log_file.clone(), quiet_console);
         logger.rotate_if_large();
 
@@ -38,6 +44,13 @@ impl SuiteContext {
                 "Created default config at {} (python_version: {})",
                 paths.config_file.display(),
                 config.python_version
+            ));
+        } else {
+            logger.info(format!(
+                "Loaded config from {} (python_version: {}, node_version: {})",
+                paths.config_file.display(),
+                config.python_version,
+                config.node_version
             ));
         }
 
@@ -59,7 +72,20 @@ impl SuiteContext {
             fix_mode: false,
             report_mode: false,
             extra_paths,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn reset_cancel(&self) {
+        self.cancel_flag.store(false, Ordering::Relaxed);
     }
 
     pub fn reload_config(&mut self) -> Result<()> {
@@ -83,6 +109,8 @@ impl SuiteContext {
         ExecSpec {
             prepend_paths: self.extra_paths.clone(),
             dry_run: self.dry_run,
+            cancel_flag: Some(Arc::clone(&self.cancel_flag)),
+            stream_output: true,
             ..ExecSpec::default()
         }
     }
@@ -156,6 +184,11 @@ mod tests {
         let paths = SuitePaths::from_sandbox(td.path());
         let ctx = SuiteContext::init(paths, true, false).expect("init");
         assert!(ctx.paths.config_file.is_file());
+        assert!(!ctx.is_cancelled());
+        ctx.request_cancel();
+        assert!(ctx.is_cancelled());
+        ctx.reset_cancel();
+        assert!(!ctx.is_cancelled());
 
         ctx.ensure_ghost_link().expect("first ghost link");
         let link_target = fs::read_link(ctx.paths.ghost_link()).expect("read_link");

@@ -1,11 +1,13 @@
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use ndr0libs::xdg::{env_path, XdgBaseDirs};
+use ndr0libs::LibError;
 
 use crate::error::{Result, ServiceError};
 
 /// Single source of truth for all XDG and suite-derived paths.
-/// Mirrors `common.sh` Section 2 verbatim while remaining 100% injectable for tests.
+/// Built on `ndr0libs::xdg::XdgBaseDirs` while remaining 100% injectable for tests.
 #[derive(Debug, Clone)]
 pub struct SuitePaths {
     pub home: PathBuf,
@@ -35,58 +37,39 @@ pub struct SuitePaths {
 }
 
 impl SuitePaths {
-    /// Discover paths from the live process environment with XDG defaults.
+    /// Discover paths from the live process environment with XDG defaults via `ndr0libs`.
     pub fn from_env() -> Result<Self> {
-        let home = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| ServiceError::Config("HOME environment variable is unset".into()))?;
+        let xdg = XdgBaseDirs::from_env().map_err(map_lib_error)?;
 
-        let real_user = env::var("SUDO_USER")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| env::var("USER").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| format!("uid{}", current_euid()));
+        let pyenv_root = env_path("PYENV_ROOT").unwrap_or_else(|| xdg.data_home.join("pyenv"));
+        let venv_home = env_path("VENV_HOME").unwrap_or_else(|| xdg.data_home.join("virtualenv"));
+        let bin_dir = env_path("BIN_DIR").unwrap_or_else(|| xdg.bin_home.clone());
+        let pipx_home = env_path("PIPX_HOME").unwrap_or_else(|| xdg.data_home.join("pipx"));
+        let pipx_bin_dir = env_path("PIPX_BIN_DIR").unwrap_or_else(|| xdg.bin_home.clone());
+        let nvm_dir = env_path("NVM_DIR").unwrap_or_else(|| xdg.data_home.join("nvm"));
+        let psql_home = env_path("PSQL_HOME").unwrap_or_else(|| xdg.data_home.join("psql"));
+        let mysql_home = env_path("MYSQL_HOME").unwrap_or_else(|| xdg.data_home.join("mysql"));
 
-        let xdg_config_home = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
-        let xdg_data_home =
-            env_path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
-        let xdg_state_home =
-            env_path("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local").join("state"));
-        let xdg_cache_home = env_path("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
-        let xdg_bin_home =
-            env_path("XDG_BIN_HOME").unwrap_or_else(|| home.join(".local").join("bin"));
+        let cargo_home = xdg.data_home.join("cargo");
+        let rustup_home = xdg.data_home.join("rustup");
+        let go_path = xdg.data_home.join("go");
+        let go_mod_cache = xdg.cache_home.join("go").join("mod");
+        let gem_home = xdg.data_home.join("gem");
+        let electron_cache = xdg.cache_home.join("electron");
 
-        let pyenv_root = env_path("PYENV_ROOT").unwrap_or_else(|| xdg_data_home.join("pyenv"));
-        let venv_home = env_path("VENV_HOME").unwrap_or_else(|| xdg_data_home.join("virtualenv"));
-        let bin_dir = env_path("BIN_DIR").unwrap_or_else(|| home.join(".local").join("bin"));
-        let pipx_home = env_path("PIPX_HOME").unwrap_or_else(|| xdg_data_home.join("pipx"));
-        let pipx_bin_dir =
-            env_path("PIPX_BIN_DIR").unwrap_or_else(|| home.join(".local").join("bin"));
-        let nvm_dir = env_path("NVM_DIR").unwrap_or_else(|| xdg_data_home.join("nvm"));
-        let psql_home = env_path("PSQL_HOME").unwrap_or_else(|| xdg_data_home.join("psql"));
-        let mysql_home = env_path("MYSQL_HOME").unwrap_or_else(|| xdg_data_home.join("mysql"));
-
-        let cargo_home = xdg_data_home.join("cargo");
-        let rustup_home = xdg_data_home.join("rustup");
-        let go_path = xdg_data_home.join("go");
-        let go_mod_cache = xdg_cache_home.join("go").join("mod");
-        let gem_home = xdg_data_home.join("gem");
-        let electron_cache = xdg_cache_home.join("electron");
-
-        let config_file = xdg_config_home.join("4ndr0service").join("config.json");
-        let log_file = xdg_cache_home.join("4ndr0service").join("service.log");
+        let config_file = xdg.app_config_dir("4ndr0service").join("config.json");
+        let log_file = xdg.app_cache_dir("4ndr0service").join("service.log");
         let scr_root =
             env_path("SCR_ROOT").unwrap_or_else(|| PathBuf::from("/home/git/clone/4ndr0666/scr"));
 
         Ok(Self {
-            home,
-            real_user,
-            xdg_config_home,
-            xdg_data_home,
-            xdg_state_home,
-            xdg_cache_home,
-            xdg_bin_home,
+            home: xdg.home,
+            real_user: xdg.real_user,
+            xdg_config_home: xdg.config_home,
+            xdg_data_home: xdg.data_home,
+            xdg_state_home: xdg.state_home,
+            xdg_cache_home: xdg.cache_home,
+            xdg_bin_home: xdg.bin_home,
             pyenv_root,
             venv_home,
             bin_dir,
@@ -109,38 +92,33 @@ impl SuitePaths {
 
     /// Build a fully isolated `SuitePaths` rooted inside a sandbox base directory (for tests).
     pub fn from_sandbox(root: &Path) -> Self {
-        let xdg_config_home = root.join(".config");
-        let xdg_data_home = root.join(".local").join("share");
-        let xdg_state_home = root.join(".local").join("state");
-        let xdg_cache_home = root.join(".cache");
-        let xdg_bin_home = root.join(".local").join("bin");
-
-        let pyenv_root = xdg_data_home.join("pyenv");
-        let venv_home = xdg_data_home.join("virtualenv");
-        let bin_dir = xdg_bin_home.clone();
-        let pipx_home = xdg_data_home.join("pipx");
-        let pipx_bin_dir = xdg_bin_home.clone();
-        let nvm_dir = xdg_data_home.join("nvm");
-        let psql_home = xdg_data_home.join("psql");
-        let mysql_home = xdg_data_home.join("mysql");
-        let cargo_home = xdg_data_home.join("cargo");
-        let rustup_home = xdg_data_home.join("rustup");
-        let go_path = xdg_data_home.join("go");
-        let go_mod_cache = xdg_cache_home.join("go").join("mod");
-        let gem_home = xdg_data_home.join("gem");
-        let electron_cache = xdg_cache_home.join("electron");
-        let config_file = xdg_config_home.join("4ndr0service").join("config.json");
-        let log_file = xdg_cache_home.join("4ndr0service").join("service.log");
+        let xdg = XdgBaseDirs::from_sandbox(root);
+        let pyenv_root = xdg.data_home.join("pyenv");
+        let venv_home = xdg.data_home.join("virtualenv");
+        let bin_dir = xdg.bin_home.clone();
+        let pipx_home = xdg.data_home.join("pipx");
+        let pipx_bin_dir = xdg.bin_home.clone();
+        let nvm_dir = xdg.data_home.join("nvm");
+        let psql_home = xdg.data_home.join("psql");
+        let mysql_home = xdg.data_home.join("mysql");
+        let cargo_home = xdg.data_home.join("cargo");
+        let rustup_home = xdg.data_home.join("rustup");
+        let go_path = xdg.data_home.join("go");
+        let go_mod_cache = xdg.cache_home.join("go").join("mod");
+        let gem_home = xdg.data_home.join("gem");
+        let electron_cache = xdg.cache_home.join("electron");
+        let config_file = xdg.app_config_dir("4ndr0service").join("config.json");
+        let log_file = xdg.app_cache_dir("4ndr0service").join("service.log");
         let scr_root = root.join("scr");
 
         Self {
-            home: root.to_path_buf(),
-            real_user: "sandbox".to_string(),
-            xdg_config_home,
-            xdg_data_home,
-            xdg_state_home,
-            xdg_cache_home,
-            xdg_bin_home,
+            home: xdg.home,
+            real_user: xdg.real_user,
+            xdg_config_home: xdg.config_home,
+            xdg_data_home: xdg.data_home,
+            xdg_state_home: xdg.state_home,
+            xdg_cache_home: xdg.cache_home,
+            xdg_bin_home: xdg.bin_home,
             pyenv_root,
             venv_home,
             bin_dir,
@@ -207,7 +185,7 @@ impl SuitePaths {
         }
     }
 
-    /// Ensure all base XDG directories and the log parent directory exist.
+    /// Ensure all base XDG directories and the log/config parent directories exist.
     pub fn ensure_xdg_dirs(&self) -> Result<()> {
         for dir in [
             &self.xdg_config_home,
@@ -217,6 +195,9 @@ impl SuitePaths {
             &self.xdg_bin_home,
         ] {
             ensure_dir(dir)?;
+        }
+        if let Some(parent) = self.config_file.parent() {
+            ensure_dir(parent)?;
         }
         if let Some(parent) = self.log_file.parent() {
             ensure_dir(parent)?;
@@ -236,21 +217,19 @@ impl SuitePaths {
 }
 
 pub fn ensure_dir(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        fs::create_dir_all(dir).map_err(|e| ServiceError::io(dir.display().to_string(), e))?;
-    }
-    Ok(())
+    ndr0libs::xdg::ensure_dir(dir).map_err(map_lib_error)
 }
 
 pub fn current_euid() -> u32 {
-    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
-    unsafe { libc::geteuid() }
+    ndr0libs::xdg::current_euid()
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+fn map_lib_error(err: LibError) -> ServiceError {
+    match err {
+        LibError::Io { context, source } => ServiceError::Io { context, source },
+        LibError::Config(msg) => ServiceError::Config(msg),
+        LibError::Lock(msg) => ServiceError::Lock(msg),
+    }
 }
 
 #[cfg(test)]
@@ -266,7 +245,8 @@ mod tests {
         assert!(paths.xdg_config_home.is_dir());
         assert!(paths.xdg_data_home.is_dir());
         assert!(paths.xdg_cache_home.is_dir());
-        assert!(paths.log_file.parent().expect("parent").is_dir());
+        assert!(paths.config_file.parent().expect("config parent").is_dir());
+        assert!(paths.log_file.parent().expect("log parent").is_dir());
         assert_eq!(
             paths.resolve_var("PYENV_ROOT"),
             Some(paths.pyenv_root.clone())

@@ -1,5 +1,7 @@
 use std::io::{self, BufRead, Write};
+use std::time::Instant;
 
+use ndr0libs::ui::{format_err, format_ok, format_op, header_banner, ready_banner};
 use ndr0service_core::audit::run_full_audit;
 use ndr0service_core::context::SuiteContext;
 use ndr0service_core::error::Result;
@@ -11,18 +13,24 @@ use ndr0service_core::purge::{run_prunesys, run_purge_matrix};
 use ndr0service_core::services::{
     run_all_services, run_parallel_services, run_service, ServiceKind,
 };
-use ndr0service_core::settings::open_config_in_editor;
+use ndr0service_core::settings::{
+    init_config, log_config_summary, open_config_in_editor, reset_config,
+};
 use ndr0service_core::systemd::install_systemd_timer;
 
-/// 18-item interactive CLI menu mirroring `view/cli.sh` with crash-resilient dispatch and clean EOF exit.
+/// Interactive CLI menu mirroring `view/cli.sh` + `4ndr0libs-bash` branding,
+/// live elapsed status banners, config lifecycle actions, and clean EOF exit.
 pub fn run_cli_menu(ctx: &mut SuiteContext) -> Result<()> {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut input = String::new();
 
+    println!("{}", header_banner("4NDR0SERVICE-RS"));
+    println!("{}", ready_banner("4NDR0TOOLS PHASE 1 : RUST SUITE"));
+
     loop {
-        print_menu(ctx.dry_run);
-        print!("Select option [0-18]: ");
+        print_menu(ctx);
+        print!("Select option [0-18, c/i/s/r/d]: ");
         let _ = io::stdout().flush();
 
         input.clear();
@@ -34,14 +42,25 @@ pub fn run_cli_menu(ctx: &mut SuiteContext) -> Result<()> {
             }
         };
         if bytes == 0 {
-            // Clean EOF exit
             println!();
             break;
         }
 
         let choice = input.trim();
+        if matches!(choice, "0" | "q" | "quit" | "exit") {
+            break;
+        }
+        if choice.is_empty() {
+            continue;
+        }
+
+        let started = Instant::now();
+        println!(
+            "{}",
+            format_op(&format!("Dispatching selection '{choice}'..."))
+        );
+
         let res = match choice {
-            "0" | "q" | "quit" | "exit" => break,
             "1" => run_all_services(ctx),
             "2" => run_parallel_services(ctx),
             "3" => run_service(ctx, ServiceKind::Go),
@@ -96,22 +115,54 @@ pub fn run_cli_menu(ctx: &mut SuiteContext) -> Result<()> {
                 let _ = install_systemd_timer(ctx);
                 Ok(())
             }
+            "c" | "config" => log_config_summary(ctx),
+            "i" | "init" => init_config(ctx),
             "s" | "settings" => open_config_in_editor(ctx),
+            "r" | "reset" => {
+                let confirm = prompt_line(
+                    &mut reader,
+                    "Reset config.json to defaults? Type 'yes' to confirm: ",
+                );
+                if confirm.as_deref() == Some("yes") || ctx.dry_run {
+                    reset_config(ctx)
+                } else {
+                    ctx.logger.info("Config reset cancelled.");
+                    Ok(())
+                }
+            }
             "d" => {
                 ctx.dry_run = !ctx.dry_run;
                 ctx.logger
                     .info(format!("Dry-run mode toggled: {}", ctx.dry_run));
                 Ok(())
             }
-            "" => Ok(()),
             other => {
                 println!("Unknown selection: '{other}'");
                 Ok(())
             }
         };
 
-        if let Err(err) = res {
-            ctx.logger.fail(format!("Operation error: {err}"));
+        let elapsed = started.elapsed();
+        match res {
+            Ok(()) => {
+                println!(
+                    "{}",
+                    format_ok(&format!(
+                        "Selection '{choice}' completed in {:.2}s.",
+                        elapsed.as_secs_f64()
+                    ))
+                );
+            }
+            Err(err) => {
+                ctx.logger.fail(format!("Operation error: {err}"));
+                println!(
+                    "{}",
+                    format_err(&format!(
+                        "Selection '{choice}' failed after {:.2}s: {err}",
+                        elapsed.as_secs_f64()
+                    ))
+                );
+            }
         }
     }
 
@@ -135,9 +186,12 @@ fn prompt_line<R: BufRead>(reader: &mut R, prompt: &str) -> Option<String> {
     }
 }
 
-fn print_menu(dry_run: bool) {
-    let mode = if dry_run { "DRY-RUN" } else { "LIVE" };
-    println!("\n=== 4ndr0service-rs Interactive CLI [{mode}] ===");
+fn print_menu(ctx: &SuiteContext) {
+    let mode = if ctx.dry_run { "DRY-RUN" } else { "LIVE" };
+    println!(
+        "\n=== 4ndr0service-rs Interactive CLI [{mode}] ===\n  Config: {}",
+        ctx.paths.config_file.display()
+    );
     println!("  1) Run All Optimization Services (Sequential)");
     println!("  2) Run Parallel Services (Go, Ruby, Cargo)");
     println!("  3) Optimize Go              4) Optimize Ruby");
@@ -148,5 +202,7 @@ fn print_menu(dry_run: bool) {
     println!(" 13) Inject Hive Tool        14) Eject Hive Tool");
     println!(" 15) List Hive & Clean Ghosts 16) Deep Clean (Purge Matrix)");
     println!(" 17) Unified Cache Prune     18) Audit + SCR Aliases + Systemd");
-    println!("  s) Edit config.json         d) Toggle Dry-Run   0) Exit");
+    println!("  c) Show config summary      i) Init/verify config.json");
+    println!("  s) Edit config.json         r) Reset config.json");
+    println!("  d) Toggle Dry-Run           0) Exit");
 }

@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +40,9 @@ pub struct ExecSpec {
     pub prepend_paths: Vec<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub dry_run: bool,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// When true, stream child stdout/stderr lines live to `SuiteLogger` as they arrive.
+    pub stream_output: bool,
 }
 
 /// Check if an executable is reachable via `PATH` (plus any prepended search dirs).
@@ -70,9 +76,36 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Execute an external command with a hard timeout and process-group isolation
-/// (`SIGTERM` on timeout, 10s grace window, then `SIGKILL` to the entire process group).
-/// Mirrors `common.sh::run_bounded` with exact timeout exit semantics (124 / 137).
+fn terminate_process_group(
+    child_pid: libc::pid_t,
+    child: &mut std::process::Child,
+    grace_secs: u64,
+) -> bool {
+    // SAFETY: `child_pid` is a positive process-group leader PID created via `setpgid(0, 0)`.
+    unsafe {
+        libc::killpg(child_pid, libc::SIGTERM);
+    }
+    let kill_deadline = Instant::now() + Duration::from_secs(grace_secs);
+    while Instant::now() < kill_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if let Ok(None) = child.try_wait() {
+        // SAFETY: Escalate to SIGKILL on the process group after grace window.
+        unsafe {
+            libc::killpg(child_pid, libc::SIGKILL);
+        }
+        return true;
+    }
+    false
+}
+
+/// Execute an external command with:
+/// - Hard timeout & process-group isolation (`SIGTERM` -> 10s grace -> `SIGKILL`, exit `124`/`137`)
+/// - Optional live cancellation via `spec.cancel_flag` (`SIGTERM` -> 3s grace -> `SIGKILL`, exit `130`)
+/// - Live line-by-line stdout/stderr streaming to `SuiteLogger` so TUI/CLI users never see a silent hang
 pub fn run_bounded(
     logger: &SuiteLogger,
     timeout_secs: u64,
@@ -90,6 +123,13 @@ pub fn run_bounded(
         return Err(ServiceError::Validation(format!(
             "run_bounded: missing command for {label}"
         )));
+    }
+    if spec
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        return Err(ServiceError::Cancelled(label.to_string()));
     }
 
     if spec.dry_run {
@@ -110,6 +150,7 @@ pub fn run_bounded(
         });
     }
 
+    let started = Instant::now();
     logger.info(format!("Executing {label} (timeout: {timeout_secs}s)..."));
 
     let mut cmd = Command::new(program);
@@ -148,7 +189,7 @@ pub fn run_bounded(
         }
     }
 
-    // Place the child in its own process group so timeout kills the entire subtree.
+    // Place the child in its own process group so timeout/cancel kills the entire subtree.
     // SAFETY: `setpgid(0, 0)` is async-signal-safe and takes no heap allocations.
     unsafe {
         cmd.pre_exec(|| {
@@ -166,35 +207,63 @@ pub fn run_bounded(
     })?;
 
     let child_pid = child.id() as libc::pid_t;
+    let stream_enabled = spec.stream_output;
+
+    // Drain stdout and stderr concurrently on reader threads so pipes never block
+    // and live lines stream immediately into the TUI viewport / log file.
+    let stdout_handle = child.stdout.take().map(|out_pipe| {
+        let log_clone = logger.clone();
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let reader = BufReader::new(out_pipe);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if stream_enabled && !line.trim().is_empty() {
+                    log_clone.stream_out(&line);
+                }
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        let log_clone = logger.clone();
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let reader = BufReader::new(err_pipe);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if stream_enabled && !line.trim().is_empty() {
+                    log_clone.stream_err(&line);
+                }
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        })
+    });
+
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut killed = false;
 
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
+                if spec
+                    .cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    cancelled = true;
+                    let _ = terminate_process_group(child_pid, &mut child, 3);
+                    break;
+                }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    // Send SIGTERM to the child's process group.
-                    // SAFETY: `child_pid` is a positive process-group leader PID owned by this process.
-                    unsafe {
-                        libc::killpg(child_pid, libc::SIGTERM);
-                    }
-                    let kill_deadline = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < kill_deadline {
-                        if let Ok(Some(_)) = child.try_wait() {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    if let Ok(None) = child.try_wait() {
-                        killed = true;
-                        // SAFETY: Escalate to SIGKILL on the process group after grace window.
-                        unsafe {
-                            libc::killpg(child_pid, libc::SIGKILL);
-                        }
-                    }
+                    killed = terminate_process_group(child_pid, &mut child, 10);
                     break;
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -205,11 +274,20 @@ pub fn run_bounded(
         }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ServiceError::io(format!("collecting output of {label}"), e))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let status = child
+        .wait()
+        .map_err(|e| ServiceError::io(format!("reaping {label}"), e))?;
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if cancelled {
+        logger.warn(format!("{label} cancelled by operator."));
+        return Err(ServiceError::Cancelled(label.to_string()));
+    }
 
     if timed_out {
         let code = if killed { 137 } else { 124 };
@@ -221,15 +299,20 @@ pub fn run_bounded(
         });
     }
 
-    let exit_code = output.status.code().unwrap_or(1);
+    let exit_code = status.code().unwrap_or(1);
+    let elapsed = started.elapsed().as_secs_f64();
     if exit_code != 0 {
-        logger.fail(format!("{label} failed with exit code {exit_code}."));
+        logger.fail(format!(
+            "{label} failed with exit code {exit_code} after {elapsed:.1}s."
+        ));
         return Err(ServiceError::CommandFailed {
             label: label.to_string(),
             exit_code,
             detail: stderr.lines().next().unwrap_or("").trim().to_string(),
         });
     }
+
+    logger.info(format!("Completed {label} in {elapsed:.1}s."));
 
     Ok(CmdOutput {
         exit_code,
@@ -294,7 +377,10 @@ pub fn install_sys_pkg(logger: &SuiteLogger, pkg: &str, dry_run: bool) -> Result
 
     logger.info(format!("Deploying {pkg} via Pacman..."));
     let label = format!("pacman deploy {pkg}");
-    let spec = ExecSpec::default();
+    let spec = ExecSpec {
+        stream_output: true,
+        ..ExecSpec::default()
+    };
     if current_euid() == 0 {
         run_bounded(
             logger,
@@ -364,21 +450,29 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn run_bounded_executes_and_enforces_timeout() {
+    fn run_bounded_streams_output_enforces_timeout_and_supports_cancellation() {
         let td = tempdir().expect("tempdir");
         let logger = SuiteLogger::new(td.path().join("service.log"), true);
 
+        let stream_spec = ExecSpec {
+            stream_output: true,
+            ..ExecSpec::default()
+        };
         let ok = run_bounded(
             &logger,
             5,
             "echo test",
             "echo",
-            &["hello"],
-            &ExecSpec::default(),
+            &["hello-stream"],
+            &stream_spec,
         )
         .expect("echo should succeed");
-        assert_eq!(ok.stdout.trim(), "hello");
+        assert_eq!(ok.stdout.trim(), "hello-stream");
         assert_eq!(ok.exit_code, 0);
+        assert!(logger
+            .recent_lines()
+            .iter()
+            .any(|l| l.contains("[OUT] hello-stream")));
 
         let err = run_bounded(
             &logger,
@@ -389,6 +483,21 @@ mod tests {
             &ExecSpec::default(),
         );
         assert!(matches!(err, Err(ServiceError::Timeout { .. })));
+
+        // Cancellation test
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let cancel_spec = ExecSpec {
+            cancel_flag: Some(cancel),
+            ..ExecSpec::default()
+        };
+        let cancelled = run_bounded(&logger, 10, "sleep cancel", "sleep", &["10"], &cancel_spec);
+        let _ = killer.join();
+        assert!(matches!(cancelled, Err(ServiceError::Cancelled(_))));
     }
 
     #[test]

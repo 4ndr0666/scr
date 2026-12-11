@@ -2,14 +2,14 @@ use std::fs;
 use std::path::Path;
 
 use crate::context::SuiteContext;
-use crate::error::Result;
+use crate::error::{Result, ServiceError};
 use crate::exec::{command_exists, pipx_package_is_installed, run_bounded, PipxPresence};
 use crate::paths::ensure_dir;
 
 /// Returns true if a Python version string looks like a pre-release (alpha/beta/rc/dev).
 pub fn is_prerelease_python(ver: &str) -> bool {
     let lower = ver.to_ascii_lowercase();
-    lower.contains("a") || lower.contains("b") || lower.contains("rc") || lower.contains("dev")
+    lower.contains('a') || lower.contains('b') || lower.contains("rc") || lower.contains("dev")
 }
 
 /// Remove named cache directories (e.g. `GPUCache`, `Code Cache`) up to `max_depth`.
@@ -97,7 +97,7 @@ fn nuclear_amputate_pipx(ctx: &SuiteContext, pkg: &str, spec: &crate::exec::Exec
 }
 
 /// Optimize virtual environments & pipx (mirrors `service/optimize_venv.sh`):
-/// 1. Pre-release Python fallback warning / pyenv stable alignment
+/// 1. Pre-release Python fallback check against installed `pyenv` stable versions
 /// 2. Main Hive venv init & `pip install --upgrade pip`, `pyenv rehash`
 /// 3. Nuclear Amputation Protocol for any pipx venv missing `pipx_metadata.json`
 /// 4. Sync `config.venv_pipx_packages` via exact `pipx list --short`
@@ -122,9 +122,30 @@ pub fn optimize_venv(ctx: &SuiteContext) -> Result<()> {
 
     if is_prerelease_python(&ctx.config.python_version) {
         ctx.logger.warn(format!(
-            "Configured python_version '{}' is a pre-release; prefer a stable pyenv release for venv stability.",
+            "Configured python_version '{}' is a pre-release; checking pyenv for stable fallback...",
             ctx.config.python_version
         ));
+        if !ctx.dry_run && command_exists("pyenv", &spec.prepend_paths) {
+            if let Ok(out) = run_bounded(
+                &ctx.logger,
+                30,
+                "pyenv versions --bare",
+                "pyenv",
+                &["versions", "--bare"],
+                &spec,
+            ) {
+                if let Some(stable) = out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|v| !v.is_empty() && !is_prerelease_python(v))
+                {
+                    ctx.logger.info(format!(
+                        "Highest installed stable Pyenv version available: {stable}"
+                    ));
+                }
+            }
+        }
     }
 
     let main_venv = ctx.paths.main_hive_venv();
@@ -161,6 +182,9 @@ pub fn optimize_venv(ctx: &SuiteContext) -> Result<()> {
     if pipx_venvs.is_dir() {
         if let Ok(entries) = fs::read_dir(&pipx_venvs) {
             for entry in entries.flatten() {
+                if ctx.is_cancelled() {
+                    return Err(ServiceError::Cancelled("optimize_venv".into()));
+                }
                 let p = entry.path();
                 if p.is_dir() && !p.join("pipx_metadata.json").is_file() {
                     if let Some(pkg_name) = p.file_name().and_then(|n| n.to_str()) {
@@ -174,6 +198,9 @@ pub fn optimize_venv(ctx: &SuiteContext) -> Result<()> {
     // Sync config.venv_pipx_packages via exact pipx list --short
     if !ctx.config.venv_pipx_packages.is_empty() {
         for pkg in &ctx.config.venv_pipx_packages {
+            if ctx.is_cancelled() {
+                return Err(ServiceError::Cancelled("optimize_venv".into()));
+            }
             let trimmed = pkg.trim();
             if trimmed.is_empty() {
                 continue;

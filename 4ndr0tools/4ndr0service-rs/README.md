@@ -1,25 +1,49 @@
-# 4ndr0service-rs
+# 4ndr0service-rs (v1.6.0)
 
-Phase 1 of the **4ndr0tools Rust Suite** — a native Rust rewrite of `4ndr0tools/4ndr0service` (v1.5.1 parity) structured around a `linutil`-style categorized task registry, Ratatui TUI, 18-item interactive CLI menu, and scriptable subcommands.
+Phase 1 of the **4ndr0tools Rust Suite** — a `linutil`-style Ratatui TUI, interactive CLI menu, and scriptable CLI mirroring `4ndr0tools/4ndr0service` with zero shell-eval hazards, bounded process execution, live streaming output, cancellation, and shared foundation primitives in `4ndr0tools/4ndr0libs/4ndr0libs-rs` (`ndr0libs`).
 
-## Workspace Layout
+## Architecture
 
-- `crates/core` (`ndr0service-core`): Zero-panic library crate containing XDG path resolution, per-EUID `flock` mutex, atomic `config.json` persistence, ANSI-free rotating `service.log` (512 KiB `.1`), process-group bounded subprocess execution (`SIGTERM` -> 10s -> `SIGKILL`), all 9 ecosystem optimization services, Python Hive (`ascension`), `purge_matrix` & 6-ecosystem `prunesys`, environment & auditd verification, collision-safe SCR Zsh alias indexer, systemd user timer lifecycle, settings manager, and the 20-task canonical registry.
-- `crates/cli` (`4ndr0service-rs`): Binary crate exposing all legacy `main.sh` flags (`--report`, `--fix`, `--parallel`, `--test`, `--cli`), `--dry-run`, `--tui`, subcommands (`service`, `hive`, `purge`, `prune`, `audit`, `plugin`, `systemd`, `settings`, `tasks`, `run`), the 18-item CLI menu, and the Ratatui TUI.
+- **`4ndr0tools/4ndr0libs/4ndr0libs-rs` (`ndr0libs`)**: Shared Rust foundation crate living alongside `4ndr0libs-bash`, providing:
+  - Verbatim `4ndr0libs-bash` 256-color palette (`CYAN_256`, `ORANGE_256`, `RED_256`), box-framed headers, log formatters, and ANSI CSI stripping (`ndr0libs::ui`).
+  - XDG Base Directory resolution and POSIX EUID helpers (`ndr0libs::xdg`).
+  - User-scoped RAII `flock(2)` mutex (`ndr0libs::lock::SuiteLock`).
+  - Thread-safe dual-sink logger with 4,000-line live ring buffer and 512 KiB log rotation (`ndr0libs::logging::SuiteLogger`).
+- **`crates/core` (`ndr0service-core`)**: Config lifecycle, bounded live-streaming command runner with `SIGTERM -> 3s -> SIGKILL` cancellation, 9 ecosystem optimizers, Python Hive manager, Purge Matrix & `prunesys`, environment audit, SCR Zsh alias indexer, systemd user timer manager, and the 26-task canonical registry.
+- **`crates/cli` (`4ndr0service-rs`)**: Non-blocking Ratatui TUI (background worker thread, braille spinner, live elapsed timer, scrollable color-coded Live Log Viewport, `c`/`Esc` live cancellation, visible `.config` status), interactive CLI menu (`--cli`), and full subcommand CLI.
+- **`config.default.json`**: Reference configuration template documenting the canonical `$XDG_CONFIG_HOME/4ndr0service/config.json` schema.
 
 ## Quick Start
 
 ```bash
-cargo build --release --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml
-./4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs --help
-./4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs tasks --json
-./4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs --dry-run --report
-```
-
-## Verification
-
-```bash
-cargo fmt --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --all -- --check
-cargo clippy --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --workspace --all-targets -- -D warnings
+# Build & test (includes shared ndr0libs)
 cargo test --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml --workspace
+
+# Launch the non-blocking Ratatui TUI (default)
+4ndr0service-rs
+
+# Inspect or initialize configuration
+4ndr0service-rs settings path
+4ndr0service-rs settings init
+4ndr0service-rs settings show
+4ndr0service-rs settings set node_version 22.11.0
+4ndr0service-rs settings reset
+
+# List all 26 canonical tasks
+4ndr0service-rs tasks --json
+
+# Run a single optimization service or dry-run report
+4ndr0service-rs --dry-run --report
+4ndr0service-rs service go
 ```
+
+## TUI Controls
+
+- `Tab` / `Shift+Tab` or `h` / `l`: Switch category tabs
+- `j` / `k` or `Up` / `Down`: Select task
+- `/`: Filter tasks across all categories
+- `d`: Toggle `DRY-RUN` / `LIVE` mode
+- `Enter`: Run selected task asynchronously (with live streaming output, spinner, and elapsed timer)
+- `c` / `Esc` (while running): Cancel active task (`SIGTERM` -> 3s grace -> `SIGKILL`)
+- `PgUp` / `PgDn` or `[` / `]`: Scroll Live Log Viewport (`End` returns to live tail)
+- `q` / `Esc` (when idle): Quit

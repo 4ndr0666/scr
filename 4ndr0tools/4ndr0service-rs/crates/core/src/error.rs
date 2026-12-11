@@ -30,6 +30,9 @@ pub enum ServiceError {
         detail: String,
     },
 
+    #[error("Operation cancelled: {0}")]
+    Cancelled(String),
+
     #[error("Dependency missing: {0}")]
     MissingDependency(String),
 
@@ -52,6 +55,7 @@ impl ServiceError {
         match self {
             Self::Timeout { exit_code, .. } => *exit_code,
             Self::CommandFailed { exit_code, .. } => *exit_code,
+            Self::Cancelled(_) => 130,
             Self::Validation(_) => 2,
             _ => 1,
         }

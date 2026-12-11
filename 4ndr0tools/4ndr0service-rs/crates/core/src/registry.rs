@@ -63,9 +63,25 @@ pub struct TaskDescriptor {
     pub requires_arg: Option<&'static str>,
 }
 
-/// Canonical catalog of all 20 operational tasks in Phase 1 (`4ndr0service-rs`).
+/// Canonical catalog of all 26 operational tasks in Phase 1 (`4ndr0service-rs`).
 pub fn canonical_tasks() -> Vec<TaskDescriptor> {
     vec![
+        TaskDescriptor {
+            id: "svc.all",
+            name: "Run All Optimization Services (Sequential)",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Run all optimization services sequentially in recoverable mode (go, ruby, cargo, node/nvm, meson, python, electron, venv) and mark .scr_dirty.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "svc.parallel",
+            name: "Run Parallel Services (Go, Ruby, Cargo)",
+            category: TaskCategory::Services,
+            safety: TaskSafety::Mutating,
+            summary: "Execute independent non-conflicting ecosystems (go, ruby, cargo) concurrently via scoped threads and mark .scr_dirty.",
+            requires_arg: None,
+        },
         TaskDescriptor {
             id: "svc.go",
             name: "Go Optimization",
@@ -219,6 +235,38 @@ pub fn canonical_tasks() -> Vec<TaskDescriptor> {
             requires_arg: None,
         },
         TaskDescriptor {
+            id: "config.show",
+            name: "Show Active Config & XDG Paths",
+            category: TaskCategory::ConfigAndPlugins,
+            safety: TaskSafety::ReadOnly,
+            summary: "Display resolved ~/.config/4ndr0service/config.json path, XDG directories, editor, versions, and tool counts.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "config.init",
+            name: "Ensure / Initialize config.json",
+            category: TaskCategory::ConfigAndPlugins,
+            safety: TaskSafety::Mutating,
+            summary: "Create ~/.config/4ndr0service/config.json and XDG directories if missing (idempotent; preserves valid config).",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "config.edit",
+            name: "Edit config.json in Configured Editor",
+            category: TaskCategory::ConfigAndPlugins,
+            safety: TaskSafety::Mutating,
+            summary: "Suspend TUI cleanly, open ~/.config/4ndr0service/config.json in configured editor, and reload on exit.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
+            id: "config.reset",
+            name: "Reset config.json to Defaults",
+            category: TaskCategory::ConfigAndPlugins,
+            safety: TaskSafety::Destructive,
+            summary: "Atomically overwrite ~/.config/4ndr0service/config.json with freshly detected default values.",
+            requires_arg: None,
+        },
+        TaskDescriptor {
             id: "plugin.scr_aliases",
             name: "Index SCR Zsh Tool Aliases",
             category: TaskCategory::ConfigAndPlugins,
@@ -237,7 +285,7 @@ mod tests {
     #[test]
     fn canonical_registry_has_unique_ids_and_full_coverage() {
         let tasks = canonical_tasks();
-        assert_eq!(tasks.len(), 20);
+        assert_eq!(tasks.len(), 26);
         let ids: HashSet<&str> = tasks.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), tasks.len());
     }

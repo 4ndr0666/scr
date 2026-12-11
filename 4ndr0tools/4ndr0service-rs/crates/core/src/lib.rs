@@ -18,8 +18,8 @@ use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
 use crate::services::ServiceKind;
 
-/// Execute any canonical registry task by its stable ID (e.g. `"svc.go"`, `"audit.full"`, `"hive.sync"`).
-/// Used by both the Ratatui TUI and CLI subcommand dispatcher so every registered task is 100% wired.
+/// Execute any canonical registry task by its stable ID (e.g. `"svc.go"`, `"audit.full"`, `"config.show"`).
+/// Used by both the Ratatui TUI background worker and CLI subcommand dispatcher so every registered task is 100% wired.
 pub fn execute_task_by_id(
     ctx: &mut SuiteContext,
     task_id: &str,
@@ -27,6 +27,8 @@ pub fn execute_task_by_id(
     force: bool,
 ) -> Result<()> {
     match task_id {
+        "svc.all" => services::run_all_services(ctx),
+        "svc.parallel" => services::run_parallel_services(ctx),
         "svc.go" => services::run_service(ctx, ServiceKind::Go),
         "svc.ruby" => services::run_service(ctx, ServiceKind::Ruby),
         "svc.cargo" => services::run_service(ctx, ServiceKind::Cargo),
@@ -59,6 +61,10 @@ pub fn execute_task_by_id(
         "audit.full" => audit::run_full_audit(ctx).map(|_| ()),
         "systemd.install" => systemd::install_systemd_timer(ctx),
         "systemd.uninstall" => systemd::uninstall_systemd_timer(ctx),
+        "config.show" => settings::log_config_summary(ctx),
+        "config.init" => settings::init_config(ctx),
+        "config.edit" => settings::open_config_in_editor(ctx),
+        "config.reset" => settings::reset_config(ctx),
         "plugin.scr_aliases" => plugin::generate_scr_aliases(ctx, force).map(|_| ()),
         other => Err(ServiceError::Validation(format!(
             "Unknown task id: '{other}'"

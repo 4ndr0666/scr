@@ -1,0 +1,70 @@
+{
+  "settings_editor": "vim",
+  "python_version": "unknown",
+  "required_env": [
+    "PYENV_ROOT",
+    "PIPX_HOME",
+    "PIPX_BIN_DIR",
+    "NVM_DIR",
+    "PSQL_HOME",
+    "MYSQL_HOME"
+  ],
+  "directory_vars": [
+    "PYENV_ROOT",
+    "PIPX_HOME",
+    "PIPX_BIN_DIR",
+    "NVM_DIR",
+    "PSQL_HOME",
+    "MYSQL_HOME"
+  ],
+  "tools": [
+    "python",
+    "pipx",
+    "pyenv",
+    "poetry"
+  ],
+  "python_tools": [
+    "black",
+    "flake8",
+    "mypy",
+    "pytest",
+    "poetry"
+  ],
+  "cargo_tools": [
+    "cargo-update",
+    "cargo-audit"
+  ],
+  "electron_tools": [
+    "electron-builder"
+  ],
+  "go_tools": [
+    "golang.org/x/tools/gopls@latest",
+    "github.com/golangci/golangci-lint/cmd/golangci-lint@latest"
+  ],
+  "node_version": "lts/*",
+  "npm_global_packages": [
+    "npm",
+    "yarn",
+    "pnpm",
+    "typescript",
+    "eslint",
+    "prettier"
+  ],
+  "ruby_gems": [
+    "bundler",
+    "rake",
+    "rubocop"
+  ],
+  "venv_pipx_packages": [
+    "black",
+    "flake8",
+    "mypy",
+    "pytest"
+  ],
+  "audit_keywords": [
+    "config_watch",
+    "data_watch",
+    "cache_watch"
+  ],
+  "offensive_hives": []
+}

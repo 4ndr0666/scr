@@ -75,6 +75,9 @@ impl ServiceKind {
 
 /// Dispatch a single optimization service by `ServiceKind`.
 pub fn run_service(ctx: &mut SuiteContext, kind: ServiceKind) -> Result<()> {
+    if ctx.is_cancelled() {
+        return Err(ServiceError::Cancelled(kind.as_str().to_string()));
+    }
     match kind {
         ServiceKind::Go => go::optimize_go(ctx),
         ServiceKind::Ruby => ruby::optimize_ruby(ctx),
@@ -89,15 +92,29 @@ pub fn run_service(ctx: &mut SuiteContext, kind: ServiceKind) -> Result<()> {
 }
 
 /// Run all optimization services sequentially in recoverable mode (mirrors `controller.sh::run_all_services`).
-/// A failure in one service does not abort the remaining services, but returns an aggregated error at the end.
+/// A failure in one service does not abort the remaining services, unless cancelled by the operator.
 /// Touches `XDG_CACHE_HOME/.scr_dirty` when not in dry-run mode.
 pub fn run_all_services(ctx: &mut SuiteContext) -> Result<()> {
     ctx.logger
         .info("=== Running All Optimization Services (Sequential) ===");
 
+    let batch = ServiceKind::sequential_batch();
+    let total = batch.len();
     let mut failed: Vec<String> = Vec::new();
-    for &svc in ServiceKind::sequential_batch() {
+    for (idx, &svc) in batch.iter().enumerate() {
+        if ctx.is_cancelled() {
+            return Err(ServiceError::Cancelled("run_all_services".into()));
+        }
+        ctx.logger.info(format!(
+            "--- [{}/{}] Running service: {} ---",
+            idx + 1,
+            total,
+            svc.as_str()
+        ));
         if let Err(err) = run_service(ctx, svc) {
+            if matches!(err, ServiceError::Cancelled(_)) {
+                return Err(err);
+            }
             ctx.logger
                 .fail(format!("Service '{}' failed: {err}", svc.as_str()));
             failed.push(format!("{}: {err}", svc.as_str()));

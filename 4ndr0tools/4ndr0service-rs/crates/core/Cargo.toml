@@ -8,6 +8,7 @@ description = "Core library for 4ndr0service-rs (XDG paths, flock mutex, config,
 [dependencies]
 chrono.workspace = true
 libc.workspace = true
+ndr0libs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

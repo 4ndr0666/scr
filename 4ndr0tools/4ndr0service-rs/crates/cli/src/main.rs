@@ -1,6 +1,7 @@
 mod cli_menu;
 mod tui;
 
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -20,10 +21,12 @@ use ndr0service_core::registry::canonical_tasks;
 use ndr0service_core::services::{
     run_all_services, run_parallel_services, run_service, ServiceKind,
 };
-use ndr0service_core::settings::{open_config_in_editor, set_config_value};
+use ndr0service_core::settings::{
+    init_config, open_config_in_editor, reset_config, set_config_value,
+};
 use ndr0service_core::systemd::{install_systemd_timer, uninstall_systemd_timer};
 
-/// 4ndr0service-rs — Phase 1 of the 4ndr0tools Rust Suite (v1.5.1 parity + linutil-style TUI).
+/// 4ndr0service-rs — Phase 1 of the 4ndr0tools Rust Suite (v1.6.0: async TUI + config lifecycle + ndr0libs).
 #[derive(Debug, Parser)]
 #[command(
     name = "4ndr0service-rs",
@@ -47,7 +50,7 @@ struct Cli {
     #[arg(long)]
     test: bool,
 
-    /// Launch the 18-item interactive CLI menu
+    /// Launch the interactive CLI menu
     #[arg(long)]
     cli: bool,
 
@@ -99,7 +102,7 @@ enum Commands {
         #[command(subcommand)]
         action: SystemdAction,
     },
-    /// View or modify config.json
+    /// Inspect, initialize, edit, update, or reset config.json
     Settings {
         #[command(subcommand)]
         action: SettingsAction,
@@ -110,7 +113,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Execute any registered task by its canonical ID (e.g. svc.go, audit.full)
+    /// Execute any registered task by its canonical ID (e.g. svc.go, audit.full, config.show)
     Run {
         task_id: String,
         #[arg(long)]
@@ -145,9 +148,18 @@ enum SystemdAction {
 
 #[derive(Debug, Subcommand)]
 enum SettingsAction {
+    /// Print the resolved config.json path
+    Path,
+    /// Ensure XDG directories and config.json exist
+    Init,
+    /// Print the active config.json as pretty JSON
     Show,
+    /// Open config.json in the configured editor
     Edit,
+    /// Atomically set a scalar config key
     Set { key: String, value: String },
+    /// Reset config.json to freshly detected defaults
+    Reset,
 }
 
 fn main() -> ExitCode {
@@ -169,7 +181,7 @@ fn run_app(cli: Cli) -> Result<()> {
         if *json {
             let encoded = serde_json::to_string_pretty(&tasks)
                 .map_err(|e| ServiceError::Operation(format!("JSON serialization failed: {e}")))?;
-            println!("{encoded}");
+            let _ = writeln!(std::io::stdout(), "{encoded}");
         } else {
             for t in &tasks {
                 println!(
@@ -185,6 +197,16 @@ fn run_app(cli: Cli) -> Result<()> {
     }
 
     let paths = SuitePaths::from_env()?;
+
+    // Read-only config path lookup requires no lock
+    if let Some(Commands::Settings {
+        action: SettingsAction::Path,
+    }) = &cli.command
+    {
+        let _ = writeln!(std::io::stdout(), "{}", paths.config_file.display());
+        return Ok(());
+    }
+
     let launch_tui = cli.tui
         || (cli.command.is_none()
             && !cli.report
@@ -192,8 +214,15 @@ fn run_app(cli: Cli) -> Result<()> {
             && !cli.parallel
             && !cli.test
             && !cli.cli);
+    let quiet_stdout = launch_tui
+        || matches!(
+            &cli.command,
+            Some(Commands::Settings {
+                action: SettingsAction::Show | SettingsAction::Path
+            })
+        );
 
-    let mut ctx = SuiteContext::init(paths, launch_tui, cli.dry_run)?;
+    let mut ctx = SuiteContext::init(paths, quiet_stdout, cli.dry_run)?;
     ctx.fix_mode = cli.fix;
     ctx.report_mode = cli.report;
 
@@ -284,14 +313,20 @@ fn dispatch_subcommand(ctx: &mut SuiteContext, cmd: Commands) -> Result<()> {
             SystemdAction::Uninstall => uninstall_systemd_timer(ctx),
         },
         Commands::Settings { action } => match action {
+            SettingsAction::Path => {
+                let _ = writeln!(std::io::stdout(), "{}", ctx.paths.config_file.display());
+                Ok(())
+            }
+            SettingsAction::Init => init_config(ctx),
             SettingsAction::Show => {
                 let json = serde_json::to_string_pretty(&ctx.config)
                     .map_err(|e| ServiceError::Config(format!("serialize config: {e}")))?;
-                println!("{json}");
+                let _ = writeln!(std::io::stdout(), "{json}");
                 Ok(())
             }
             SettingsAction::Edit => open_config_in_editor(ctx),
             SettingsAction::Set { key, value } => set_config_value(ctx, &key, &value),
+            SettingsAction::Reset => reset_config(ctx),
         },
         Commands::Run {
             task_id,

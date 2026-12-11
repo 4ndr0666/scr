@@ -1,11 +1,15 @@
 use std::io;
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use ndr0libs::ui::{CYAN_256, ORANGE_256, RED_256};
+use ndr0service_core::config::SuiteConfig;
 use ndr0service_core::context::SuiteContext;
 use ndr0service_core::error::{Result, ServiceError};
 use ndr0service_core::execute_task_by_id;
@@ -17,16 +21,35 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
 
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[derive(Debug)]
+struct WorkerCompletion {
+    task_id: String,
+    task_name: String,
+    elapsed: Duration,
+    result: Result<()>,
+    updated_config: SuiteConfig,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UiMode {
     Normal,
     Search,
+    Running {
+        task_id: String,
+        task_name: String,
+        started_at: Instant,
+        spinner_tick: usize,
+        cancel_requested: bool,
+    },
     ConfirmDestructive {
         task_id: String,
         task_name: String,
     },
     InputArg {
         task_id: String,
+        task_name: String,
         prompt: String,
         buffer: String,
     },
@@ -39,6 +62,9 @@ struct TuiApp {
     filter: String,
     mode: UiMode,
     status_line: String,
+    /// Lines scrolled upward from the bottom of the Live Log Viewport (`0` = auto-follow tail).
+    log_scroll_offset: usize,
+    worker_rx: Option<Receiver<WorkerCompletion>>,
 }
 
 impl TuiApp {
@@ -49,7 +75,11 @@ impl TuiApp {
             selected: 0,
             filter: String::new(),
             mode: UiMode::Normal,
-            status_line: "Tab: category | /: filter | d: dry-run | Enter: execute | q: quit".into(),
+            status_line:
+                "Tab: category | /: filter | d: dry-run | PgUp/PgDn: scroll log | Enter: run | q: quit"
+                    .into(),
+            log_scroll_offset: 0,
+            worker_rx: None,
         }
     }
 
@@ -88,10 +118,22 @@ impl TuiApp {
             self.selected = len - 1;
         }
     }
+
+    fn scroll_log_up(&mut self, step: usize, total_lines: usize) {
+        self.log_scroll_offset = self
+            .log_scroll_offset
+            .saturating_add(step)
+            .min(total_lines.saturating_sub(1));
+    }
+
+    fn scroll_log_down(&mut self, step: usize) {
+        self.log_scroll_offset = self.log_scroll_offset.saturating_sub(step);
+    }
 }
 
-/// Launch the `linutil`-style Ratatui TUI (category tabs, search filter, safety badges,
-/// dry-run toggle, destructive confirmation modal, and live log viewport).
+/// Launch the `linutil`-style Ratatui TUI with non-blocking background execution,
+/// live stdout/stderr log streaming, spinner + elapsed timer, live cancellation,
+/// visible `.config` status, and `4ndr0libs` 256-color styling.
 pub fn run_tui(ctx: &mut SuiteContext) -> Result<()> {
     enable_raw_mode().map_err(|e| ServiceError::io("enable_raw_mode", e))?;
     let mut stdout = io::stdout();
@@ -104,6 +146,8 @@ pub fn run_tui(ctx: &mut SuiteContext) -> Result<()> {
     let mut app = TuiApp::new();
     let run_result = event_loop(&mut terminal, &mut app, ctx);
 
+    // Signal cancellation to any lingering worker before restoring terminal state
+    ctx.request_cancel();
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
@@ -117,14 +161,42 @@ fn event_loop(
     ctx: &mut SuiteContext,
 ) -> Result<()> {
     loop {
+        poll_worker(app, ctx);
+
+        if let UiMode::Running {
+            spinner_tick,
+            started_at,
+            task_name,
+            cancel_requested,
+            ..
+        } = &mut app.mode
+        {
+            *spinner_tick = spinner_tick.wrapping_add(1);
+            let frame_glyph = SPINNER_FRAMES[*spinner_tick % SPINNER_FRAMES.len()];
+            let elapsed = format_elapsed(started_at.elapsed());
+            if *cancel_requested {
+                app.status_line = format!(
+                    "{frame_glyph} CANCELLING '{task_name}' ({elapsed}) — waiting for process shutdown..."
+                );
+            } else {
+                app.status_line = format!(
+                    "{frame_glyph} RUNNING '{task_name}' ({elapsed}) | c/Esc: cancel | PgUp/PgDn: scroll log"
+                );
+            }
+        }
+
         app.clamp_selection();
         terminal
             .draw(|frame| draw_ui(frame, app, ctx))
             .map_err(|e| ServiceError::io("terminal.draw", e))?;
 
-        if !event::poll(Duration::from_millis(120))
-            .map_err(|e| ServiceError::io("event::poll", e))?
-        {
+        let poll_timeout = if matches!(app.mode, UiMode::Running { .. }) {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(120)
+        };
+
+        if !event::poll(poll_timeout).map_err(|e| ServiceError::io("event::poll", e))? {
             continue;
         }
         let Event::Key(key) = event::read().map_err(|e| ServiceError::io("event::read", e))? else {
@@ -134,7 +206,26 @@ fn event_loop(
             continue;
         }
 
+        let total_log_lines = ctx.logger.recent_lines().len();
+
         match &mut app.mode {
+            UiMode::Running {
+                cancel_requested, ..
+            } => match key.code {
+                KeyCode::Char('c') | KeyCode::Esc => {
+                    if !*cancel_requested {
+                        *cancel_requested = true;
+                        ctx.request_cancel();
+                        ctx.logger.warn(
+                            "Cancellation requested by operator (SIGTERM -> 3s -> SIGKILL)...",
+                        );
+                    }
+                }
+                KeyCode::PageUp | KeyCode::Char('[') => app.scroll_log_up(5, total_log_lines),
+                KeyCode::PageDown | KeyCode::Char(']') => app.scroll_log_down(5),
+                KeyCode::End => app.log_scroll_offset = 0,
+                _ => {}
+            },
             UiMode::Normal => match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
@@ -159,6 +250,9 @@ fn event_loop(
                         app.selected = (app.selected + len - 1) % len;
                     }
                 }
+                KeyCode::PageUp | KeyCode::Char('[') => app.scroll_log_up(5, total_log_lines),
+                KeyCode::PageDown | KeyCode::Char(']') => app.scroll_log_down(5),
+                KeyCode::End => app.log_scroll_offset = 0,
                 KeyCode::Char('/') => {
                     app.mode = UiMode::Search;
                 }
@@ -172,6 +266,7 @@ fn event_loop(
                         if let Some(arg_prompt) = task.requires_arg {
                             app.mode = UiMode::InputArg {
                                 task_id: task.id.to_string(),
+                                task_name: task.name.to_string(),
                                 prompt: format!("Enter {arg_prompt} for '{}':", task.name),
                                 buffer: String::new(),
                             };
@@ -181,7 +276,7 @@ fn event_loop(
                                 task_name: task.name.to_string(),
                             };
                         } else {
-                            dispatch_tui_task(app, ctx, task.id, None, true);
+                            dispatch_tui_task(terminal, app, ctx, task.id, task.name, None, true)?;
                         }
                     }
                 }
@@ -201,12 +296,13 @@ fn event_loop(
                 }
                 _ => {}
             },
-            UiMode::ConfirmDestructive { task_id, .. } => {
+            UiMode::ConfirmDestructive { task_id, task_name } => {
                 let id_clone = task_id.clone();
+                let name_clone = task_name.clone();
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         app.mode = UiMode::Normal;
-                        dispatch_tui_task(app, ctx, &id_clone, None, true);
+                        dispatch_tui_task(terminal, app, ctx, &id_clone, &name_clone, None, true)?;
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                         app.mode = UiMode::Normal;
@@ -216,7 +312,10 @@ fn event_loop(
                 }
             }
             UiMode::InputArg {
-                task_id, buffer, ..
+                task_id,
+                task_name,
+                buffer,
+                ..
             } => match key.code {
                 KeyCode::Esc => {
                     app.mode = UiMode::Normal;
@@ -229,10 +328,19 @@ fn event_loop(
                 }
                 KeyCode::Enter => {
                     let id_clone = task_id.clone();
+                    let name_clone = task_name.clone();
                     let arg_val = buffer.trim().to_string();
                     app.mode = UiMode::Normal;
                     if !arg_val.is_empty() {
-                        dispatch_tui_task(app, ctx, &id_clone, Some(&arg_val), true);
+                        dispatch_tui_task(
+                            terminal,
+                            app,
+                            ctx,
+                            &id_clone,
+                            &name_clone,
+                            Some(&arg_val),
+                            true,
+                        )?;
                     }
                 }
                 _ => {}
@@ -242,30 +350,140 @@ fn event_loop(
     Ok(())
 }
 
-fn dispatch_tui_task(
-    app: &mut TuiApp,
-    ctx: &mut SuiteContext,
-    task_id: &str,
-    arg: Option<&str>,
-    force: bool,
-) {
-    match execute_task_by_id(ctx, task_id, arg, force) {
-        Ok(()) => {
-            app.status_line = format!("Completed '{task_id}' (dry_run={}).", ctx.dry_run);
-        }
-        Err(err) => {
-            app.status_line = format!("Task '{task_id}' failed: {err}");
+fn poll_worker(app: &mut TuiApp, ctx: &mut SuiteContext) {
+    let outcome = match app.worker_rx.as_ref() {
+        Some(rx) => match rx.try_recv() {
+            Ok(done) => Some(done),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                app.worker_rx = None;
+                app.mode = UiMode::Normal;
+                app.status_line = "Background task terminated unexpectedly.".into();
+                return;
+            }
+        },
+        None => None,
+    };
+
+    if let Some(done) = outcome {
+        app.worker_rx = None;
+        app.mode = UiMode::Normal;
+        ctx.config = done.updated_config;
+        ctx.reset_cancel();
+        let elapsed = format_elapsed(done.elapsed);
+        match done.result {
+            Ok(()) => {
+                ctx.logger.ok(format!(
+                    "Task '{}' ({}) finished in {elapsed}.",
+                    done.task_name, done.task_id
+                ));
+                app.status_line = format!(
+                    "OK: '{}' completed in {elapsed} (dry_run={}).",
+                    done.task_name, ctx.dry_run
+                );
+            }
+            Err(ServiceError::Cancelled(reason)) => {
+                ctx.logger.warn(format!(
+                    "Task '{}' cancelled after {elapsed}: {reason}",
+                    done.task_name
+                ));
+                app.status_line = format!("CANCELLED: '{}' after {elapsed}.", done.task_name);
+            }
+            Err(err) => {
+                ctx.logger.fail(format!(
+                    "Task '{}' failed after {elapsed}: {err}",
+                    done.task_name
+                ));
+                app.status_line = format!("FAIL: '{}' ({elapsed}): {err}", done.task_name);
+            }
         }
     }
 }
 
+fn dispatch_tui_task(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut TuiApp,
+    ctx: &mut SuiteContext,
+    task_id: &str,
+    task_name: &str,
+    arg: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    // Interactive terminal editor requires suspending raw mode & alternate screen
+    if task_id == "config.edit" && !ctx.dry_run {
+        let _ = disable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = terminal.show_cursor();
+
+        let started = Instant::now();
+        let res = execute_task_by_id(ctx, task_id, arg, force);
+
+        enable_raw_mode().map_err(|e| ServiceError::io("enable_raw_mode", e))?;
+        execute!(terminal.backend_mut(), EnterAlternateScreen)
+            .map_err(|e| ServiceError::io("EnterAlternateScreen", e))?;
+        terminal
+            .clear()
+            .map_err(|e| ServiceError::io("terminal.clear", e))?;
+
+        let elapsed = format_elapsed(started.elapsed());
+        match res {
+            Ok(()) => {
+                app.status_line = format!("OK: '{task_name}' completed in {elapsed}.");
+            }
+            Err(err) => {
+                app.status_line = format!("FAIL: '{task_name}' ({elapsed}): {err}");
+            }
+        }
+        return Ok(());
+    }
+
+    ctx.reset_cancel();
+    app.log_scroll_offset = 0;
+    ctx.logger.info(format!(
+        "=== Starting '{task_name}' ({task_id}) [dry_run={}] ===",
+        ctx.dry_run
+    ));
+
+    let (tx, rx) = mpsc::channel();
+    let mut worker_ctx = ctx.clone();
+    let id_owned = task_id.to_string();
+    let name_owned = task_name.to_string();
+    let arg_owned = arg.map(ToString::to_string);
+    let started_at = Instant::now();
+
+    thread::spawn(move || {
+        let result = execute_task_by_id(&mut worker_ctx, &id_owned, arg_owned.as_deref(), force);
+        let _ = tx.send(WorkerCompletion {
+            task_id: id_owned,
+            task_name: name_owned,
+            elapsed: started_at.elapsed(),
+            result,
+            updated_config: worker_ctx.config,
+        });
+    });
+
+    app.worker_rx = Some(rx);
+    app.mode = UiMode::Running {
+        task_id: task_id.to_string(),
+        task_name: task_name.to_string(),
+        started_at,
+        spinner_tick: 0,
+        cancel_requested: false,
+    };
+    Ok(())
+}
+
 fn draw_ui(frame: &mut Frame, app: &TuiApp, ctx: &SuiteContext) {
+    let cyan = Color::Indexed(CYAN_256);
+    let orange = Color::Indexed(ORANGE_256);
+    let red = Color::Indexed(RED_256);
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(10),
-            Constraint::Length(8),
+            Constraint::Length(10),
             Constraint::Length(2),
         ])
         .split(frame.area());
@@ -276,22 +494,42 @@ fn draw_ui(frame: &mut Frame, app: &TuiApp, ctx: &SuiteContext) {
         .map(|c| Line::from(Span::raw(c.label())))
         .collect();
     let mode_tag = if ctx.dry_run { "DRY-RUN" } else { "LIVE" };
-    let header_title = if app.filter.is_empty() {
-        format!(" 4ndr0service-rs [{mode_tag}] ")
+    let cfg_state = if ctx.paths.config_file.is_file() {
+        "cfg:OK"
     } else {
-        format!(" 4ndr0service-rs [{mode_tag}] Filter: {} ", app.filter)
+        "cfg:MISSING"
+    };
+    let run_tag = match &app.mode {
+        UiMode::Running {
+            spinner_tick,
+            started_at,
+            ..
+        } => {
+            let glyph = SPINNER_FRAMES[*spinner_tick % SPINNER_FRAMES.len()];
+            format!(" {glyph} BUSY {}", format_elapsed(started_at.elapsed()))
+        }
+        _ => String::new(),
+    };
+    let header_title = if app.filter.is_empty() {
+        format!(" Ψ 4ndr0service-rs [{mode_tag} | {cfg_state}]{run_tag} ")
+    } else {
+        format!(
+            " Ψ 4ndr0service-rs [{mode_tag} | {cfg_state}]{run_tag} Filter: {} ",
+            app.filter
+        )
     };
     let tabs = Tabs::new(titles)
         .select(app.category_idx)
-        .block(Block::default().borders(Borders::ALL).title(header_title))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(cyan))
+                .title(header_title),
+        )
+        .highlight_style(Style::default().fg(cyan).add_modifier(Modifier::BOLD));
     frame.render_widget(tabs, chunks[0]);
 
-    // Middle split: task list (left) + details (right)
+    // Middle split: task list (left) + details/config status (right)
     let mid = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -303,8 +541,8 @@ fn draw_ui(frame: &mut Frame, app: &TuiApp, ctx: &SuiteContext) {
         .map(|t| {
             let badge_color = match t.safety {
                 TaskSafety::ReadOnly => Color::Green,
-                TaskSafety::Mutating => Color::Yellow,
-                TaskSafety::Destructive => Color::Red,
+                TaskSafety::Mutating => orange,
+                TaskSafety::Destructive => red,
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -325,43 +563,109 @@ fn draw_ui(frame: &mut Frame, app: &TuiApp, ctx: &SuiteContext) {
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
+                .fg(cyan)
                 .add_modifier(Modifier::BOLD),
         );
     frame.render_stateful_widget(list, mid[0], &mut list_state);
 
+    let cfg_exists = if ctx.paths.config_file.is_file() {
+        "present"
+    } else {
+        "missing"
+    };
     let detail_text = visible
         .get(app.selected)
         .map(|t| {
             format!(
-                "ID: {}\nCategory: {}\nSafety: {}\nArg: {}\n\n{}",
+                "ID: {}\nCategory: {}\nSafety: {}\nArg: {}\n\n{}\n\nConfig: {} ({cfg_exists})\nEditor: {} | Python: {} | Node: {}\nLog: {}",
                 t.id,
                 t.category.label(),
                 t.safety.badge(),
                 t.requires_arg.unwrap_or("none"),
-                t.summary
+                t.summary,
+                ctx.paths.config_file.display(),
+                ctx.config.settings_editor,
+                ctx.config.python_version,
+                ctx.config.node_version,
+                ctx.paths.log_file.display(),
             )
         })
-        .unwrap_or_else(|| "No matching tasks.".to_string());
+        .unwrap_or_else(|| {
+            format!(
+                "No matching tasks.\n\nConfig: {} ({cfg_exists})\nLog: {}",
+                ctx.paths.config_file.display(),
+                ctx.paths.log_file.display()
+            )
+        });
     let details = Paragraph::new(detail_text)
-        .block(Block::default().borders(Borders::ALL).title(" Details "))
-        .wrap(Wrap { trim: true });
-    frame.render_widget(details, mid[1]);
-
-    // Live log viewport
-    let recent = ctx.logger.recent_lines();
-    let tail_start = recent.len().saturating_sub(6);
-    let log_body = recent[tail_start..].join("\n");
-    let log_box = Paragraph::new(log_body)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Live Log Viewport "),
+                .title(" Details & Config "),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(details, mid[1]);
+
+    // Live log viewport with color coding and scroll support
+    let recent = ctx.logger.recent_lines();
+    let total_lines = recent.len();
+    let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
+    let end_idx = total_lines.saturating_sub(app.log_scroll_offset);
+    let start_idx = end_idx.saturating_sub(viewport_rows.max(1));
+
+    let styled_lines: Vec<Line> = recent[start_idx..end_idx]
+        .iter()
+        .map(|line| {
+            let style = if line.contains("[FAIL]") || line.contains("[PSI]") {
+                Style::default().fg(red)
+            } else if line.contains("[WARN]") || line.contains("[ERR]") {
+                Style::default().fg(orange)
+            } else if line.contains("[OK]") {
+                Style::default().fg(Color::Green)
+            } else if line.contains("[OUT]") {
+                Style::default().fg(Color::Gray)
+            } else {
+                Style::default().fg(cyan)
+            };
+            Line::from(Span::styled(line.as_str(), style))
+        })
+        .collect();
+
+    let log_title = if app.log_scroll_offset == 0 {
+        format!(" Live Log Viewport ({total_lines} lines | LIVE) ")
+    } else {
+        format!(
+            " Live Log Viewport ({total_lines} lines | -{} scrolled) ",
+            app.log_scroll_offset
+        )
+    };
+    let log_border_color = if matches!(app.mode, UiMode::Running { .. }) {
+        cyan
+    } else {
+        Color::DarkGray
+    };
+    let log_box = Paragraph::new(styled_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(log_border_color))
+                .title(log_title),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(log_box, chunks[2]);
 
     // Footer status
-    let footer = Paragraph::new(app.status_line.as_str()).style(Style::default().fg(Color::Gray));
+    let footer_style = match &app.mode {
+        UiMode::Running {
+            cancel_requested: true,
+            ..
+        } => Style::default().fg(orange).add_modifier(Modifier::BOLD),
+        UiMode::Running { .. } => Style::default().fg(cyan).add_modifier(Modifier::BOLD),
+        _ if app.status_line.starts_with("FAIL:") => Style::default().fg(red),
+        _ if app.status_line.starts_with("OK:") => Style::default().fg(Color::Green),
+        _ => Style::default().fg(Color::Gray),
+    };
+    let footer = Paragraph::new(app.status_line.as_str()).style(footer_style);
     frame.render_widget(footer, chunks[3]);
 
     // Modals
@@ -376,7 +680,7 @@ fn draw_ui(frame: &mut Frame, app: &TuiApp, ctx: &SuiteContext) {
                 Block::default()
                     .borders(Borders::ALL)
                     .title(" Confirm Destructive Task ")
-                    .style(Style::default().fg(Color::Red)),
+                    .style(Style::default().fg(red)),
             )
             .wrap(Wrap { trim: true });
             frame.render_widget(modal, area);
@@ -388,13 +692,22 @@ fn draw_ui(frame: &mut Frame, app: &TuiApp, ctx: &SuiteContext) {
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
+                        .border_style(Style::default().fg(cyan))
                         .title(" Task Parameter "),
                 )
                 .wrap(Wrap { trim: true });
             frame.render_widget(modal, area);
         }
-        UiMode::Normal | UiMode::Search => {}
+        UiMode::Normal | UiMode::Search | UiMode::Running { .. } => {}
     }
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    let tenths = d.subsec_millis() / 100;
+    format!("{mins:02}:{secs:02}.{tenths}")
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
