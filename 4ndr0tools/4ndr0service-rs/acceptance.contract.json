@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "suite": "4ndr0service-rs",
-  "round": "phase1-round-3",
+  "round": "phase1-round-4",
   "criteria": [
     {
       "id": "cargo_fmt_check",
@@ -70,14 +70,14 @@
     },
     {
       "id": "cli_smoke_version_help_tasks",
-      "description": "Built 4ndr0service-rs binary passes --version (1.6.1), --help, and tasks --json with complete 26-task superset registry",
+      "description": "Built 4ndr0service-rs binary passes --version (1.6.2), --help, and tasks --json with complete 26-task superset registry",
       "mandatory": true,
       "gate": "integration",
       "owner": "engineer",
       "command": [
         "bash",
         "-c",
-        "set -euo pipefail; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.6.1'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
+        "set -euo pipefail; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; cargo build --manifest-path 4ndr0tools/4ndr0service-rs/Cargo.toml >/dev/null; \"$BIN\" --version | grep -q '4ndr0service-rs 1.6.2'; \"$BIN\" --help | grep -q -- '--report'; \"$BIN\" tasks --json | python3 -B -c 'import json,sys; d=json.load(sys.stdin); ids={x[\"id\"] for x in d}; req={\"svc.all\",\"svc.parallel\",\"svc.go\",\"svc.ruby\",\"svc.cargo\",\"svc.node\",\"svc.nvm\",\"svc.meson\",\"svc.python\",\"svc.electron\",\"svc.venv\",\"audit.full\",\"hive.sync\",\"hive.inject\",\"hive.eject\",\"hive.list\",\"hive.clean_ghosts\",\"cleanup.purge\",\"cleanup.prunesys\",\"plugin.scr_aliases\",\"systemd.install\",\"systemd.uninstall\",\"config.show\",\"config.init\",\"config.edit\",\"config.reset\"}; missing=req-ids; assert not missing, f\"missing: {missing}\"; print(f\"OK: {len(ids)} tasks registered\")'"
       ],
       "timeout_seconds": 300
     },
@@ -131,6 +131,23 @@
         "bash",
         "-c",
         "set -euo pipefail; TD=$(mktemp -d); trap 'rm -rf \"$TD\"' EXIT; BIN=4ndr0tools/4ndr0service-rs/target/debug/4ndr0service-rs; mkdir -p \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release\" \"$TD/scr/tools\" \"$TD/.cache/4ndr0service\"; printf '#!/bin/sh\\nexit 0\\n' > \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs\"; chmod +x \"$TD/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs\"; printf '#!/bin/sh\\nexit 0\\n' > \"$TD/scr/tools/my_custom_tool\"; chmod +x \"$TD/scr/tools/my_custom_tool\"; printf \"alias 4ndr0service-rs='%s/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs'\\n\" \"$TD\" > \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; HOME=\"$TD\" SCR_ROOT=\"$TD/scr\" XDG_CONFIG_HOME=\"$TD/.config\" XDG_DATA_HOME=\"$TD/.local/share\" XDG_STATE_HOME=\"$TD/.local/state\" XDG_CACHE_HOME=\"$TD/.cache\" XDG_BIN_HOME=\"$TD/.local/bin\" \"$BIN\" plugin scr-aliases >/dev/null; grep -q 'unalias 4ndr0service-rs 2>/dev/null || true' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; ! grep -q 'alias 4ndr0service-rs=' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; grep -q 'alias my_custom_tool=' \"$TD/.cache/4ndr0service/tool_aliases.zsh\"; echo 'OK: target/ exclusion & self-healing unalias verified'"
+      ],
+      "timeout_seconds": 120
+    },
+    {
+      "id": "auditd_idempotent_reload_and_fail_closed",
+      "description": "auditd rule provisioning is idempotent on Rule exists without emitting -D, verifies active kernel watches, and fails closed on genuine reload errors",
+      "mandatory": true,
+      "gate": "regression",
+      "owner": "engineer",
+      "command": [
+        "cargo",
+        "test",
+        "--manifest-path",
+        "4ndr0tools/4ndr0service-rs/Cargo.toml",
+        "-p",
+        "ndr0service-core",
+        "auditd_idempotent_detection_and_rule_exists_matching"
       ],
       "timeout_seconds": 120
     }
