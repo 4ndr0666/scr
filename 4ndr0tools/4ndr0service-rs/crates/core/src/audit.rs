@@ -6,6 +6,7 @@ use crate::context::SuiteContext;
 use crate::error::{Result, ServiceError};
 use crate::exec::{command_exists, install_sys_pkg, run_bounded};
 use crate::paths::{current_euid, ensure_dir};
+use crate::plugin::{audit_scr_alias_manifest, generate_scr_aliases};
 
 /// Structured outcome of a single audit check.
 #[derive(Debug, Clone)]
@@ -138,7 +139,7 @@ pub fn check_pacman_dupes(pacman_log: &Path) -> (bool, String) {
     }
 }
 
-/// Run the full environment audit & verification suite (mirrors `test/verify_environment.sh` + `test/final_audit.sh`):
+/// Run the full environment audit & verification suite:
 /// 1. Offensive hives check (+ provisioning in `fix_mode`)
 /// 2. `required_env` resolution check
 /// 3. `directory_vars` existence & writability check (+ `ensure_dir` & `chmod u+w` in `fix_mode`)
@@ -146,6 +147,7 @@ pub fn check_pacman_dupes(pacman_log: &Path) -> (bool, String) {
 /// 5. Systemd user bus & `env_maintenance.timer` active check (+ enable/start in `fix_mode`)
 /// 6. Auditd rules check (+ `provision_auditd_rules` in `fix_mode`)
 /// 7. Pacman duplicated database entry scan
+/// 8. SCR Zsh alias manifest integrity check (+ self-healing regeneration in `fix_mode`)
 pub fn run_full_audit(ctx: &SuiteContext) -> Result<AuditReport> {
     ctx.logger.info(format!(
         "=== Starting Environment Audit (fix_mode={}, report_mode={}, dry_run={}) ===",
@@ -357,6 +359,27 @@ pub fn run_full_audit(ctx: &SuiteContext) -> Result<AuditReport> {
         detail: pacman_detail,
     });
 
+    // 8. SCR Zsh alias manifest integrity (detects target/ build-dir or PATH-shadowing aliases)
+    let mut alias_issues = audit_scr_alias_manifest(ctx);
+    if !alias_issues.is_empty() && ctx.fix_mode && !ctx.dry_run {
+        let _ = generate_scr_aliases(ctx, true);
+        alias_issues = audit_scr_alias_manifest(ctx);
+    }
+    findings.push(AuditFinding {
+        category: "scr_aliases".into(),
+        item: "tool_aliases.zsh".into(),
+        passed: alias_issues.is_empty(),
+        detail: if alias_issues.is_empty() {
+            "No stale, build-dir, or PATH-shadowing aliases detected".into()
+        } else {
+            format!(
+                "{} issue(s): {}",
+                alias_issues.len(),
+                alias_issues.join("; ")
+            )
+        },
+    });
+
     for f in &findings {
         if f.passed {
             ctx.logger
@@ -400,5 +423,44 @@ mod tests {
 
         let report = run_full_audit(&ctx).expect("audit dry-run");
         assert!(!report.findings.is_empty());
+    }
+
+    #[test]
+    fn audit_detects_and_fixes_poisoned_target_alias_manifest() {
+        let td = tempdir().expect("tempdir");
+        let paths = SuitePaths::from_sandbox(td.path());
+        let mut ctx = SuiteContext::init(paths, true, false).expect("init");
+        fs::create_dir_all(&ctx.paths.scr_root).expect("mkdir scr");
+
+        let manifest = ctx.paths.alias_manifest();
+        fs::create_dir_all(manifest.parent().expect("parent")).expect("mkdir cache");
+        fs::write(
+            &manifest,
+            "alias 4ndr0service-rs='/tmp/scr/4ndr0tools/4ndr0service-rs/target/release/4ndr0service-rs'\n",
+        )
+        .expect("seed poisoned manifest");
+
+        // Report mode detects the defect
+        let report_before = run_full_audit(&ctx).expect("audit before");
+        let alias_finding = report_before
+            .findings
+            .iter()
+            .find(|f| f.category == "scr_aliases")
+            .expect("scr_aliases finding");
+        assert!(!alias_finding.passed);
+
+        // Fix mode heals tool_aliases.zsh automatically
+        ctx.fix_mode = true;
+        let report_after = run_full_audit(&ctx).expect("audit after");
+        let alias_finding_after = report_after
+            .findings
+            .iter()
+            .find(|f| f.category == "scr_aliases")
+            .expect("scr_aliases finding after");
+        assert!(alias_finding_after.passed);
+
+        let healed = fs::read_to_string(&manifest).expect("read healed manifest");
+        assert!(healed.contains("unalias 4ndr0service-rs 2>/dev/null || true"));
+        assert!(!healed.contains("alias 4ndr0service-rs="));
     }
 }

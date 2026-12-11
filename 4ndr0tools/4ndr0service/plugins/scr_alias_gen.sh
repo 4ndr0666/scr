@@ -141,7 +141,7 @@ plugin_scr_alias_gen() {
 
         echo "alias ${tool_name}=\"${tool_path}\"" >> "$tmp_file"
         ((count++))
-    done < <(find "$scr_root" -type f -executable -not -path '*/.git/*' 2>/dev/null | sort)
+    done < <(find "$scr_root" \( -type d \( -name '.git' -o -name 'target' -o -name 'node_modules' -o -name 'dist' -o -name 'build' -o -name '__pycache__' -o -name 'venv' -o -name '.venv' -o -name 'vendor' -o -name 'pkg' -o -name 'out' -o -name 'coverage' -o -name 'tmp' \) -prune \) -o \( -type f -executable -print \) 2>/dev/null | sort)
 
     if [[ $count -gt 0 ]]; then
         mv "$tmp_file" "$alias_file"
