@@ -3,8 +3,8 @@
 set -euo pipefail
 #================= // UFW.SH //
 # VPN backend: MegaVPN (WireGuard, driven via NetworkManager `nmcli`),
-# DNS backend: resolvconf (openresolv) with a systemd-resolved fallback path
-# retained for hosts that have not migrated.
+# DNS backend: NetworkManager / resolvconf (openresolv) with systemd-resolved
+# and static resolv.conf fallbacks.
 # Hardening includes CVE-2026-98432 mitigation (MPTCP disablement, TCP SYN/RCU
 # handshake surface reduction, active MPTCP socket auditing, and dmesg/journal
 # crash inspection for ip_options_build / tcp_v4_syn_recv_sock).
@@ -29,8 +29,10 @@ else
 fi
 
 # --- Global Variables and Constants ---
-declare -i SILENT=0 DRY_RUN=0 VPN_FLAG=0 JD_FLAG=0 BACKUP_FLAG=0 STATUS_FLAG=0 RESOLV_BACKUP_CREATED=0 DISCONNECT_FLAG=0
-declare -i SWAPPINESS_VAL=60
+readonly DEFAULT_SWAPPINESS=60
+
+declare -i SILENT=0 DRY_RUN=0 VPN_FLAG=0 JD_FLAG=0 BACKUP_FLAG=0 STATUS_FLAG=0 RESOLV_BACKUP_CREATED=0 DISCONNECT_FLAG=0 HARDEN_PROFILES_FLAG=0
+declare -i SWAPPINESS_VAL="$DEFAULT_SWAPPINESS"
 declare -i SWAPPINESS_EXPLICIT=0 # 1 only if --swappiness was actually passed; see configure_sysctl
 declare -i UFW_SUPPORTS_COMMENT=1
 declare -i CLEANUP_RAN=0
@@ -38,7 +40,7 @@ declare -i LOG_INITIALIZED=0
 
 # Separate declaration and assignment for Shellcheck SC2155 compliance.
 SCRIPT_NAME=""
-SCRIPT_NAME="$(basename "$0")"
+SCRIPT_NAME="$(basename -- "${BASH_SOURCE[0]:-$0}")"
 readonly SCRIPT_NAME
 
 # Resolve the invoking user's home directory so logs land in the operator's
@@ -53,20 +55,24 @@ if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && command -v getent >/
 fi
 readonly INVOKING_HOME
 
-readonly DEFAULT_SWAPPINESS=60
-readonly LOG_DIR="${XDG_DATA_HOME:-$INVOKING_HOME/.local/share}/logs"
-readonly LOG_FILE="$LOG_DIR/ufw.log"
-readonly SYSCTL_UFW_FILE="/etc/sysctl.d/99-zz-ufw-hardening.conf"
-readonly BACKUP_DIR="/etc/ufw/backups"
-readonly UFW_DEFAULTS_FILE="/etc/default/ufw"
-readonly SSH_PORT="22"
-readonly RESOLV_FILE="/etc/resolv.conf"
-readonly RESOLV_BACKUP="/etc/resolv.conf.ufw-orig"
+# Paths (overridable via environment variables for isolated testing)
+LOG_DIR="${UFW_LOG_DIR:-${XDG_DATA_HOME:-$INVOKING_HOME/.local/share}/logs}"
+LOG_FILE="${UFW_LOG_FILE:-$LOG_DIR/ufw.log}"
+SYSCTL_UFW_FILE="${UFW_SYSCTL_FILE:-/etc/sysctl.d/99-zz-ufw-hardening.conf}"
+BACKUP_DIR="${UFW_BACKUP_DIR:-/etc/ufw/backups}"
+UFW_DEFAULTS_FILE="${UFW_DEFAULTS_PATH:-/etc/default/ufw}"
+SSH_PORT="${UFW_SSH_PORT:-22}"
+RESOLV_FILE="${UFW_RESOLV_FILE:-/etc/resolv.conf}"
+RESOLV_BACKUP="${UFW_RESOLV_BACKUP:-/etc/resolv.conf.ufw-orig}"
+NM_CONN_DIR="${UFW_NM_CONN_DIR:-/etc/NetworkManager/system-connections}"
+PROC_NET_DIR="${UFW_PROC_NET_DIR:-/proc/sys/net}"
 
 declare -a VPN_DNS_SERVERS=()
 declare -g PRIMARY_IF=""
-declare -g VPN_IFACES="" # Space-separated string of VPN interfaces
+declare -g VPN_IFACES="" # Space-separated string of active VPN interfaces
 declare -g WG_PROFILE="" # NetworkManager WireGuard connection NAME (MegaVPN profile)
+declare -g SYNC_PROFILES_DIR="" # Optional directory of .conf files to import/harden
+declare -g SYSCTL_TMP_FILE="" # Tracked temp file for unconditional trap cleanup
 
 # --- Core Functions ---
 
@@ -83,13 +89,12 @@ init_logging() {
 	LOG_INITIALIZED=1
 }
 
-# Comprehensive cleanup trap to restore DNS on abnormal exit/error.
+# Comprehensive cleanup trap to remove temp files and safely handle DNS on abnormal exit.
 # Reentrancy-guarded: a second signal arriving while cleanup is already
-# running (e.g. a second Ctrl-C) must not re-enter this function and risk a
-# half-completed restore_resolv_conf or duplicate log writes.
-# NOTE: Only restores resolv.conf automatically when exiting with a non-zero
-# status during a setup run; on a normal (status 0) --vpn exit, the backup at
-# /etc/resolv.conf.ufw-orig must remain intact for a later --disconnect run.
+# running (e.g. a second Ctrl-C) must not re-enter this function.
+# NOTE: On a normal (status 0) --vpn exit, /etc/resolv.conf.ufw-orig remains
+# intact for a later --disconnect run. On abnormal exit during --vpn, only
+# restore resolv.conf if no WireGuard tunnel is actively up (avoiding DNS leak).
 cleanup() {
 	local status=$?
 	if [[ "$CLEANUP_RAN" -eq 1 ]]; then
@@ -98,9 +103,23 @@ cleanup() {
 	CLEANUP_RAN=1
 	trap - EXIT ERR INT TERM HUP
 
-	if [[ "$status" -ne 0 && "$RESOLV_BACKUP_CREATED" -eq 1 && "$DISCONNECT_FLAG" -eq 0 ]]; then
-		restore_resolv_conf || true
+	if [[ -n "${SYSCTL_TMP_FILE:-}" && -f "$SYSCTL_TMP_FILE" ]]; then
+		rm -f "$SYSCTL_TMP_FILE" 2>/dev/null || true
+		SYSCTL_TMP_FILE=""
 	fi
+
+	if [[ "$status" -ne 0 && "$RESOLV_BACKUP_CREATED" -eq 1 && "$DISCONNECT_FLAG" -eq 0 ]]; then
+		local active_wg=""
+		if command -v ip >/dev/null 2>&1; then
+			active_wg=$(ip -o link show type wireguard up 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 || true)
+		fi
+		if [[ -z "$active_wg" ]]; then
+			restore_resolv_conf || true
+		else
+			log WARN "Abnormal exit while WireGuard tunnel ($active_wg) is active; preserving VPN DNS lock to avoid DNS leak."
+		fi
+	fi
+
 	if [[ "$LOG_INITIALIZED" -eq 1 ]]; then
 		if [[ "$status" -ne 0 ]]; then
 			log ERROR "Exited abnormally (status $status)"
@@ -110,7 +129,6 @@ cleanup() {
 	fi
 	exit "$status"
 }
-trap cleanup EXIT ERR INT TERM HUP
 
 # Centralized logging function.
 log() {
@@ -132,6 +150,36 @@ log() {
 		*) printf '%s [%s] : %s%b\n' "$ts" "$lv" "$msg" "$RESET" ;;
 		esac
 	fi
+}
+
+# Validate an IPv4 address (4 decimal octets, each 0-255).
+is_valid_ipv4() {
+	local ip="$1"
+	if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		return 1
+	fi
+	local -a octets
+	IFS='.' read -r -a octets <<<"$ip"
+	local o
+	for o in "${octets[@]}"; do
+		if ((10#$o < 0 || 10#$o > 255)); then
+			return 1
+		fi
+	done
+	return 0
+}
+
+# Validate an IPv6 address (syntactic check for hex groups and colons).
+is_valid_ipv6() {
+	local ip="$1"
+	[[ "$ip" == *:* ]] || return 1
+	[[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+	# Reject more than one '::' compression sequence
+	local tmp="${ip#*::}"
+	if [[ "$tmp" != "$ip" && "$tmp" == *::* ]]; then
+		return 1
+	fi
+	return 0
 }
 
 # Wrapper to execute commands, respecting --dry-run and --silent flags.
@@ -167,10 +215,11 @@ run_status_cmd() {
 	if [[ "$DRY_RUN" -eq 0 ]]; then
 		local out
 		out=$("$@" 2>&1 || true)
-		if [[ "$SILENT" -eq 1 ]]; then
+		if [[ "$LOG_INITIALIZED" -eq 1 && -w "$LOG_FILE" ]]; then
 			printf '%s\n' "$out" >>"$LOG_FILE"
-		else
-			echo "$out" | tee -a "$LOG_FILE"
+		fi
+		if [[ "$SILENT" -eq 0 ]]; then
+			printf '%s\n' "$out"
 		fi
 	else
 		log NOTE "Dry-run: Would execute status command: ${cmd_str# }"
@@ -184,30 +233,35 @@ usage() {
 	echo "Usage: $SCRIPT_NAME [options]"
 	echo ""
 	echo "Options:"
-	echo "  --vpn             : Connect MegaVPN (WireGuard via NetworkManager) and apply VPN+DNS+UFW rules (kill switch)."
-	echo "  --profile NAME    : NetworkManager WireGuard connection NAME to use with --vpn."
-	echo "                      Optional if exactly one WireGuard profile is imported, or if fzf"
-	echo "                      is available and stdin is a TTY for interactive selection."
-	echo "  --disconnect      : Disconnect VPN, restore DNS, and reset UFW to defaults."
-	echo "  --jdownloader     : Configure JDownloader2-specific firewall rules."
-	echo "  --backup          : Create backups before modifying config files."
-	echo "  --silent          : Suppress console output (logs only)."
-	echo "  --dry-run         : Simulate actions without making changes."
-	echo "  --status          : Display current firewall/VPN/MPTCP status only."
-	echo "  --swappiness N    : Explicitly set vm.swappiness to N (0-200). Opt-in only -- if"
-	echo "                      omitted, ufw.sh does not touch vm.swappiness at all, leaving"
-	echo "                      it to whichever other sysctl.d file owns it (e.g. a zram config)."
-	echo "  --help, -h        : Show this help message."
+	echo "  --vpn                 : Connect MegaVPN (WireGuard via NetworkManager) and apply VPN+DNS+UFW kill switch."
+	echo "  --profile NAME        : NetworkManager WireGuard connection NAME to use with --vpn."
+	echo "                          Optional if exactly one WireGuard profile is imported, or if fzf"
+	echo "                          is available and stdin is a TTY for interactive selection."
+	echo "  --disconnect          : Disconnect VPN, restore DNS, and reset UFW to defaults."
+	echo "  --harden-profiles     : Idempotently harden all NetworkManager WireGuard profiles"
+	echo "                          (autoconnect=no, dns-priority=-42, dns-search=~, keepalive=25, chmod 600)."
+	echo "  --sync-profiles DIR   : Import missing *.conf WireGuard profiles from DIR into NetworkManager,"
+	echo "                          then apply --harden-profiles to all WireGuard profiles."
+	echo "  --jdownloader         : Configure JDownloader2-specific firewall rules."
+	echo "  --backup              : Create backups before modifying config files."
+	echo "  --silent              : Suppress console output (logs only)."
+	echo "  --dry-run             : Simulate actions without making changes."
+	echo "  --status              : Display current firewall/VPN/MPTCP status only."
+	echo "  --swappiness N        : Explicitly set vm.swappiness to N (0-200). Opt-in only -- if"
+	echo "                          omitted, ufw.sh does not touch vm.swappiness at all, leaving"
+	echo "                          it to whichever other sysctl.d file owns it (e.g. a zram config)."
+	echo "  --help, -h            : Show this help message."
 	echo ""
 	echo "Examples:"
-	echo "  sudo $SCRIPT_NAME --vpn --profile megavpn-us --backup"
-	echo "  sudo $SCRIPT_NAME --vpn --backup    # auto-select if only one WireGuard profile exists"
+	echo "  sudo $SCRIPT_NAME --harden-profiles"
+	echo "  sudo $SCRIPT_NAME --vpn --profile denver2 --backup"
+	echo "  sudo $SCRIPT_NAME --vpn --backup    # auto-select or fzf if multiple WireGuard profiles exist"
 	echo "  sudo $SCRIPT_NAME --disconnect"
 	echo "  sudo $SCRIPT_NAME --status"
 	exit "$exit_status"
 }
 
-# Parse command-line arguments.
+# Parse command-line arguments and validate mutually exclusive options.
 parse_args() {
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
@@ -223,8 +277,36 @@ parse_args() {
 				usage 1
 			fi
 			;;
+		--profile=*)
+			WG_PROFILE="${1#*=}"
+			if [[ -z "$WG_PROFILE" ]]; then
+				log ERROR "Missing value for --profile"
+				usage 1
+			fi
+			;;
 		--disconnect)
 			DISCONNECT_FLAG=1
+			;;
+		--harden-profiles)
+			HARDEN_PROFILES_FLAG=1
+			;;
+		--sync-profiles)
+			if [[ -n "${2:-}" && "${2:0:1}" != "-" ]]; then
+				HARDEN_PROFILES_FLAG=1
+				SYNC_PROFILES_DIR="${2}"
+				shift
+			else
+				log ERROR "Missing directory value for --sync-profiles"
+				usage 1
+			fi
+			;;
+		--sync-profiles=*)
+			HARDEN_PROFILES_FLAG=1
+			SYNC_PROFILES_DIR="${1#*=}"
+			if [[ -z "$SYNC_PROFILES_DIR" ]]; then
+				log ERROR "Missing directory value for --sync-profiles"
+				usage 1
+			fi
 			;;
 		--jdownloader)
 			JD_FLAG=1
@@ -242,12 +324,22 @@ parse_args() {
 			STATUS_FLAG=1
 			;;
 		--swappiness)
-			if [[ -n "${2:-}" && "${2}" =~ ^[0-9]+$ ]] && ((${2} >= 0 && ${2} <= 200)); then
-				SWAPPINESS_VAL="${2}"
+			if [[ -n "${2:-}" && "${2}" =~ ^[0-9]+$ ]] && ((10#${2} >= 0 && 10#${2} <= 200)); then
+				SWAPPINESS_VAL="$((10#${2}))"
 				SWAPPINESS_EXPLICIT=1
 				shift
 			else
 				log ERROR "Invalid or missing value for --swappiness (expected integer 0-200): ${2:-}"
+				usage 1
+			fi
+			;;
+		--swappiness=*)
+			local val="${1#*=}"
+			if [[ -n "$val" && "$val" =~ ^[0-9]+$ ]] && ((10#$val >= 0 && 10#$val <= 200)); then
+				SWAPPINESS_VAL="$((10#$val))"
+				SWAPPINESS_EXPLICIT=1
+			else
+				log ERROR "Invalid or missing value for --swappiness (expected integer 0-200): $val"
 				usage 1
 			fi
 			;;
@@ -259,6 +351,17 @@ parse_args() {
 		esac
 		shift
 	done
+
+	# Validate mutually exclusive primary action modes.
+	local mode_count=$((VPN_FLAG + DISCONNECT_FLAG + STATUS_FLAG + HARDEN_PROFILES_FLAG))
+	if ((mode_count > 1)); then
+		log ERROR "Conflicting modes specified: --vpn, --disconnect, --status, and --harden-profiles/--sync-profiles are mutually exclusive."
+		usage 1
+	fi
+	if [[ -n "$WG_PROFILE" && "$VPN_FLAG" -eq 0 ]]; then
+		log ERROR "--profile requires --vpn."
+		usage 1
+	fi
 }
 
 # --- System & Dependency Checks ---
@@ -279,9 +382,15 @@ check_root() {
 # Check for required and optional command-line tools.
 check_dependencies() {
 	log INFO "Checking dependencies"
-	local -a req=('ufw' 'ss' 'awk' 'grep' 'sed' 'systemctl' 'ip' 'sysctl' 'timeout' 'tee' 'date' 'printf' 'basename' 'dirname' 'mkdir' 'touch' 'chmod' 'cat' 'mv' 'cp' 'rm')
-	local -a opt=('lsattr' 'chattr' 'nmcli' 'wg' 'resolvconf' 'resolvectl' 'fzf')
+	local -a req=('ufw' 'ss' 'awk' 'grep' 'sed' 'ip' 'sysctl' 'timeout' 'date' 'printf' 'basename' 'dirname' 'mkdir' 'touch' 'chmod' 'cat' 'mv' 'cp' 'rm' 'ln' 'head' 'tail' 'wc' 'tr' 'sort' 'cut' 'xargs' 'mktemp' 'readlink' 'uname')
+	local -a opt=('lsattr' 'chattr' 'nmcli' 'wg' 'resolvconf' 'resolvectl' 'fzf' 'systemctl' 'journalctl')
 	local -a miss=()
+
+	if ((VPN_FLAG || DISCONNECT_FLAG || HARDEN_PROFILES_FLAG)); then
+		req+=('nmcli')
+	fi
+
+	local c o
 	for c in "${req[@]}"; do
 		command -v "$c" >/dev/null 2>&1 || miss+=("$c")
 	done
@@ -390,23 +499,24 @@ detect_primary_interface() {
 	return 0
 }
 
-# Detect active MegaVPN (WireGuard) interfaces.
-# Primary path: modern iproute2 supports `ip link show type wireguard`, which
-# identifies WireGuard devices regardless of what NetworkManager or wg-quick
-# named them.
-# Fallback path: older iproute2 without wireguard-type filtering resolves the
-# device bound to the active WG_PROFILE connection via nmcli instead.
+# Detect active (UP) MegaVPN (WireGuard) interfaces.
+# Primary path: `ip -o link show type wireguard up` ignores down/stale links.
+# Fallback path: query active WireGuard device from NetworkManager via nmcli.
 detect_vpn_interfaces() {
 	log INFO "Detecting VPN interfaces (WireGuard)"
 	local detected_ifaces_str
-	detected_ifaces_str=$(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | xargs || true)
+	detected_ifaces_str=$(ip -o link show type wireguard up 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | xargs || true)
+	if [[ -z "$detected_ifaces_str" ]]; then
+		# Older iproute2 fallback without `up` combined with `type wireguard`
+		detected_ifaces_str=$(ip -o link show type wireguard 2>/dev/null | awk -F': ' '/UP/ {print $2}' | cut -d'@' -f1 | xargs || true)
+	fi
 	if [[ -z "$detected_ifaces_str" && -n "$WG_PROFILE" ]] && command -v nmcli >/dev/null 2>&1; then
-		log INFO "No devices matched 'ip link show type wireguard'; falling back to nmcli device lookup for profile $WG_PROFILE."
-		detected_ifaces_str=$(nmcli -t -f GENERAL.DEVICES connection show "$WG_PROFILE" 2>/dev/null | awk -F: 'NF>1 {print $2}' | xargs || true)
+		log INFO "No UP devices matched 'ip link show type wireguard'; falling back to nmcli device lookup for profile $WG_PROFILE."
+		detected_ifaces_str=$(nmcli -t -f GENERAL.DEVICES connection show "$WG_PROFILE" 2>/dev/null | awk -F: 'NF>1 && $2!="" {print $2}' | xargs || true)
 	fi
 	if [[ -z "$detected_ifaces_str" ]]; then
 		VPN_IFACES=""
-		log INFO "No VPN interfaces detected."
+		log INFO "No active VPN interfaces detected."
 		return 1
 	fi
 	VPN_IFACES="$detected_ifaces_str"
@@ -415,25 +525,18 @@ detect_vpn_interfaces() {
 }
 
 # Compute the network address for a given IPv4 CIDR string, e.g. "192.168.1.42/24" -> "192.168.1.0/24".
-# Pure-bash implementation: avoids a hard dependency on the external `ipcalc` tool,
-# which is not part of a default Arch Linux install and has incompatible AUR variants.
+# Pure-bash implementation: avoids a hard dependency on external `ipcalc`.
 cidr_to_network() {
 	local cidr="$1"
 	local ip="${cidr%/*}"
 	local prefix="${cidr#*/}"
-	if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "$prefix" =~ ^[0-9]+$ ]] || ((prefix < 0 || prefix > 32)); then
+	if [[ "$cidr" != */* ]] || ! is_valid_ipv4 "$ip" || [[ ! "$prefix" =~ ^[0-9]+$ ]] || ((10#$prefix < 0 || 10#$prefix > 32)); then
 		log WARN "cidr_to_network: invalid CIDR input '$cidr'"
 		return 1
 	fi
+	prefix=$((10#$prefix))
 	local -a octets
 	IFS='.' read -r -a octets <<<"$ip"
-	local o
-	for o in "${octets[@]}"; do
-		if ((10#$o < 0 || 10#$o > 255)); then
-			log WARN "cidr_to_network: invalid octet '$o' in '$cidr'"
-			return 1
-		fi
-	done
 	local ip_int=$(((10#${octets[0]} << 24) | (10#${octets[1]} << 16) | (10#${octets[2]} << 8) | 10#${octets[3]}))
 	local mask_int=0
 	if ((prefix > 0)); then
@@ -446,46 +549,47 @@ cidr_to_network() {
 	return 0
 }
 
-# Parse nameservers that traffic should actually be allowed to reach.
+# Parse nameservers (both IPv4 and IPv6) that traffic should be allowed to reach.
 #
-# Prefers `resolvconf -l <iface>*` (when present and resolv.conf is
-# resolvconf-managed) to recover the real per-interface upstream servers for
-# the WireGuard interface specifically. A systemd-resolved branch is retained
-# for hosts that have not migrated off it, and a literal resolv.conf parse is
-# the final fallback for systems running neither.
+# 1. Primary authoritative source: NetworkManager active WireGuard connection
+#    (`IP4.DNS`, `ipv4.dns`, `IP6.DNS`, `ipv6.dns`), e.g. 10.0.0.1 and fc00::1.
+# 2. Fallback: `resolvconf -l <iface>*` when resolvconf manages /etc/resolv.conf.
+# 3. Fallback: `resolvectl dns <iface>` when systemd-resolved manages it.
+# 4. Final fallback: literal parse of /etc/resolv.conf.
 parse_dns_servers() {
 	log INFO "Parsing DNS servers for VPN allowlist"
 	VPN_DNS_SERVERS=()
 
-	# 1. Primary authoritative source for NetworkManager WireGuard profiles:
-	#    Query nmcli directly for the active WireGuard connection's configured IPv4 DNS
-	#    (e.g. 10.0.0.1 on MegaVPN profiles) before falling back to resolvconf/resolv.conf,
-	#    because NetworkManager may not overwrite /etc/resolv.conf when a manual backup or
-	#    static resolv.conf exists!
 	if command -v nmcli >/dev/null 2>&1; then
 		local nm_target="$WG_PROFILE"
+		if [[ -z "$nm_target" ]]; then
+			nm_target=$(nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | awk -F: '$2=="wireguard" {print $1; exit}' || true)
+		fi
 		if [[ -z "$nm_target" && -n "$VPN_IFACES" ]]; then
 			nm_target="${VPN_IFACES%% *}"
 		fi
 		if [[ -n "$nm_target" ]]; then
+			local ip
 			while IFS= read -r ip; do
-				[[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && VPN_DNS_SERVERS+=("$ip")
-			done < <(nmcli -g IP4.DNS,ipv4.dns connection show "$nm_target" 2>/dev/null | tr ' |,' '\n' | awk 'NF' | sort -u || true)
+				[[ -z "$ip" ]] && continue
+				if is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip"; then
+					VPN_DNS_SERVERS+=("$ip")
+				fi
+			done < <(nmcli -g IP4.DNS,ipv4.dns,IP6.DNS,ipv6.dns connection show "$nm_target" 2>/dev/null | sed 's/\\:/:/g' | tr ' |,' '\n' | awk 'NF' | sort -u || true)
 		fi
 		if [[ ${#VPN_DNS_SERVERS[@]} -gt 0 ]]; then
 			log OK "Parsed VPN DNS server(s) from NetworkManager profile '$nm_target': ${VPN_DNS_SERVERS[*]}"
-			# Ensure /etc/resolv.conf points to the VPN DNS while the kill switch is active
+			# Ensure static /etc/resolv.conf points strictly to VPN DNS while kill switch is active.
 			if [[ "$DRY_RUN" -eq 0 && ! -L "$RESOLV_FILE" ]]; then
 				remove_immutable "$RESOLV_FILE"
 				{
-					printf '# Generated by %s (VPN DNS lock for %s)
-' "$SCRIPT_NAME" "$nm_target"
+					printf '# Generated by %s (VPN DNS lock for %s)\n' "$SCRIPT_NAME" "$nm_target"
 					local d_ip
 					for d_ip in "${VPN_DNS_SERVERS[@]}"; do
-						printf 'nameserver %s
-' "$d_ip"
+						printf 'nameserver %s\n' "$d_ip"
 					done
 				} >"$RESOLV_FILE" 2>/dev/null || log WARN "Could not write VPN DNS to $RESOLV_FILE"
+				chmod 644 "$RESOLV_FILE" 2>/dev/null || true
 			fi
 			return 0
 		fi
@@ -510,16 +614,18 @@ parse_dns_servers() {
 		log INFO "$RESOLV_FILE is resolvconf-managed; querying per-interface records for the VPN interface(s)."
 		local iface_list="$VPN_IFACES"
 		if [[ -n "$iface_list" ]]; then
-			local iface
+			local iface ip
 			for iface in $iface_list; do
 				while IFS= read -r ip; do
-					[[ -n "$ip" ]] && VPN_DNS_SERVERS+=("$ip")
-				done < <(resolvconf -l "${iface}*" 2>/dev/null | awk '/^nameserver/ {print $2}')
+					if is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip"; then
+						VPN_DNS_SERVERS+=("$ip")
+					fi
+				done < <(resolvconf -l "${iface}*" 2>/dev/null | awk '/^nameserver/ {print $2}' | sort -u || true)
 			done
 		fi
 		if [[ ${#VPN_DNS_SERVERS[@]} -eq 0 ]]; then
 			log INFO "No interface-scoped resolvconf record matched '$iface_list'; querying all resolvconf records as a broader fallback."
-			mapfile -t VPN_DNS_SERVERS < <(resolvconf -l 2>/dev/null | awk '/^nameserver/ {print $2}' | sort -u)
+			mapfile -t VPN_DNS_SERVERS < <(resolvconf -l 2>/dev/null | awk '/^nameserver/ {print $2}' | sort -u || true)
 		fi
 		if [[ ${#VPN_DNS_SERVERS[@]} -eq 0 ]]; then
 			log WARN "resolvconf returned no nameservers; falling back to $RESOLV_FILE."
@@ -528,18 +634,25 @@ parse_dns_servers() {
 			return 0
 		fi
 	elif [[ "$managed_by" == "resolvconf" ]]; then
-		log WARN "$RESOLV_FILE appears resolvconf-managed but the 'resolvconf' binary is unavailable; per-interface DNS cannot be confirmed. Falling back to a literal parse of $RESOLV_FILE."
+		log WARN "$RESOLV_FILE appears resolvconf-managed but the 'resolvconf' binary is unavailable; falling back to a literal parse of $RESOLV_FILE."
 	elif [[ "$managed_by" == "systemd-resolved" ]] && command -v resolvectl >/dev/null 2>&1; then
 		log INFO "$RESOLV_FILE points at the systemd-resolved stub; querying resolvectl for real upstream DNS."
 		local iface_list="$VPN_IFACES"
+		local ip
 		if [[ -z "$iface_list" ]]; then
-			mapfile -t VPN_DNS_SERVERS < <(resolvectl dns 2>/dev/null | awk -F': ' 'NF>1 {print $2}' | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u)
+			while IFS= read -r ip; do
+				if is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip"; then
+					VPN_DNS_SERVERS+=("$ip")
+				fi
+			done < <(resolvectl dns 2>/dev/null | awk -F': ' 'NF>1 {print $2}' | tr ' ' '\n' | sort -u || true)
 		else
 			local iface
 			for iface in $iface_list; do
 				while IFS= read -r ip; do
-					[[ -n "$ip" ]] && VPN_DNS_SERVERS+=("$ip")
-				done < <(resolvectl dns "$iface" 2>/dev/null | awk -F': ' 'NF>1 {print $2}' | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+					if is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip"; then
+						VPN_DNS_SERVERS+=("$ip")
+					fi
+				done < <(resolvectl dns "$iface" 2>/dev/null | awk -F': ' 'NF>1 {print $2}' | tr ' ' '\n' | sort -u || true)
 			done
 		fi
 		if [[ ${#VPN_DNS_SERVERS[@]} -eq 0 ]]; then
@@ -551,7 +664,7 @@ parse_dns_servers() {
 	fi
 
 	if [[ -f "$RESOLV_FILE" ]]; then
-		mapfile -t VPN_DNS_SERVERS < <(grep -E "^nameserver[[:space:]]" "$RESOLV_FILE" | awk '{print $2}' || true)
+		mapfile -t VPN_DNS_SERVERS < <(grep -E "^nameserver[[:space:]]" "$RESOLV_FILE" | awk '{print $2}' | sort -u || true)
 		if [[ ${#VPN_DNS_SERVERS[@]} -eq 0 ]]; then
 			log WARN "No nameservers found in $RESOLV_FILE"
 			return 1
@@ -681,7 +794,149 @@ restore_resolv_conf() {
 	fi
 }
 
-# --- VPN Management ---
+# Temporarily restore resolv.conf from backup WITHOUT deleting RESOLV_BACKUP.
+# Used when switching or reconnecting WireGuard profiles while a previous VPN
+# DNS lock (e.g. 10.0.0.1) is in /etc/resolv.conf, so NetworkManager can resolve
+# the new peer hostname (e.g. vpnuk25029.vpn.mega.nz) after tearing down the old tunnel.
+restore_resolv_conf_temp() {
+	if [[ ! -f "$RESOLV_BACKUP" && ! -L "$RESOLV_BACKUP" ]]; then
+		return 0
+	fi
+	if [[ "$DRY_RUN" -eq 1 ]]; then
+		log NOTE "Dry-run: Would temporarily restore $RESOLV_FILE from $RESOLV_BACKUP for endpoint DNS resolution"
+		return 0
+	fi
+	log INFO "Temporarily restoring $RESOLV_FILE from $RESOLV_BACKUP for WireGuard endpoint DNS resolution"
+	remove_immutable "$RESOLV_FILE"
+	local first_line=""
+	first_line=$(head -n 1 "$RESOLV_BACKUP" 2>/dev/null || true)
+	if [[ "$first_line" == SYMLINK:* ]]; then
+		local link_target="${first_line#SYMLINK:}"
+		ln -sf "$link_target" "$RESOLV_FILE" 2>/dev/null || log WARN "Failed to temporarily restore $RESOLV_FILE symlink"
+	else
+		cp "$RESOLV_BACKUP" "$RESOLV_FILE" 2>/dev/null || log WARN "Failed to temporarily restore $RESOLV_FILE"
+	fi
+	return 0
+}
+
+# --- VPN Profile Management & Hardening ---
+
+# Extract peer endpoint(s) (host:port or ip:port) from a NetworkManager WireGuard
+# profile file when `wg show` is unavailable or before the tunnel is up.
+resolve_profile_endpoint() {
+	local profile="$1"
+	local conn_file="$NM_CONN_DIR/${profile}.nmconnection"
+	if [[ -r "$conn_file" ]]; then
+		awk -F= '/^endpoint=/ {print $2}' "$conn_file" 2>/dev/null || true
+		return 0
+	fi
+	if command -v nmcli >/dev/null 2>&1; then
+		nmcli connection show "$profile" 2>/dev/null | awk '/endpoint/ {print $NF}' || true
+	fi
+}
+
+# Idempotently harden all NetworkManager WireGuard profiles (and optionally
+# import any missing *.conf files from SYNC_PROFILES_DIR first).
+# Enforces:
+#   - connection.autoconnect no  (prevents multi-tunnel boot collisions)
+#   - ipv4.dns-priority -42      (VPN DNS strictly overrides LAN DHCP DNS)
+#   - ipv6.dns-priority -42      (VPN IPv6 DNS strictly overrides LAN DNS)
+#   - ipv4.dns-search "~"        (routing-only default domain)
+#   - ipv6.dns-search "~"        (routing-only default domain)
+#   - persistent-keepalive=25    (keeps NAT & UFW conntrack state alive)
+#   - chmod 600 on *.nmconnection
+harden_wg_profiles() {
+	log CAT "Hardening NetworkManager WireGuard profiles"
+	if ! command -v nmcli >/dev/null 2>&1; then
+		log ERROR "nmcli not found; cannot harden WireGuard profiles."
+		return 1
+	fi
+
+	# Optional import of *.conf WireGuard files from SYNC_PROFILES_DIR
+	if [[ -n "$SYNC_PROFILES_DIR" ]]; then
+		if [[ ! -d "$SYNC_PROFILES_DIR" ]]; then
+			log ERROR "Profile directory not found: $SYNC_PROFILES_DIR"
+			return 1
+		fi
+		local conf_file prof_name
+		shopt -s nullglob
+		local -a conf_files=("$SYNC_PROFILES_DIR"/*.conf)
+		shopt -u nullglob
+		if [[ ${#conf_files[@]} -eq 0 ]]; then
+			log WARN "No *.conf files found in $SYNC_PROFILES_DIR"
+		fi
+		for conf_file in "${conf_files[@]}"; do
+			prof_name="$(basename "$conf_file" .conf)"
+			if nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="wireguard" {print $1}' | grep -qxF "$prof_name"; then
+				log INFO "WireGuard profile '$prof_name' already imported in NetworkManager."
+			else
+				log INFO "Importing WireGuard profile '$prof_name' from $conf_file"
+				run_cmd_dry nmcli connection import type wireguard file "$conf_file" || {
+					log ERROR "Failed to import $conf_file"
+					return 1
+				}
+			fi
+		done
+	fi
+
+	local wg_conns
+	wg_conns=$(nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="wireguard" {print $1}' || true)
+	if [[ -z "$wg_conns" ]]; then
+		log WARN "No WireGuard connections found in NetworkManager to harden."
+		return 0
+	fi
+
+	local prof conn_file modified_files=0
+	while IFS= read -r prof; do
+		[[ -z "$prof" ]] && continue
+		log INFO "Hardening WireGuard profile: $prof"
+		run_cmd_dry nmcli connection modify "$prof" \
+			connection.autoconnect no \
+			ipv4.dns-priority -42 \
+			ipv6.dns-priority -42 \
+			ipv4.dns-search "~" \
+			ipv6.dns-search "~" || {
+			log ERROR "Failed to modify NetworkManager settings for profile '$prof'"
+			return 1
+		}
+
+		conn_file="$NM_CONN_DIR/${prof}.nmconnection"
+		if [[ -f "$conn_file" ]]; then
+			if ! grep -q '^persistent-keepalive=' "$conn_file" 2>/dev/null; then
+				log INFO "Adding persistent-keepalive=25 to $conn_file"
+				if [[ "$DRY_RUN" -eq 0 ]]; then
+					if ((BACKUP_FLAG)); then
+						backup_file "$conn_file" || true
+					fi
+					local tmp_conn
+					tmp_conn=$(mktemp)
+					awk '
+						/^\[wireguard-peer\./ { in_peer=1; inserted=0; print; next }
+						/^\[/ { if (in_peer && !inserted) { print "persistent-keepalive=25"; inserted=1 } in_peer=0; print; next }
+						{ print }
+						END { if (in_peer && !inserted) print "persistent-keepalive=25" }
+					' "$conn_file" >"$tmp_conn"
+					mv "$tmp_conn" "$conn_file"
+					chmod 600 "$conn_file"
+					modified_files=1
+				else
+					log NOTE "Dry-run: Would inject persistent-keepalive=25 into $conn_file"
+				fi
+			else
+				log OK "Profile '$prof' already has persistent-keepalive configured."
+			fi
+			if [[ "$DRY_RUN" -eq 0 ]]; then
+				chmod 600 "$conn_file" 2>/dev/null || true
+			fi
+		fi
+	done <<<"$wg_conns"
+
+	if ((modified_files)) && [[ "$DRY_RUN" -eq 0 ]]; then
+		run_cmd_dry nmcli connection reload || log WARN "nmcli connection reload failed"
+	fi
+	log OK "WireGuard profile hardening complete."
+	return 0
+}
 
 # Resolve which NetworkManager WireGuard connection (MegaVPN profile) to use.
 select_wg_profile() {
@@ -720,6 +975,38 @@ select_wg_profile() {
 	return 1
 }
 
+# Prevent kill-switch deadlock when switching profiles or re-connecting while
+# UFW is already denying outbound traffic. Temporarily permits outbound DNS
+# (port 53) and the WireGuard UDP port on PRIMARY_IF so NetworkManager can
+# resolve the new endpoint hostname and initiate the handshake. These rules
+# are immediately replaced when configure_ufw() resets and locks down UFW.
+allow_bootstrap_handshake() {
+	if [[ -z "$PRIMARY_IF" ]] || ! command -v ufw >/dev/null 2>&1; then
+		return 0
+	fi
+	local ufw_status
+	ufw_status=$(ufw status verbose 2>/dev/null || true)
+	if ! printf '%s\n' "$ufw_status" | grep -q 'Status: active'; then
+		return 0
+	fi
+	if ! printf '%s\n' "$ufw_status" | grep -q 'deny (outgoing)'; then
+		return 0
+	fi
+
+	log INFO "Active UFW kill switch detected; inserting temporary bootstrap rules on $PRIMARY_IF for WireGuard handshake"
+	local ep_port="51820"
+	local ep
+	ep=$(resolve_profile_endpoint "$WG_PROFILE" | head -n 1 || true)
+	if [[ "$ep" =~ :([0-9]+)$ ]]; then
+		ep_port="${BASH_REMATCH[1]}"
+	fi
+	# Insert at top (rule 1) so bootstrap rules precede any prior `deny out to any port 53`
+	run_cmd_dry ufw insert 1 allow out on "$PRIMARY_IF" to any port 53 proto udp || true
+	run_cmd_dry ufw insert 1 allow out on "$PRIMARY_IF" to any port 53 proto tcp || true
+	run_cmd_dry ufw insert 1 allow out on "$PRIMARY_IF" to any port "$ep_port" proto udp || true
+	return 0
+}
+
 # Connect to MegaVPN via NetworkManager WireGuard.
 megavpn_connect() {
 	log CAT "Connecting MegaVPN (WireGuard via NetworkManager)"
@@ -731,36 +1018,60 @@ megavpn_connect() {
 		return 1
 	fi
 
+	# Prevent kill-switch deadlock if UFW is currently blocking outbound traffic
+	allow_bootstrap_handshake
+
+	# Restore host LAN/ISP DNS temporarily so NetworkManager can resolve the new
+	# WireGuard peer hostname after any previous tunnel is torn down.
+	restore_resolv_conf_temp
+
 	# Bring down any other active WireGuard connections first, scoped strictly
 	# to TYPE=wireguard, to avoid routing/DNS-plugin conflicts between two
 	# simultaneously-active tunnels.
 	local active_conns
 	active_conns=$(nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | awk -F: '$2=="wireguard" {print $1}' || true)
 	if [[ -n "$active_conns" ]]; then
+		local active
 		while IFS= read -r active; do
-			[[ "$active" == "$WG_PROFILE" ]] && continue
+			[[ -z "$active" || "$active" == "$WG_PROFILE" ]] && continue
 			log INFO "Bringing down conflicting active WireGuard connection: $active"
 			run_cmd_dry timeout 20 nmcli connection down "$active" || log WARN "Failed to bring down $active"
 		done <<<"$active_conns"
 	fi
 
 	# MegaVPN WireGuard profiles configure ipv6.method=manual (fc00::/128).
-	# If 99-4ndr0-stealth.conf has set net.ipv6.conf.default.disable_ipv6=1,
-	# the newly created WireGuard interface inherits disable_ipv6=1 and
-	# NetworkManager's IPv6 address/route setup on the tunnel fails or drops the
-	# tunnel's routing table! Temporarily allow IPv6 on default during tunnel
-	# creation, then keep IPv6 disabled on physical interfaces (enp3s0/lo).
-	local prev_def_ipv6="0"
-	if [[ -f /proc/sys/net/ipv6/conf/default/disable_ipv6 ]]; then
-		prev_def_ipv6=$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo "0")
-	fi
-	if [[ "$DRY_RUN" -eq 0 && "$prev_def_ipv6" == "1" ]]; then
+	# If 99-4ndr0-stealth.conf has set net.ipv6.conf.all.disable_ipv6=1 or
+	# net.ipv6.conf.default.disable_ipv6=1, the newly created WireGuard
+	# interface inherits disable_ipv6=1 and NetworkManager's IPv6 address/route
+	# setup on the tunnel fails! Temporarily enable IPv6 for tunnel creation
+	# while keeping IPv6 disabled on PRIMARY_IF, then restore default.disable_ipv6.
+	local prev_all_ipv6="0" prev_def_ipv6="0" prev_prim_ipv6="0"
+	[[ -f "$PROC_NET_DIR/ipv6/conf/all/disable_ipv6" ]] && prev_all_ipv6=$(cat "$PROC_NET_DIR/ipv6/conf/all/disable_ipv6" 2>/dev/null || echo "0")
+	[[ -f "$PROC_NET_DIR/ipv6/conf/default/disable_ipv6" ]] && prev_def_ipv6=$(cat "$PROC_NET_DIR/ipv6/conf/default/disable_ipv6" 2>/dev/null || echo "0")
+	[[ -n "$PRIMARY_IF" && -f "$PROC_NET_DIR/ipv6/conf/${PRIMARY_IF}/disable_ipv6" ]] && prev_prim_ipv6=$(cat "$PROC_NET_DIR/ipv6/conf/${PRIMARY_IF}/disable_ipv6" 2>/dev/null || echo "0")
+
+	if [[ "$DRY_RUN" -eq 0 && ("$prev_all_ipv6" == "1" || "$prev_def_ipv6" == "1") ]]; then
 		sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
-		[[ -n "$PRIMARY_IF" && -e "/proc/sys/net/ipv6/conf/${PRIMARY_IF}/disable_ipv6" ]] && printf '1' >"/proc/sys/net/ipv6/conf/${PRIMARY_IF}/disable_ipv6" 2>/dev/null || true
+		if [[ -n "$PRIMARY_IF" && -e "$PROC_NET_DIR/ipv6/conf/${PRIMARY_IF}/disable_ipv6" ]]; then
+			printf '1' >"$PROC_NET_DIR/ipv6/conf/${PRIMARY_IF}/disable_ipv6" 2>/dev/null || true
+		fi
 	fi
 
+	local up_status=0
 	if ! run_cmd_dry timeout 45 nmcli connection up "$WG_PROFILE"; then
 		log ERROR "nmcli connection up failed or timed out after 45s for profile $WG_PROFILE."
+		up_status=1
+	fi
+
+	# Restore default.disable_ipv6 so any future non-VPN interfaces stay IPv6-disabled
+	if [[ "$DRY_RUN" -eq 0 && "$prev_def_ipv6" == "1" ]]; then
+		sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+		if [[ "$up_status" -ne 0 && "$prev_all_ipv6" == "1" ]]; then
+			sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+		fi
+	fi
+
+	if ((up_status != 0)); then
 		return 1
 	fi
 	log OK "nmcli connection up executed for $WG_PROFILE."
@@ -774,6 +1085,29 @@ megavpn_connect() {
 	while ((tries < max_tries)); do
 		if nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | awk -F: '$2=="wireguard" {print $1}' | grep -qxF "$WG_PROFILE"; then
 			log OK "MegaVPN reports Connected ($WG_PROFILE active)."
+			# Verify kernel WireGuard peer actually has a resolved endpoint (not "(none)")
+			if command -v wg >/dev/null 2>&1; then
+				local wg_ep wg_pub prof_ep ep_host ep_port resolved_ip
+				wg_ep=$(wg show "$WG_PROFILE" endpoints 2>/dev/null | awk '$2 != "" && $2 != "(none)" {print $2; exit}' || true)
+				if [[ -z "$wg_ep" ]]; then
+					wg_pub=$(wg show "$WG_PROFILE" peers 2>/dev/null | head -n 1 || true)
+					prof_ep=$(resolve_profile_endpoint "$WG_PROFILE" | head -n 1 || true)
+					if [[ -n "$wg_pub" && "$prof_ep" =~ ^([^:]+):([0-9]+)$ ]]; then
+						ep_host="${BASH_REMATCH[1]}"
+						ep_port="${BASH_REMATCH[2]}"
+						resolved_ip=""
+						if is_valid_ipv4 "$ep_host"; then
+							resolved_ip="$ep_host"
+						elif command -v getent >/dev/null 2>&1; then
+							resolved_ip=$(getent ahostsv4 "$ep_host" 2>/dev/null | awk '{print $1; exit}' || true)
+						fi
+						if [[ -n "$resolved_ip" ]] && is_valid_ipv4 "$resolved_ip"; then
+							log WARN "WireGuard peer endpoint was (none); applying resolved endpoint ${resolved_ip}:${ep_port} ($ep_host)"
+							run_cmd_dry wg set "$WG_PROFILE" peer "$wg_pub" endpoint "${resolved_ip}:${ep_port}" || true
+						fi
+					fi
+				fi
+			fi
 			return 0
 		fi
 		tries=$((tries + 1))
@@ -796,8 +1130,9 @@ megavpn_disconnect() {
 		log INFO "No active WireGuard connections to disconnect."
 		return 0
 	fi
-	local status=0
+	local status=0 active
 	while IFS= read -r active; do
+		[[ -z "$active" ]] && continue
 		if ! run_cmd_dry timeout 30 nmcli connection down "$active"; then
 			log ERROR "Failed to bring down WireGuard connection $active."
 			status=1
@@ -812,7 +1147,7 @@ megavpn_disconnect() {
 apply_ufw_rule() {
 	local rule_str="$*"
 	local comment_str=""
-	if [[ "$rule_str" == *comment* ]]; then
+	if [[ "$rule_str" == *" comment "* ]]; then
 		comment_str="${rule_str##* comment }"
 		rule_str="${rule_str%% comment *}"
 	fi
@@ -834,7 +1169,7 @@ apply_ufw_rule() {
 detect_ufw_comment_support() {
 	log INFO "Detecting UFW comment support"
 	local ver_str major minor
-	ver_str=$(ufw --version 2>&1 | head -n1 | grep -oP '\d+\.\d+(\.\d+)?' | head -n1 || true)
+	ver_str=$(ufw --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
 	if [[ -z "$ver_str" ]]; then
 		log WARN "Could not parse 'ufw --version' output; assuming comment support is available (UFW >=0.35 has shipped it since 2015)."
 		UFW_SUPPORTS_COMMENT=1
@@ -843,7 +1178,7 @@ detect_ufw_comment_support() {
 	major="${ver_str%%.*}"
 	minor="${ver_str#*.}"
 	minor="${minor%%.*}"
-	if ((major > 0 || (major == 0 && minor >= 35))); then
+	if ((10#$major > 0 || (10#$major == 0 && 10#$minor >= 35))); then
 		UFW_SUPPORTS_COMMENT=1
 		log OK "UFW $ver_str supports comments"
 	else
@@ -852,7 +1187,9 @@ detect_ufw_comment_support() {
 	fi
 }
 
-# Apply specific firewall rules for VPN DNS servers.
+# Apply specific firewall rules for VPN DNS servers (both IPv4 and IPv6).
+# MUST be called BEFORE `allow out on $VPN_IF` in configure_ufw() so that
+# `deny out to any port 53` is evaluated before the catch-all VPN allow rule!
 apply_dns_rules() {
 	log CAT "Applying DNS firewall rules"
 	if [[ ${#VPN_DNS_SERVERS[@]} -eq 0 ]]; then
@@ -865,9 +1202,10 @@ apply_dns_rules() {
 		log WARN "No VPN interfaces detected. Cannot apply DNS rules restricted to VPN interfaces."
 		return 1
 	fi
-	local DNS_IP VPN_IF
+	local DNS_IP VPN_IF valid_count=0
 	for DNS_IP in "${VPN_DNS_SERVERS[@]}"; do
-		if [[ "$DNS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		if is_valid_ipv4 "$DNS_IP" || is_valid_ipv6 "$DNS_IP"; then
+			valid_count=$((valid_count + 1))
 			for VPN_IF in "${vpn_iface_array[@]}"; do
 				apply_ufw_rule "allow out on $VPN_IF to $DNS_IP port 53 proto udp comment 'VPN DNS Allow'"
 				apply_ufw_rule "allow out on $VPN_IF to $DNS_IP port 53 proto tcp comment 'VPN DNS Allow'"
@@ -876,6 +1214,10 @@ apply_dns_rules() {
 			log WARN "Skipping invalid DNS IP: $DNS_IP"
 		fi
 	done
+	if ((valid_count == 0)); then
+		log WARN "No valid IPv4/IPv6 DNS servers remained after validation."
+		return 1
+	fi
 	apply_ufw_rule "deny out to any port 53 comment 'Block other DNS'"
 	return 0
 }
@@ -884,36 +1226,67 @@ apply_dns_rules() {
 # the active peer endpoint(s) so that key renegotiations and keepalives survive
 # conntrack flushes or idle expiration under `ufw default deny outgoing`.
 apply_wg_endpoint_rules() {
-	if [[ -z "$PRIMARY_IF" || -z "$VPN_IFACES" ]] || ! command -v wg >/dev/null 2>&1; then
+	if [[ -z "$PRIMARY_IF" || -z "$VPN_IFACES" ]]; then
 		return 0
 	fi
-	local vpn_if endpoint ep_ip ep_port
+	local vpn_if endpoint ep_ip ep_port rules_added=0
 	for vpn_if in $VPN_IFACES; do
+		local endpoints_raw=""
+		if command -v wg >/dev/null 2>&1; then
+			endpoints_raw=$(wg show "$vpn_if" endpoints 2>/dev/null | awk '$2 != "" && $2 != "(none)" {print $2}' || true)
+		fi
+		# Fallback to NetworkManager profile endpoint if `wg` is absent or returned empty
+		if [[ -z "$endpoints_raw" ]]; then
+			local fallback_prof="${WG_PROFILE:-$vpn_if}"
+			endpoints_raw=$(resolve_profile_endpoint "$fallback_prof" || true)
+		fi
 		while IFS= read -r endpoint; do
 			[[ -z "$endpoint" || "$endpoint" == "(none)" ]] && continue
-			# Handle IPv4 endpoint format a.b.c.d:port and IPv6 [a:b:...]:port
+			# Handle IPv4 endpoint format a.b.c.d:port, IPv6 [a:b:...]:port, or hostname:port
 			if [[ "$endpoint" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)$ ]]; then
 				ep_ip="${BASH_REMATCH[1]}"
 				ep_port="${BASH_REMATCH[2]}"
 				log INFO "Allowing WireGuard transport on $PRIMARY_IF to endpoint ${ep_ip}:${ep_port}/udp"
 				apply_ufw_rule "allow out on $PRIMARY_IF to $ep_ip port $ep_port proto udp comment 'WireGuard Endpoint'"
+				rules_added=$((rules_added + 1))
 			elif [[ "$endpoint" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
 				ep_ip="${BASH_REMATCH[1]}"
 				ep_port="${BASH_REMATCH[2]}"
 				log INFO "Allowing WireGuard IPv6 transport on $PRIMARY_IF to endpoint [${ep_ip}]:${ep_port}/udp"
 				apply_ufw_rule "allow out on $PRIMARY_IF to $ep_ip port $ep_port proto udp comment 'WireGuard IPv6 Endpoint'"
+				rules_added=$((rules_added + 1))
+			elif [[ "$endpoint" =~ ^([^:]+):([0-9]+)$ ]]; then
+				local ep_host="${BASH_REMATCH[1]}"
+				ep_port="${BASH_REMATCH[2]}"
+				# Resolve hostname to IP(s) if getent is available
+				local resolved_ip=""
+				if command -v getent >/dev/null 2>&1; then
+					resolved_ip=$(getent ahostsv4 "$ep_host" 2>/dev/null | awk '{print $1; exit}' || true)
+				fi
+				if [[ -n "$resolved_ip" ]] && is_valid_ipv4 "$resolved_ip"; then
+					log INFO "Allowing WireGuard transport on $PRIMARY_IF to resolved endpoint ${resolved_ip}:${ep_port}/udp ($ep_host)"
+					apply_ufw_rule "allow out on $PRIMARY_IF to $resolved_ip port $ep_port proto udp comment 'WireGuard Endpoint'"
+					rules_added=$((rules_added + 1))
+				else
+					log WARN "Could not resolve WireGuard hostname endpoint '$ep_host'; allowing UDP port $ep_port on $PRIMARY_IF."
+					apply_ufw_rule "allow out on $PRIMARY_IF to any port $ep_port proto udp comment 'WireGuard Endpoint Port'"
+					rules_added=$((rules_added + 1))
+				fi
 			fi
-		done < <(wg show "$vpn_if" endpoints 2>/dev/null | awk '{print $2}' || true)
+		done <<<"$endpoints_raw"
 	done
+	if ((rules_added == 0)); then
+		log WARN "No WireGuard peer endpoint rules were added; tunnel keepalives may fail if conntrack expires."
+	fi
 }
 
 # Audit runtime MPTCP state, active MPTCP sockets, and kernel logs for
 # CVE-2026-98432 indicators (`ip_options_build` / `tcp_v4_syn_recv_sock`).
 audit_mptcp_exposure() {
 	log CAT "Auditing CVE-2026-98432 (MPTCP / IPv4 TCP RCU UAF) exposure"
-	if [[ -f /proc/sys/net/mptcp/enabled ]]; then
+	if [[ -f "$PROC_NET_DIR/mptcp/enabled" ]]; then
 		local mptcp_val
-		mptcp_val=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null || echo "unknown")
+		mptcp_val=$(cat "$PROC_NET_DIR/mptcp/enabled" 2>/dev/null || echo "unknown")
 		if [[ "$mptcp_val" == "0" ]]; then
 			log OK "Kernel MPTCP state: disabled (net.mptcp.enabled = 0)"
 		else
@@ -923,10 +1296,6 @@ audit_mptcp_exposure() {
 		log OK "Kernel MPTCP sysctl not present (MPTCP compiled out or module unloaded)."
 	fi
 
-	# Disabling net.mptcp.enabled prevents NEW MPTCP sockets from opening, but
-	# any daemon (e.g. Go >= 1.24 services or mptcpize-wrapped binaries) that
-	# opened a listener prior to the sysctl toggle keeps its existing MPTCP
-	# socket until the service is restarted.
 	# Audit registered in-kernel MPTCP endpoints.
 	if command -v ip >/dev/null 2>&1; then
 		local mptcp_eps
@@ -942,9 +1311,14 @@ audit_mptcp_exposure() {
 	mptcp_sockets=$(ss -M -a 2>/dev/null | awk 'NR>1 && $1 == "mptcp"' || true)
 	if [[ -n "$mptcp_sockets" ]]; then
 		log WARN "Active MPTCP sockets detected! Restart owning services after disabling net.mptcp.enabled:"
-		printf '%s\n' "$mptcp_sockets" | tee -a "$LOG_FILE" >&2
+		if [[ "$LOG_INITIALIZED" -eq 1 && -w "$LOG_FILE" ]]; then
+			printf '%s\n' "$mptcp_sockets" >>"$LOG_FILE"
+		fi
+		if [[ "$SILENT" -eq 0 ]]; then
+			printf '%s\n' "$mptcp_sockets" >&2
+		fi
 	else
-		log OK "No active MPTCP sockets/listeners detected (ss -M -tulnp clean)."
+		log OK "No active MPTCP sockets/listeners detected (ss -M -a clean)."
 	fi
 
 	# Inspect recent kernel ring buffer / journal for CVE-2026-98432 crash traces.
@@ -953,7 +1327,14 @@ audit_mptcp_exposure() {
 		klog_hits=$(journalctl -k -b --no-pager 2>/dev/null | grep -E 'ip_options_build|tcp_v4_syn_recv_sock|tcp_v4_reqsk_destructor' || true)
 		if [[ -n "$klog_hits" ]]; then
 			log WARN "Kernel log contains stack/symbol hits related to CVE-2026-98432 (ip_options_build / tcp_v4_syn_recv_sock):"
-			printf '%s\n' "$klog_hits" | tail -n 10 | tee -a "$LOG_FILE" >&2
+			local tail_hits
+			tail_hits=$(printf '%s\n' "$klog_hits" | tail -n 10)
+			if [[ "$LOG_INITIALIZED" -eq 1 && -w "$LOG_FILE" ]]; then
+				printf '%s\n' "$tail_hits" >>"$LOG_FILE"
+			fi
+			if [[ "$SILENT" -eq 0 ]]; then
+				printf '%s\n' "$tail_hits" >&2
+			fi
 		else
 			log OK "No ip_options_build / tcp_v4_syn_recv_sock crash traces in current boot journal."
 		fi
@@ -966,29 +1347,22 @@ configure_sysctl() {
 	local kernel cake bbr
 	local sysctl_out
 	sysctl_out=$(mktemp)
+	SYSCTL_TMP_FILE="$sysctl_out"
 
 	kernel=$(uname -r)
 	cake=$(ls "/lib/modules/$kernel/kernel/net/sched/sch_cake.ko"* 2>/dev/null || true)
 	bbr=$(ls "/lib/modules/$kernel/kernel/net/ipv4/tcp_bbr.ko"* 2>/dev/null || true)
 
-	# NOTE on scope: this file owns only the keys that are specifically part
-	# of the kill-switch / DNS-leak-prevention / TCP-stack hardening job of
-	# this script, plus TCP buffer/congestion tuning that no other .d file on
-	# this host contests.
-	# The following keys remain deliberately omitted from here so that their
-	# dedicated sysctl.d files retain ownership:
-	#   - kernel.dmesg_restrict          -> owned by 99-4ndr0-hardening.conf (wants 1)
-	#   - net.ipv4.conf.all.log_martians -> owned by /usr/lib/sysctl.d/99-sysctl.conf (wants 1)
-	#   - net.ipv4.icmp_echo_ignore_all  -> owned by 99-4ndr0-stealth.conf (wants 1)
-	#   - vm.swappiness                  -> owned by 99-vm-zram-parameters.conf (wants 10)
-	#
-	# CVE-2026-98432 Mitigation:
-	#   - -net.mptcp.enabled=0 and -net.mptcp.allow_join_initial_addr_port=0
-	#     disable Multipath TCP socket creation and subflow joins (prefixed
-	#     with '-' so sysctl --system does not error on kernels built without
-	#     CONFIG_MPTCP).
-	#   - net.ipv4.tcp_syncookies=1, net.ipv4.tcp_max_syn_backlog=8192, and
-	#     net.ipv4.tcp_rfc1337=1 harden the IPv4 TCP SYN handshake path.
+	# NOTE on scope: owns only kill-switch / DNS-leak-prevention / TCP-stack
+	# hardening keys plus uncontested TCP buffer/congestion tuning.
+	# Keys intentionally left to dedicated sysctl.d files:
+	#   - kernel.dmesg_restrict          -> 99-4ndr0-hardening.conf
+	#   - net.ipv4.conf.all.log_martians -> /usr/lib/sysctl.d/99-sysctl.conf
+	#   - net.ipv4.icmp_echo_ignore_all  -> 99-4ndr0-stealth.conf
+	#   - vm.swappiness                  -> 99-vm-zram-parameters.conf
+	# Note: per-interface rp_filter is set dynamically below (1 on physical,
+	# 2 loose on WireGuard) rather than via a wildcard glob so systemd-sysctl
+	# never overwrites WireGuard rp_filter=2 on reload.
 	cat >"$sysctl_out" <<EOF
 # $SYSCTL_UFW_FILE - Managed by $SCRIPT_NAME.
 net.ipv4.ip_forward=0
@@ -996,7 +1370,6 @@ net.ipv4.conf.all.accept_redirects=0
 net.ipv4.conf.default.accept_redirects=0
 net.ipv4.conf.all.rp_filter=1
 net.ipv4.conf.default.rp_filter=1
-net.ipv4.conf.*.rp_filter=1
 net.ipv4.conf.all.src_valid_mark=1
 net.ipv4.conf.default.accept_source_route=0
 net.ipv4.conf.all.accept_source_route=0
@@ -1034,7 +1407,7 @@ EOF
 
 	if ((SWAPPINESS_EXPLICIT)); then
 		echo "vm.swappiness=${SWAPPINESS_VAL}" >>"$sysctl_out"
-		log INFO "Added vm.swappiness=${SWAPPINESS_VAL} (explicit --swappiness override; this will win over 99-vm-zram-parameters.conf on the next apply)"
+		log INFO "Added vm.swappiness=${SWAPPINESS_VAL} (explicit --swappiness override)"
 	fi
 	if [[ -n "$cake" ]]; then
 		echo "net.core.default_qdisc=cake" >>"$sysctl_out"
@@ -1052,18 +1425,23 @@ EOF
 	run_cmd_dry mkdir -p "$(dirname "$SYSCTL_UFW_FILE")" || {
 		log ERROR "Failed to create directory for sysctl file."
 		rm -f "$sysctl_out"
+		SYSCTL_TMP_FILE=""
 		return 1
 	}
 	remove_immutable "$SYSCTL_UFW_FILE"
 	if run_cmd_dry mv "$sysctl_out" "$SYSCTL_UFW_FILE"; then
+		if [[ "$DRY_RUN" -eq 1 ]]; then
+			rm -f "$sysctl_out" 2>/dev/null || true
+		fi
+		SYSCTL_TMP_FILE=""
 		run_cmd_dry chmod 0644 "$SYSCTL_UFW_FILE" || true
 		log OK "Sysctl configuration written to $SYSCTL_UFW_FILE"
 		set_immutable "$SYSCTL_UFW_FILE"
 		# Explicitly enforce runtime MPTCP disablement if the kernel exposes the sysctl tree.
-		if [[ -e /proc/sys/net/mptcp/enabled ]]; then
+		if [[ -e "$PROC_NET_DIR/mptcp/enabled" ]]; then
 			run_cmd_dry sysctl -w net.mptcp.enabled=0 || log WARN "Failed to set net.mptcp.enabled=0 at runtime."
 		fi
-		if [[ -e /proc/sys/net/mptcp/allow_join_initial_addr_port ]]; then
+		if [[ -e "$PROC_NET_DIR/mptcp/allow_join_initial_addr_port" ]]; then
 			run_cmd_dry sysctl -w net.mptcp.allow_join_initial_addr_port=0 || log WARN "Failed to set net.mptcp.allow_join_initial_addr_port=0 at runtime."
 		fi
 		if command -v ip >/dev/null 2>&1 && ip mptcp endpoint show >/dev/null 2>&1; then
@@ -1071,32 +1449,33 @@ EOF
 			run_cmd_dry ip mptcp endpoint flush || log WARN "Failed to flush ip mptcp endpoints."
 		fi
 		# Apply ONLY $SYSCTL_UFW_FILE (via sysctl -e -p) rather than `sysctl --system`
-		# so other sysctl.d files (e.g. 99-4ndr0-stealth.conf / ipv6 disablement) do not
-		# flush active IPv6 addresses or disrupt NetworkManager's active WireGuard tunnel!
+		# so other sysctl.d files do not flush active IPv6 addresses or disrupt WireGuard!
 		run_cmd_dry sysctl -e -p "$SYSCTL_UFW_FILE" || {
 			log ERROR "Failed to apply sysctl settings from $SYSCTL_UFW_FILE."
 			return 1
 		}
 		# Apply per-interface rp_filter=1 on physical interfaces, while setting rp_filter=2 (loose)
 		# on any active WireGuard interfaces so policy-routed tunnel replies are never dropped!
-		local rpf_knob rpf_if wg_if_list
-		wg_if_list=$(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 || true)
-		for rpf_knob in /proc/sys/net/ipv4/conf/*/rp_filter; do
-			[[ ! -e "$rpf_knob" ]] && continue
-			rpf_if="${rpf_knob#/proc/sys/net/ipv4/conf/}"
-			rpf_if="${rpf_if%/rp_filter}"
-			if [[ -n "$wg_if_list" ]] && printf '%s
-' "$wg_if_list" | grep -qxF "$rpf_if"; then
-				printf '2' >"$rpf_knob" 2>/dev/null || true
-			else
-				printf '1' >"$rpf_knob" 2>/dev/null || true
-			fi
-		done
+		if [[ "$DRY_RUN" -eq 0 ]]; then
+			local rpf_knob rpf_if wg_if_list
+			wg_if_list=$(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 || true)
+			for rpf_knob in "$PROC_NET_DIR"/ipv4/conf/*/rp_filter; do
+				[[ ! -e "$rpf_knob" ]] && continue
+				rpf_if="${rpf_knob#"$PROC_NET_DIR"/ipv4/conf/}"
+				rpf_if="${rpf_if%/rp_filter}"
+				if [[ -n "$wg_if_list" ]] && printf '%s\n' "$wg_if_list" | grep -qxF "$rpf_if"; then
+					printf '2' >"$rpf_knob" 2>/dev/null || true
+				else
+					printf '1' >"$rpf_knob" 2>/dev/null || true
+				fi
+			done
+		fi
 		log OK "Sysctl settings applied."
 		return 0
 	else
 		log ERROR "Failed to move sysctl configuration file."
-		rm -f "$sysctl_out" 2>/dev/null
+		rm -f "$sysctl_out" 2>/dev/null || true
+		SYSCTL_TMP_FILE=""
 		return 1
 	fi
 }
@@ -1139,8 +1518,7 @@ configure_ufw() {
 	if [[ -n "$PRIMARY_IF" ]]; then
 		apply_ufw_rule "limit in on $PRIMARY_IF to any port $SSH_PORT proto tcp comment 'Limit SSH'"
 		local primary_ip_cidr
-		# Robustly handle interfaces with multiple IPs by taking the first one.
-		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" | grep -oP 'inet \K[\d.]+/[\d]+' | head -n 1 || true)
+		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" 2>/dev/null | awk '$1=="inet" {print $2; exit}' || true)
 		if [[ -n "$primary_ip_cidr" ]]; then
 			local local_subnet
 			local_subnet=$(cidr_to_network "$primary_ip_cidr" || true)
@@ -1168,10 +1546,13 @@ configure_ufw() {
 		log INFO "Applying VPN kill switch rules"
 		if [[ ${#vpn_iface_array[@]} -gt 0 ]]; then
 			apply_wg_endpoint_rules
+			# IMPORTANT: DNS allow + deny-other-DNS MUST be added BEFORE the catch-all
+			# `allow out on $VPN_IF` rule because UFW evaluates rules top-down (first match wins).
+			apply_dns_rules || log WARN "Failed to apply DNS rules."
+			local VPN_IF
 			for VPN_IF in "${vpn_iface_array[@]}"; do
 				apply_ufw_rule "allow out on $VPN_IF comment 'Allow all outbound on VPN'"
 			done
-			apply_dns_rules || log WARN "Failed to apply DNS rules."
 		else
 			log WARN "No VPN interfaces detected. Outbound traffic remains blocked by default policy."
 		fi
@@ -1198,6 +1579,7 @@ tear_down() {
 	run_cmd_dry ufw default deny incoming
 	run_cmd_dry ufw default allow outgoing
 	run_cmd_dry ufw default deny routed
+	run_cmd_dry ufw logging off
 	run_cmd_dry ufw limit "$SSH_PORT"/tcp
 	run_cmd_dry ufw --force enable
 	log OK "Teardown complete. System is back to default network state."
@@ -1241,16 +1623,21 @@ show_status() {
 final_verification() {
 	log CAT "Performing final verification"
 	audit_mptcp_exposure
-	echo ""
-	echo "### Listening Ports (ss -tunlp) ###"
+	if [[ "$SILENT" -eq 0 ]]; then
+		echo ""
+		echo "### Listening Ports (ss -tunlp) ###"
+	fi
 	run_status_cmd "Listening Ports" ss -tunlp
-	echo ""
-	echo "### Active UFW Rules (ufw status verbose) ###"
+	if [[ "$SILENT" -eq 0 ]]; then
+		echo ""
+		echo "### Active UFW Rules (ufw status verbose) ###"
+	fi
 	run_status_cmd "Active UFW Rules" ufw status verbose
 }
 
 # --- Main Execution Block ---
 main() {
+	trap cleanup EXIT ERR INT TERM HUP
 	init_logging
 	parse_args "$@"
 	log CAT "Script started (args: ${*:-<none>})"
@@ -1264,9 +1651,15 @@ main() {
 		show_status
 		exit 0
 	fi
+	if ((HARDEN_PROFILES_FLAG)); then
+		if ! check_dependencies; then exit 1; fi
+		harden_wg_profiles
+		exit $?
+	fi
 	if ((DISCONNECT_FLAG)); then
+		if ! check_dependencies; then exit 1; fi
 		tear_down
-		exit 0
+		exit $?
 	fi
 
 	# Core setup sequence.
@@ -1277,17 +1670,13 @@ main() {
 		exit 1
 	fi
 
-	if ((BACKUP_FLAG)); then
-		log CAT "Performing requested backups"
-		backup_file "$SYSCTL_UFW_FILE" || true
-		backup_file "$UFW_DEFAULTS_FILE" || true
-		log OK "General backups complete."
-	fi
+	# Note: Individual backups of $SYSCTL_UFW_FILE and $UFW_DEFAULTS_FILE are
+	# performed cleanly inside configure_sysctl() and configure_ufw() to avoid duplicates.
 
 	# Apply sysctl hardening FIRST (before bringing up WireGuard) so sysctl changes
 	# never strip addresses or flush routes on a newly-activated WireGuard interface,
 	# and so net.ipv4.conf.all.src_valid_mark=1 is already active when WireGuard's
-	# fwmark policy routing table comes up!
+	# fwmark policy routing table comes up.
 	configure_sysctl || log WARN "Sysctl configuration failed, proceeding..."
 
 	if ((VPN_FLAG)); then
@@ -1311,12 +1700,12 @@ main() {
 			fi
 		else
 			# Ensure loose rp_filter (2) on WireGuard tunnel interfaces and src_valid_mark=1
-			# so asymmetric/fwmark policy routing through the tunnel is never dropped as Martian!
+			# so asymmetric/fwmark policy routing through the tunnel is never dropped as Martian.
 			if [[ "$DRY_RUN" -eq 0 ]]; then
 				sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
 				local v_if
 				for v_if in $VPN_IFACES; do
-					[[ -e "/proc/sys/net/ipv4/conf/${v_if}/rp_filter" ]] && printf '2' >"/proc/sys/net/ipv4/conf/${v_if}/rp_filter" 2>/dev/null || true
+					[[ -e "$PROC_NET_DIR/ipv4/conf/${v_if}/rp_filter" ]] && printf '2' >"$PROC_NET_DIR/ipv4/conf/${v_if}/rp_filter" 2>/dev/null || true
 				done
 			fi
 		fi
@@ -1332,4 +1721,6 @@ main() {
 	log CAT "Script finished"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi

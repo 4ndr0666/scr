@@ -170,3 +170,6 @@ media/hdl/hdl_prompt-stock.json
 hdl_prompt-hybrid.json
 hdl_prompt-stock.json
 media/url_scraper/hidden_resources/
+albums.txt
+site-index.json
+site-map.md

@@ -18,6 +18,12 @@
 #   `--scrapy-crawl`, `--scrapy-depth`) generating an ephemeral self-contained Scrapy spider
 #   (with AutoThrottle, proxy/UA/header forwarding, and JSONL output) when `scrapy` is
 #   installed, ingesting discovered album/image URLs back into the unified pipeline.
+# - Enhanced: Stateful directional auto-expand cursor (`--direction both|asc|desc`) so
+#   ascending (`R -> S -> T -> U`) and descending runs persist `lo`/`hi` in `SiteIndex`
+#   and resume seamlessly across invocations; dynamic interactive menu (`interactive_menu`)
+#   with live Base-N ascending preview, high-entropy guard override prompt
+#   (`--force-sequential`), circuit-breaker prompting (`--max-empty-streak`), discovery
+#   source prompting (`--discover-from`), and downloader backend selection.
 # - Maintained: 100% v5.5.0-CERTIFIED superset (multi-proxy rotation pool `--proxy` /
 #   `--proxy-list`, per-request User-Agent rotation `--random-agent`, custom soft-404
 #   markers `--no-string`, standalone wordlist emitter `--emit-wordlist`, URL tokenizers,
@@ -108,6 +114,7 @@ _GOONBOX_HOST_RE = re.compile(r"(?:^|\.)goonbox\.cr$", re.IGNORECASE)
 _GOONBOX_ALBUM_PATH_RE = re.compile(r"^/a/([A-Za-z0-9_-]+)(?:/)?$", re.IGNORECASE)
 _GOONBOX_IMG_PATH_RE = re.compile(r"^/img/([A-Za-z0-9_-]+)(?:/)?$", re.IGNORECASE)
 TARGET_TYPE_CHOICES = ("all", "albums", "galleries", "images")
+DIRECTION_CHOICES = ("both", "asc", "desc")
 _PATTERN_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
 _STEM_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _MIXED_PREFIX_NUM_RE = re.compile(r"^(?P<alpha>[A-Za-z]+)(?P<digits>\d{1,8})$")
@@ -711,6 +718,14 @@ def normalize_target_type(value: str | None) -> str:
     return raw
 
 
+def normalize_direction(value: str | None) -> str:
+    """Normalize `--direction` into `'both'`, `'asc'`, or `'desc'`."""
+    raw = (value or "both").strip().lower()
+    if raw not in DIRECTION_CHOICES:
+        raise ValueError(f"Invalid direction {value!r}; expected one of {', '.join(DIRECTION_CHOICES)}")
+    return raw
+
+
 def is_goonbox_url(url: str) -> bool:
     """Return True if `url` targets goonbox.cr (or any subdomain)."""
     try:
@@ -993,12 +1008,14 @@ class SiteIndex:
         alphabet_spec: str,
         batch_size: int,
         *,
+        direction: str = "both",
         skip_ids: set[str] | None = None,
         max_scan: int = 500000,
     ) -> list[str]:
-        """Advance persistent bidirectional Base-N frontier by `batch_size` UNSEEN IDs, skipping already-probed IDs."""
+        """Advance persistent Base-N cursor (`both`, `asc`, or `desc`) by `batch_size` UNSEEN IDs."""
         if not seed_id or batch_size < 1:
             return []
+        norm_dir = normalize_direction(direction)
         alphabet = resolve_alphabet(alphabet_spec)
         width = len(seed_id)
         seen = set(self.probed_ids)
@@ -1019,6 +1036,7 @@ class SiteIndex:
                 "lo": lo,
                 "hi": hi,
                 "alphabet": alphabet_spec,
+                "direction": norm_dir,
                 "width": width,
                 "waves_completed": 0,
             }
@@ -1029,23 +1047,30 @@ class SiteIndex:
         else:
             lo = int(self.cursor["lo"])
             hi = int(self.cursor["hi"])
+            self.cursor["direction"] = norm_dir
 
         while len(wave_ids) < batch_size and scanned < scan_limit:
-            hi += 1
-            scanned += 1
-            hi_id = encode_id(hi, alphabet, width=width)
-            if hi_id not in seen:
-                wave_ids.append(hi_id)
-                seen.add(hi_id)
-                if len(wave_ids) >= batch_size:
-                    break
-            if lo > 0:
+            progressed = False
+            if norm_dir in ("both", "asc"):
+                hi += 1
+                scanned += 1
+                progressed = True
+                hi_id = encode_id(hi, alphabet, width=width)
+                if hi_id not in seen:
+                    wave_ids.append(hi_id)
+                    seen.add(hi_id)
+                    if len(wave_ids) >= batch_size:
+                        break
+            if norm_dir in ("both", "desc") and lo > 0:
                 lo -= 1
                 scanned += 1
+                progressed = True
                 lo_id = encode_id(lo, alphabet, width=width)
                 if lo_id not in seen:
                     wave_ids.append(lo_id)
                     seen.add(lo_id)
+            if not progressed:
+                break
 
         self.cursor["lo"] = lo
         self.cursor["hi"] = hi
@@ -2064,6 +2089,7 @@ class AkashaEnumerator:
         follow_galleries: bool = False,
         walk: bool = False,
         auto_expand: bool = False,
+        direction: str = "both",
         batch_size: int = 25,
         max_waves: int = 1,
         max_depth: int = 3,
@@ -2077,6 +2103,7 @@ class AkashaEnumerator:
     ) -> SiteIndex:
         """Crawl galleries with persistent TreeWalker frontier and/or auto-expanding cursor."""
         norm_target = normalize_target_type(target_type)
+        norm_dir = normalize_direction(direction)
         template, seed_id = extract_gallery_template(target_url)
         eff_alphabet = auto_resolve_alphabet_for_seed(seed_id, alphabet)
         if eff_alphabet != alphabet:
@@ -2193,7 +2220,7 @@ class AkashaEnumerator:
                     "Provide a concrete gallery/album seed URL such as https://pixhost.to/gallery/LpsJ7."
                 )
             wave_ids = site_index.advance_auto_cursor(
-                seed_id, alphabet, max(1, int(batch_size)), skip_ids=queued_ids
+                seed_id, alphabet, max(1, int(batch_size)), direction=norm_dir, skip_ids=queued_ids
             )
             waves_run += 1
             for gid in wave_ids:
@@ -2208,11 +2235,12 @@ class AkashaEnumerator:
 
         proxy_summary = f", Proxies: {len(self.proxies)}" if self.proxies else ""
         ua_summary = ", RandomUA: True" if self.random_agent else ""
+        dir_summary = f"({norm_dir})" if effective_auto_expand else ""
         print(
             f"\n{CYAN}[Ψ] Initiating Gallery Site-Index Crawl "
             f"(Initial Wave: {len(initial_items)}, Already Probed: {len(site_index.probed_ids)}, "
             f"Alphabet: {alphabet}, Concurrency: {concurrency}, Walk: {enable_graph_walk}, "
-            f"AutoExpand: {effective_auto_expand}{proxy_summary}{ua_summary}){RESET}"
+            f"AutoExpand: {effective_auto_expand}{dir_summary}{proxy_summary}{ua_summary}){RESET}"
         )
         print(f"{CYAN}[Ψ] Template: {template}{RESET}")
 
@@ -2286,7 +2314,7 @@ class AkashaEnumerator:
                 discovered_queue.clear()
             elif effective_auto_expand and seed_id and not stop_early and (max_waves <= 0 or waves_run < max_waves) and len(queued_ids) < max_ids:
                 next_ids = site_index.advance_auto_cursor(
-                    seed_id, alphabet, max(1, int(batch_size)), skip_ids=queued_ids
+                    seed_id, alphabet, max(1, int(batch_size)), direction=norm_dir, skip_ids=queued_ids
                 )
                 waves_run += 1
                 wave = []
@@ -2873,6 +2901,7 @@ async def execute_sequence(engine_kwargs, args_obj):
                     follow_galleries=args_obj.get("follow_galleries", False),
                     walk=args_obj.get("walk", False),
                     auto_expand=args_obj.get("auto_expand", False),
+                    direction=args_obj.get("direction", "both"),
                     batch_size=args_obj.get("batch_size", 25),
                     max_waves=args_obj.get("max_waves", 1),
                     max_depth=args_obj.get("max_depth", 3),
@@ -2965,8 +2994,23 @@ def interactive_menu(initial_url: str | None = None):
                 print(
                     f"    Slot {idx}: token='{cand['token']}' (val={cand['value']}, pad={cand['pad']}) -> {cand['template']}"
                 )
-    if info["gallery_seed_id"]:
-        print(f"{CYAN}[Ψ] Detected Gallery Seed ID:{RESET} {info['gallery_seed_id']} -> {info['gallery_template']}")
+
+    seed_id = info["gallery_seed_id"]
+    seed_keyspace = None
+    if seed_id:
+        print(f"{CYAN}[Ψ] Detected Gallery Seed ID:{RESET} {seed_id} -> {info['gallery_template']}")
+        seed_keyspace = classify_identifier_keyspace(seed_id, "base62")
+        entropy_label = "high-entropy" if seed_keyspace["is_high_entropy"] else "sequential-friendly"
+        print(
+            f"{CYAN}[Ψ] Keyspace:{RESET} {seed_keyspace['alphabet']} | len={seed_keyspace['length']} | "
+            f"~{seed_keyspace['bits']} bits ({entropy_label})"
+        )
+        try:
+            preview = generate_identifier_sequence(seed_id, alphabet_spec=seed_keyspace["alphabet"], steps=3)
+            if len(preview) > 1:
+                print(f"{CYAN}[Ψ] Ascending sequence preview:{RESET} {' -> '.join(preview)}")
+        except ValueError:
+            pass
 
     print(f"\n{BOLD}Select Operational Mode:{RESET}")
     print(f"  {GREEN}1){RESET} Recursive DOM Extraction (Scrape)")
@@ -2982,7 +3026,11 @@ def interactive_menu(initial_url: str | None = None):
     random_agent = ua_ans not in ("n", "no", "0", "false")
     proxy_list_path = ask("Optional proxy list file path (blank to skip): ", "") or None
     proxies = _load_proxies(None, proxy_list_path) if proxy_list_path else []
-    atscan_dork = ask("Optional ATSCAN search dork (e.g., site:goonbox.cr/a/, blank to skip): ", "") or None
+    atscan_dork = ask("Optional ATSCAN search dork (e.g., site:goonbox.cr/a/ or 'auto', blank to skip): ", "") or None
+    atscan_getlinks = False
+    if atscan_dork:
+        gl_ans = ask("Pass --getlinks to ATSCAN to extract outbound links? [y/N, default: N]: ", "n").lower()
+        atscan_getlinks = gl_ans in ("y", "yes", "1", "true")
     scrapy_ans = ask("Enable Scrapy multi-hop link pre-crawl if installed? [y/N, default: N]: ", "n").lower()
     scrapy_crawl = scrapy_ans in ("y", "yes", "1", "true")
 
@@ -2993,18 +3041,24 @@ def interactive_menu(initial_url: str | None = None):
     default_pad = info["detected_pad"]
 
     min_val, max_val, pad = default_min, default_max, default_pad
-    alphabet = "base62"
+    alphabet = seed_keyspace["alphabet"] if seed_keyspace else "base62"
     steps = 0
     end_id = None
     pattern = None
+    discover_from: list[str] | None = None
+    force_sequential = False
     no_string_markers: list[str] = []
     index_out = None
     map_out = None
     store_out = None
+    downloader = "auto"
     concurrency = 4
     delay = 0.25
-    auto_expand = True
+    auto_expand = False
+    direction = "both"
     batch_size = 25
+    max_waves = 1
+    max_empty_streak = 0
 
     if is_brute:
         try:
@@ -3021,26 +3075,74 @@ def interactive_menu(initial_url: str | None = None):
         if pad == 0 and resolved_pad > 0:
             pad = resolved_pad
     elif is_index:
-        alphabet = ask("Alphabet [base62/base64url/base36/hex/custom, default: base62]: ", "base62")
-        expand_ans = ask("Auto-expand frontier from seed? [Y/n, default: Y]: ", "y").lower()
-        auto_expand = expand_ans not in ("n", "no", "0", "false")
-        if auto_expand:
+        alphabet = ask(
+            f"Alphabet [base62/base64url/base36/hex/custom, default: {alphabet}]: ",
+            alphabet,
+        )
+        if seed_id:
+            seed_keyspace = classify_identifier_keyspace(seed_id, alphabet)
+            alphabet = seed_keyspace["alphabet"]
+
+        print(f"\n{BOLD}Select Slug Enumeration / Discovery Strategy:{RESET}")
+        print(f"  {GREEN}1){RESET} Ascending Auto-Expand (R -> S -> T -> U, stateful & resumable)")
+        print(f"  {GREEN}2){RESET} Bidirectional Auto-Expand (+/- outward, stateful & resumable)")
+        print(f"  {GREEN}3){RESET} Fixed Forward Steps, Pattern, or Range (--steps / --pattern / --end-id)")
+        print(f"  {GREEN}4){RESET} Discovery Only (--discover-from / --atscan-dork / --walk)")
+        default_strat = "1" if (seed_keyspace and seed_keyspace["is_high_entropy"]) else "2"
+        strat = ask(f"Strategy [1/2/3/4, default: {default_strat}]: ", default_strat)
+
+        if strat == "1":
+            auto_expand = True
+            direction = "asc"
             try:
                 batch_size = int(ask("Batch size per wave [default: 25]: ", "25"))
+                max_waves = int(ask("Max waves per run (0=until limit) [default: 1]: ", "1"))
             except ValueError:
                 print(f"{RED}[!] Invalid integer input. Aborting.{RESET}")
                 sys.exit(1)
-            steps = 0
-        else:
-            pattern = ask("Optional bracket pattern (e.g., Lps[J-K][0-9], blank to step from seed): ", "") or None
+        elif strat == "2":
+            auto_expand = True
+            direction = "both"
+            try:
+                batch_size = int(ask("Batch size per wave [default: 25]: ", "25"))
+                max_waves = int(ask("Max waves per run (0=until limit) [default: 1]: ", "1"))
+            except ValueError:
+                print(f"{RED}[!] Invalid integer input. Aborting.{RESET}")
+                sys.exit(1)
+        elif strat == "3":
+            auto_expand = False
+            pattern = ask("Bracket pattern (e.g., Lps[J-K][0-9], blank for --end-id/--steps): ", "") or None
             if not pattern:
-                end_id = ask("Optional end ID (e.g., LpsK2, blank to use forward steps): ", "") or None
+                end_id = ask("Inclusive end ID (e.g., LpsK2, blank for --steps): ", "") or None
                 if not end_id:
                     try:
-                        steps = int(ask("Forward steps from seed [default: 10]: ", "10"))
+                        steps = int(ask("Forward steps from seed [default: 25]: ", "25"))
                     except ValueError:
                         print(f"{RED}[!] Invalid integer input. Aborting.{RESET}")
                         sys.exit(1)
+        else:
+            auto_expand = False
+            steps = 0
+
+        if seed_keyspace and seed_keyspace["is_high_entropy"] and strat in ("1", "2", "3"):
+            override_ans = ask(
+                f"{YELLOW}High-entropy seed (~{seed_keyspace['bits']} bits). Force sequential stepping? [Y/n, default: Y]: {RESET}",
+                "y",
+            ).lower()
+            force_sequential = override_ans not in ("n", "no", "0", "false")
+            if force_sequential:
+                try:
+                    max_empty_streak = int(
+                        ask("Circuit breaker: stop after N consecutive 404s (0=off) [default: 25]: ", "25")
+                    )
+                except ValueError:
+                    print(f"{RED}[!] Invalid integer input. Aborting.{RESET}")
+                    sys.exit(1)
+
+        disc_src = ask("Optional hub URL or local file to harvest slugs from (--discover-from, blank to skip): ", "")
+        if disc_src:
+            discover_from = [disc_src]
+
         custom_soft_404 = ask("Optional custom soft-404 text marker (blank to skip): ", "")
         if custom_soft_404:
             no_string_markers = [custom_soft_404]
@@ -3053,6 +3155,8 @@ def interactive_menu(initial_url: str | None = None):
         index_out = ask("JSON index output path [default: site-index.json]: ", "site-index.json")
         map_out = ask("Markdown map output path [default: site-map.md]: ", "site-map.md")
         store_out = ask("Optional flat URL store path (e.g., albums.txt, blank to skip): ", "") or None
+        dl_choice = ask("Downloader backend if downloading [auto/gallery-dl/aria2c, default: auto]: ", "auto").lower()
+        downloader = dl_choice if dl_choice in ("auto", "gallery-dl", "aria2c") else "auto"
 
     print(f"\n{MAGENTA}[*] Launching Engine...{RESET}")
 
@@ -3070,9 +3174,9 @@ def interactive_menu(initial_url: str | None = None):
         "end_id": end_id,
         "explicit_ids": None,
         "pattern": pattern,
-        "discover_from": None,
+        "discover_from": discover_from,
         "sample_random": 0,
-        "force_sequential": False,
+        "force_sequential": force_sequential,
         "proxies": proxies,
         "proxy_list": proxy_list_path,
         "random_agent": random_agent,
@@ -3080,7 +3184,7 @@ def interactive_menu(initial_url: str | None = None):
         "atscan_dork": atscan_dork,
         "atscan_engine": "1,2",
         "atscan_level": 10,
-        "atscan_getlinks": False,
+        "atscan_getlinks": atscan_getlinks,
         "atscan_brute": None,
         "scrapy_crawl": scrapy_crawl,
         "scrapy_depth": 2,
@@ -3093,10 +3197,11 @@ def interactive_menu(initial_url: str | None = None):
         "follow_galleries": True,
         "walk": True,
         "auto_expand": auto_expand,
+        "direction": direction,
         "batch_size": batch_size,
-        "max_waves": 1,
+        "max_waves": max_waves,
         "max_depth": 3,
-        "max_empty_streak": 0,
+        "max_empty_streak": max_empty_streak,
         "index_out": index_out,
         "map_out": map_out,
         "resume": True,
@@ -3105,7 +3210,7 @@ def interactive_menu(initial_url: str | None = None):
         "checkpoint_every": 25,
         "store": store_out,
         "download": False,
-        "downloader": "auto",
+        "downloader": downloader,
         "browser": False,
     }
 
@@ -3162,8 +3267,8 @@ def main(argv=None):
   {CYAN}1. Pixhost Gallery Site-Index Crawl (Range LpsJ7..LpsK2 in Base36/Base62):{RESET}
      python3 url_scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --end-id LpsK2 --alphabet base36 --index-out site-index.json --map-out site-map.md
 
-  {CYAN}2. Pattern-Driven Gallery Crawl (e.g., LpsJ7..LpsJ9, LpsK0..LpsK2):{RESET}
-     python3 url_scraper.py --index -u "https://pixhost.to/gallery/LpsJ7" --pattern "Lps[J-K][0-9]" --index-out site-index.json --map-out site-map.md --resume
+  {CYAN}2. Stateful Ascending Slug Walk (R -> S -> T -> U, resumable across runs):{RESET}
+     python3 url_scraper.py --index -u "https://goonbox.cr/a/d3DNEwfG68R" --auto-expand --direction asc --force-sequential --batch-size 25 --index-out goonbox.json --resume
 
   {CYAN}3. Zero-Padded Sequence Brute Force (001 to 050):{RESET}
      python3 url_scraper.py --brute -u "https://target.com/img_{{}}.jpg" --min 1 --max 50 --pad 3 --store valid.txt
@@ -3253,7 +3358,14 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=15.0, help="HTTP request timeout in seconds (default: 15.0)")
     parser.add_argument("--follow-galleries", action="store_true", help="Also crawl same-host gallery/album links discovered inside valid galleries")
     parser.add_argument("--walk", action="store_true", help="Enable persistent BFS TreeWalker across discovered same-host galleries/albums (up to --max-depth)")
-    parser.add_argument("--auto-expand", action="store_true", help="Automatically advance persistent bidirectional ID frontier by --batch-size per wave/run (no manual --radius bumping)")
+    parser.add_argument("--auto-expand", action="store_true", help="Automatically advance persistent ID frontier by --batch-size per wave/run (use --direction asc|desc|both)")
+    parser.add_argument(
+        "--direction",
+        type=str,
+        choices=DIRECTION_CHOICES,
+        default="both",
+        help="Cursor direction for --auto-expand: 'both' (+/- outward, default), 'asc' (strictly ascending), or 'desc' (strictly descending)",
+    )
     parser.add_argument("--batch-size", type=int, default=25, help="IDs probed per --auto-expand wave (default: 25)")
     parser.add_argument("--max-waves", type=int, default=1, help="Max --auto-expand waves per invocation (0 = unlimited up to --max-ids/--max-empty-streak, default: 1)")
     parser.add_argument("--max-depth", type=int, default=3, help="Max BFS link depth for --walk / --follow-galleries (default: 3)")
@@ -3440,6 +3552,8 @@ def main(argv=None):
                 exec_args["download"] = True
             if args.downloader != "auto":
                 exec_args["downloader"] = args.downloader
+            if args.direction != "both":
+                exec_args["direction"] = args.direction
             if args.browser:
                 exec_args["browser"] = True
             if args.max_ids != 10000:
@@ -3555,6 +3669,7 @@ def main(argv=None):
                 "follow_galleries": args.follow_galleries,
                 "walk": args.walk,
                 "auto_expand": args.auto_expand,
+                "direction": normalize_direction(args.direction),
                 "batch_size": args.batch_size,
                 "max_waves": args.max_waves,
                 "max_depth": args.max_depth,
@@ -3602,26 +3717,32 @@ def main(argv=None):
                     )
                     AkashaIntegrator.store_idempotent(found_urls, store_file)
 
+            dl_backend = exec_args.get("downloader", "auto")
+            use_aria2c = dl_backend == "aria2c" or (
+                dl_backend == "auto"
+                and not shutil.which("gallery-dl")
+                and bool(shutil.which("aria2c"))
+            )
+            dl_label = "aria2c" if use_aria2c else "gallery-dl"
+
             if exec_args.get("download"):
-                dl_backend = exec_args.get("downloader", "auto")
-                if dl_backend == "aria2c" or (
-                    dl_backend == "auto"
-                    and not shutil.which("gallery-dl")
-                    and shutil.which("aria2c")
-                ):
+                if use_aria2c:
                     AkashaIntegrator.delegate_aria2c(found_urls, DOWNLOADS_DIR)
                 else:
                     AkashaIntegrator.delegate_gallerydl(found_urls, DOWNLOADS_DIR)
             elif sys.stdin.isatty():
                 ans = (
                     input(
-                        f"{BOLD}Download {asset_count} assets via gallery-dl? [y/N]: {RESET}"
+                        f"{BOLD}Download {asset_count} assets via {dl_label}? [y/N]: {RESET}"
                     )
                     .strip()
                     .lower()
                 )
                 if ans == "y":
-                    AkashaIntegrator.delegate_gallerydl(found_urls, DOWNLOADS_DIR)
+                    if use_aria2c:
+                        AkashaIntegrator.delegate_aria2c(found_urls, DOWNLOADS_DIR)
+                    else:
+                        AkashaIntegrator.delegate_gallerydl(found_urls, DOWNLOADS_DIR)
 
             if exec_args.get("browser"):
                 AkashaIntegrator.open_browser(found_urls)
