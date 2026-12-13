@@ -36,6 +36,7 @@ EOF
 cp "$SUITE_DIR/controller.sh" "$case_dir/controller.sh"
 export PKG_PATH="$case_dir"
 export PLUGINS_DIR="$case_dir/plugins"
+# shellcheck source=/dev/null
 source "$case_dir/controller.sh"
 set +e
 load_plugins

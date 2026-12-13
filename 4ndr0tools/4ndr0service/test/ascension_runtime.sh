@@ -81,6 +81,7 @@ RMEOF
     fi
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json" PATH="$case_dir:$PATH"
     export USER_HOME REAL_USER PYENV_ROOT VENV_HOME CONFIG_FILE PATH
+    # shellcheck source=/dev/null
     source "$case_dir/ascension_functions.sh"
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json"
     set +e
@@ -115,6 +116,7 @@ EOF
     command mkdir -p "$case_dir/venvs" "$case_dir/.local/bin"
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json" PATH="$case_dir/pyenv/bin:$case_dir:$PATH"
     export USER_HOME REAL_USER PYENV_ROOT VENV_HOME CONFIG_FILE PATH
+    # shellcheck source=/dev/null
     source "$case_dir/ascension_functions.sh"
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json"
     set +e
@@ -136,6 +138,7 @@ EOF
     command chmod +x "$case_dir/jq"
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json" PATH="$case_dir:$PATH"
     export USER_HOME REAL_USER PYENV_ROOT VENV_HOME CONFIG_FILE PATH
+    # shellcheck source=/dev/null
     source "$case_dir/ascension_functions.sh"
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json"
     set +e

@@ -63,7 +63,9 @@ SYSTEMD_SRC_DIR="$_SCRIPT_DIR"
 
 install_unit() {
     local src="$1"
-    local dest="$SYSTEMD_USER_DIR/$(basename "$src")"
+    local base_src
+    base_src="$(basename "$src")"
+    local dest="$SYSTEMD_USER_DIR/$base_src"
     # v1.5.1 (P-5): patch BOTH the executable path and the suite-root
     # environment hint — a custom install location previously left the stale
     # template default Environment=PKG_PATH=/opt/4ndr0service behind in

@@ -32,6 +32,7 @@ fi
 
 # A failed invocation symlink is a failed installation: continuing would leave
 # the documented /usr/local/bin/4ndr0service entry point absent.
+# shellcheck disable=SC2016,SC1003
 if grep -Fq 'run sudo ln -s "$INSTALL_LOCATION/main.sh" "$SYMLINK_PATH" \\' "$INSTALLER" \
    && grep -Fq '|| log_warn "Failed to create symlink' "$INSTALLER"; then
     fail_case 'invocation symlink failure propagates'
@@ -51,6 +52,7 @@ fi
 # systemd deployment is part of the default installer contract; if the unit
 # installer is invoked and fails, the parent installer must not silently turn
 # that failure into success.
+# shellcheck disable=SC2016,SC1003
 if grep -Fq 'bash "$_systemd_installer" \\' "$INSTALLER" \
    && grep -Fq '|| log_warn "systemd maintenance timer activation failed' "$INSTALLER"; then
     fail_case 'systemd deployment failure propagates'

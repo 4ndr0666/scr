@@ -40,6 +40,7 @@ run() {
     "$@"
 }
 
+# shellcheck disable=SC2329
 _rollback() {
     local exit_code=$?
     [[ "$DRY_RUN" == "true" ]] && return 0

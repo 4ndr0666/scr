@@ -191,7 +191,7 @@ _migrate_old_tree() {
             log_info "Removed stale: test/src/install_env_maintenance.sh (now at systemd/)"
         fi
 
-        if run sudo find "$old_src_dir" -mindepth 1 -maxdepth 1 2>/dev/null | grep -q .; then
+        if grep -q . < <(run sudo find "$old_src_dir" -mindepth 1 -maxdepth 1 2>/dev/null); then
             log_warn "test/src/ still contains files after migration; leaving in place."
         else
             # Remove src/ dir if now empty
@@ -203,7 +203,7 @@ _migrate_old_tree() {
     local bats_dir="$dest/test/bats"
     # Remove test/bats/ if empty (it was never populated)
     if [[ -d "$bats_dir" ]]; then
-        if ! find "$bats_dir" -mindepth 1 -maxdepth 1 2>/dev/null | grep -q .; then
+        if ! grep -q . < <(find "$bats_dir" -mindepth 1 -maxdepth 1 2>/dev/null); then
             run sudo rmdir "$bats_dir" 2>/dev/null || true
             log_info "Removed empty directory: test/bats/"
         fi

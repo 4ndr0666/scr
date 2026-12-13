@@ -164,7 +164,6 @@ _provision_hive() {
 run_verification() {
     # Apply defaults locally; never overwrite the caller's environment.
     local fix_mode="${FIX_MODE:-false}"
-    local report_mode="${REPORT_MODE:-false}"
 
     load_config
 

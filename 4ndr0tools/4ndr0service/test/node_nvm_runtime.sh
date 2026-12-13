@@ -31,6 +31,7 @@ cat >"$TMP/service/service/optimize_node.sh" <<EOF
 $(sed '/^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" \]\]; then/,$d' "$SVC/service/optimize_node.sh")
 EOF
 export PKG_PATH="$TMP/service"
+# shellcheck source=/dev/null
 source "$TMP/service/service/optimize_node.sh"
 set +e
 optimize_node_service >/dev/null 2>&1

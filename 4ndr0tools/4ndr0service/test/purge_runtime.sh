@@ -37,9 +37,11 @@ XDG_CONFIG_HOME="$tmpdir/config"
 XDG_DATA_HOME="$tmpdir/data"
 mkdir -p "$VENV_HOME" "$BIN_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 
+# shellcheck source=/dev/null
 source "$tmpdir/unit.sh"
 
 # The first case injects failure only into the broken-link pruning operation.
+# shellcheck disable=SC2329
 find() {
     if [[ "${1-}" == "-L" && "${2-}" == "$BIN_DIR" && "${3-}" == "-maxdepth" && "${4-}" == "1" && "${5-}" == "-type" && "${6-}" == "l" && "${7-}" == "-delete" ]]; then
         return 71

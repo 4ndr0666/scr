@@ -35,6 +35,7 @@ export PKG_PATH="$TMP/service"
 export PATH="$TMP/bin"
 # Source only the function definitions; the production script's standalone
 # bootstrap is intentionally not entered because BASH_SOURCE[0] != $0.
+# shellcheck source=/dev/null
 source "$SVC/service/optimize_go.sh"
 set +e
 optimize_go_service >/dev/null 2>&1

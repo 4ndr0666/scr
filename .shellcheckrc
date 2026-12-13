@@ -1,3 +1,3 @@
 shell=bash
-exclude=SC1090
-disable=SC2317
+source-path=SCRIPTDIR
+disable=SC1090,SC2317

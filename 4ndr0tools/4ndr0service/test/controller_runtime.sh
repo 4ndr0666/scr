@@ -71,6 +71,7 @@ run_controller_test() {
     export USER_INTERFACE=cli
 
     # Source production controller; every dependency resolves to disposable stubs.
+    # shellcheck source=/dev/null
     source "$controller"
 
     run_case 'source_all_services aggregates source failure' 1 source_all_services

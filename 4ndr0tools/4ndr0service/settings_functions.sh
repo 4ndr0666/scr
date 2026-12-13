@@ -94,7 +94,7 @@ prompt_config_value() {
         if command -v pyenv &>/dev/null; then
             local _known_versions
             _known_versions=$(pyenv versions --bare 2>/dev/null || true)
-            if [[ -n "$_known_versions" ]] && ! echo "$_known_versions" | grep -qxF "$val"; then
+            if [[ -n "$_known_versions" ]] && ! grep -qxF "$val" <<< "$_known_versions"; then
                 log_warn "python_version '$val' not found in pyenv versions:"
                 pyenv versions --bare 2>/dev/null | sed 's/^/    /'
                 local _force

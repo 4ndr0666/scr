@@ -100,7 +100,7 @@ optimize_cargo_service() {
 
         for tool in "${c_tools[@]}"; do
             [[ -z "$tool" ]] && continue
-            if ! cargo install --list | grep -q "^${tool} "; then
+            if ! grep -q "^${tool} " < <(cargo install --list); then
                 log_info "Deploying tool: $tool"
                 run_bounded 300 "cargo install $tool" cargo install "$tool" || log_warn "Cargo failed to deploy: $tool"
             else

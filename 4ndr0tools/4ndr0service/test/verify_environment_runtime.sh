@@ -43,6 +43,7 @@ ensure_dir() { mkdir -p -- "$1"; }
 # python3 exiting 77) flowing through the boundary unchanged.
 run_bounded() { shift 2; "$@"; }
 
+# shellcheck source=/dev/null
 source "$tmpdir/unit.sh"
 
 pass=0
@@ -84,8 +85,8 @@ mkdir -p -- "$case2/bin"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 77' >"$case2/bin/python3"
 chmod 700 -- "$case2/bin/python3"
 PATH="$case2/bin:$PATH"
-PKG_PATH="$tmpdir/nonexistent"
-VENV_HOME="$case2/venvs"
+export PKG_PATH="$tmpdir/nonexistent"
+export VENV_HOME="$case2/venvs"
 check_rc 'fallback provisioning failure propagates' 77 _provision_hive fallback_failure
 
 printf '\nGUPv5.3.1 verify_environment runtime proof: %d passed, %d failed\n' "$pass" "$fail"

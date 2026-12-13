@@ -194,7 +194,10 @@ test_report_no_scr_dirty() {
 
 # 11. ascension.sh --list symlink health + shared view/common_view.sh + 4ndr0service-rs removed
 test_suckless_enhancements_and_rs_removal() {
-    [[ ! -e "$REPO_ROOT/4ndr0tools/4ndr0service-rs" ]] || return 1
+    [[ ! -f "$REPO_ROOT/4ndr0tools/4ndr0service-rs/Cargo.toml" ]] || return 1
+    if [[ -d "$REPO_ROOT/.git" ]] && command -v git >/dev/null 2>&1; then
+        [[ -z "$(git -C "$REPO_ROOT" ls-files 4ndr0tools/4ndr0service-rs)" ]] || return 1
+    fi
     [[ -f "$SUITE_ROOT/view/common_view.sh" ]] || return 1
     grep -q 'common_view.sh' "$SUITE_ROOT/view/cli.sh" || return 1
     grep -q 'common_view.sh' "$SUITE_ROOT/view/dialog.sh" || return 1

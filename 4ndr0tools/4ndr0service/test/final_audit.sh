@@ -164,7 +164,7 @@ check_auditd_rules() {
 
     local missing=0
     for key in "${keywords[@]}"; do
-        if ! sudo auditctl -l 2>/dev/null | grep -qw "$key"; then
+        if ! grep -qw "$key" < <(sudo auditctl -l 2>/dev/null); then
             log_warn "Missing audit rule for $key"
             ((missing++)) || true
         fi

@@ -55,6 +55,7 @@ printf '{}\n' >"$STUB_CONFIG"
 
 # Deterministic hermetic toolchain shims (PATH order: stubs first, then the
 # core utilities the resolver itself needs: readlink/dirname/awk/sed/basename).
+# shellcheck disable=SC2016
 printf '%s\n' '#!/usr/bin/env bash' \
     'if [[ "${1:-}" == "version" ]]; then printf "go version go1.99.0-stub\n"; fi' \
     'exit 0' >"$STUBBIN/go"

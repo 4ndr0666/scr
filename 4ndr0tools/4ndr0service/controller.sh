@@ -197,6 +197,7 @@ main_controller() {
     source_all_services
     export_functions
     if ! declare -f run_verification >/dev/null 2>&1; then
+        # shellcheck source=./test/verify_environment.sh
         source "$PKG_PATH/test/verify_environment.sh"
     fi
     source_views
