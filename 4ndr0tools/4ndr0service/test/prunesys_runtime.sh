@@ -11,7 +11,7 @@ else
 fi
 source_file="$SUITE_DIR/prunesys"
 tmp_root="$(mktemp -d)"
-trap 'rm -rf "$tmp_root"' EXIT
+trap 'chmod -R u+rwx "$tmp_root" 2>/dev/null || true; rm -rf "$tmp_root"' EXIT
 
 pass=0
 fail=0
@@ -64,7 +64,9 @@ command mkdir -p "$c2/pkg" "$c2/bin" "$c2/work" \
     "$c2/home/.cache/node-gyp" \
     "$c2/home/.cache/electron" \
     "$c2/home/.cache/gem" \
-    "$c2/home/.cache/thumbnails"
+    "$c2/home/.cache/thumbnails" \
+    "$c2/home/proj/__pycache__" \
+    "$c2/home/unreadable_overlay"
 command touch \
     "$c2/home/.local/share/nvm/.cache/x" \
     "$c2/home/.local/share/rustup/tmp/x" \
@@ -75,7 +77,9 @@ command touch \
     "$c2/home/.cache/node-gyp/x" \
     "$c2/home/.cache/electron/x" \
     "$c2/home/.cache/gem/x" \
-    "$c2/home/.cache/thumbnails/x"
+    "$c2/home/.cache/thumbnails/x" \
+    "$c2/home/proj/__pycache__/a.pyc"
+if (( EUID != 0 )); then command chmod 000 "$c2/home/unreadable_overlay"; fi
 
 # Stub bundle that returns 10 when invoked without Gemfile
 cat >"$c2/bin/bundle" <<'STUB'
@@ -115,7 +119,8 @@ if [[ ! -e "$c2/home/.local/share/nvm/.cache" \
    && ! -e "$c2/home/.cache/node-gyp" \
    && ! -e "$c2/home/.cache/electron" \
    && ! -e "$c2/home/.cache/gem" \
-   && ! -e "$c2/home/.cache/thumbnails" ]]; then
+   && ! -e "$c2/home/.cache/thumbnails" \
+   && ! -e "$c2/home/proj/__pycache__" ]]; then
     pass_case "full-gamut caches (nvm/rustup/bun/pyenv/uv/node-gyp/electron/gem/thumbnails) pruned"
 else
     fail_case "one or more full-gamut cache dirs survived prune"

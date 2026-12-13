@@ -22,7 +22,7 @@ COMMON_SOURCED=1
 # this constant so the suite can never again ship mismatched version strings
 # (the baseline shipped "Ascension Protocol v8.3" in its header against
 # "v8.4" in its own usage output).
-export SUITE_VERSION="1.6.4"
+export SUITE_VERSION="1.6.5"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # [4NDR0666OS] AUTONOMIC MUTEX LOCK (USER-SCOPED)

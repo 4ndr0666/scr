@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.4).
+# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.5).
 set -euo pipefail
 
 # ── SUITE ROOT RESOLUTION (canonical, v1.5.1) ─────────────────────────────────
@@ -81,6 +81,7 @@ safe_rm_dir() {
     local target="$1"
     [[ -e "$target" ]] || return 0
     if ! rm -rf -- "$target"; then
+        echo "[ERROR] Failed to remove: $target" >&2
         prune_failed=1
     fi
 }
@@ -191,7 +192,8 @@ for _d in \
 done
 
 # Bounded home-wide __pycache__ sweep (single filesystem, prunes .git & node_modules)
-if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev \( -name '.git' -o -name 'node_modules' \) -prune -o -type d -name "__pycache__" -prune -exec rm -rf -- {} + 2>/dev/null; then
+if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev \( -name '.git' -o -name 'node_modules' -o -path "${DATA_DIR}/containers" -o -type d ! -readable \) -prune -o -type d -name "__pycache__" -prune -exec rm -rf -- {} + 2>/dev/null; then
+    echo "[ERROR] pycache sweep failed." >&2
     prune_failed=1
 fi
 
