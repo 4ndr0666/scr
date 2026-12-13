@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.5).
+# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.6).
 set -euo pipefail
 
 # ── SUITE ROOT RESOLUTION (canonical, v1.5.1) ─────────────────────────────────
@@ -32,7 +32,11 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
+_PYCACHE_LIST_FILE=""
+_PYCACHE_ERR_FILE=""
 cleanup() {
+    [[ -n "${_PYCACHE_LIST_FILE}" ]] && rm -f -- "${_PYCACHE_LIST_FILE}" 2>/dev/null || true
+    [[ -n "${_PYCACHE_ERR_FILE}" ]] && rm -f -- "${_PYCACHE_ERR_FILE}" 2>/dev/null || true
     echo "[+] Prune cleanup trap triggered. Exiting gracefully."
 }
 trap 'cleanup' EXIT INT TERM
@@ -86,6 +90,140 @@ safe_rm_dir() {
     fi
 }
 
+# Resolve an NVM alias or version prefix against descending-sorted installed versions.
+resolve_nvm_target() {
+    local nvm_root="$1"
+    local raw="$2"
+    shift 2
+    local -a installed=("$@")
+    local target depth=0 next_file normalized ver
+
+    target="$(printf '%s' "$raw" | tr -d '[:space:]')"
+    while (( depth < 8 )) && [[ -n "$target" ]]; do
+        ((++depth))
+        if [[ "$target" == "node" || "$target" == "stable" ]]; then
+            for ver in "${installed[@]}"; do
+                [[ "$ver" == *-* ]] && continue
+                printf '%s\n' "$ver"
+                return 0
+            done
+            return 0
+        fi
+        next_file="${nvm_root}/alias/${target}"
+        if [[ -f "$next_file" && -r "$next_file" ]]; then
+            target="$(tr -d '[:space:]' < "$next_file" 2>/dev/null || true)"
+            continue
+        fi
+        break
+    done
+
+    [[ -n "$target" ]] || return 0
+    normalized="$target"
+    if [[ "$normalized" =~ ^[0-9] ]]; then
+        normalized="v${normalized}"
+    fi
+    for ver in "${installed[@]}"; do
+        if [[ "$ver" == "$normalized" || "$ver" == "${normalized}."* ]]; then
+            printf '%s\n' "$ver"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Intelligent NVM multi-version pruning: preserves active node, default alias,
+# custom user aliases, and the latest patch of the top N installed stable majors.
+prune_nvm_versions() {
+    [[ "${PRUNESYS_NVM_PRUNE:-1}" == "1" ]] || return 0
+    local nvm_root="$1"
+    local versions_dir="${nvm_root}/versions/node"
+    [[ -d "$versions_dir" ]] || return 0
+
+    local keep_majors="${PRUNESYS_NVM_KEEP_MAJORS:-2}"
+    if [[ ! "$keep_majors" =~ ^[1-9][0-9]*$ ]]; then
+        keep_majors=2
+    fi
+
+    local -a raw_versions=()
+    local -a installed=()
+    local entry ver
+    shopt -s nullglob
+    for entry in "${versions_dir}"/v*; do
+        [[ -d "$entry" ]] && raw_versions+=("${entry##*/}")
+    done
+    shopt -u nullglob
+
+    (( ${#raw_versions[@]} > 1 )) || return 0
+
+    while IFS= read -r ver; do
+        [[ -n "$ver" ]] && installed+=("$ver")
+    done < <(printf '%s\n' "${raw_versions[@]}" | sort -Vr)
+
+    local -A keep=()
+    local -A seen_major=()
+    local kept_majors=0
+    local latest_stable=""
+    local major
+
+    # 1. Protect active Node binary if running from this NVM root
+    local active_bin=""
+    if [[ -n "${NVM_BIN:-}" && "${NVM_BIN}" == "${versions_dir}/"* ]]; then
+        active_bin="${NVM_BIN}"
+    elif command -v node >/dev/null 2>&1; then
+        active_bin="$(readlink -f "$(command -v node)" 2>/dev/null || true)"
+    fi
+    if [[ -n "$active_bin" && "$active_bin" == "${versions_dir}/"* ]]; then
+        ver="${active_bin#"${versions_dir}"/}"
+        ver="${ver%%/*}"
+        [[ -n "$ver" ]] && keep["$ver"]=1
+    fi
+
+    # 2. Protect latest patch of the top N stable major lines
+    for ver in "${installed[@]}"; do
+        [[ "$ver" == *-* ]] && continue
+        [[ -z "$latest_stable" ]] && latest_stable="$ver"
+        major="${ver#v}"
+        major="${major%%.*}"
+        if [[ -z "${seen_major[$major]:-}" && "$kept_majors" -lt "$keep_majors" ]]; then
+            seen_major["$major"]=1
+            keep["$ver"]=1
+            ((++kept_majors))
+        fi
+    done
+
+    # 3. Protect default alias and warn if behind latest installed stable
+    local default_ver=""
+    if [[ -f "${nvm_root}/alias/default" ]]; then
+        default_ver="$(resolve_nvm_target "$nvm_root" "default" "${installed[@]}")"
+        if [[ -n "$default_ver" ]]; then
+            keep["$default_ver"]=1
+            if [[ -n "$latest_stable" && "$default_ver" != "$latest_stable" ]]; then
+                echo "[WARN] NVM default alias (${default_ver}) is behind latest installed (${latest_stable}); run 'nvm alias default ${latest_stable}' to advance."
+            fi
+        fi
+    fi
+
+    # 4. Protect all custom user aliases in ${nvm_root}/alias/*
+    local alias_file alias_name alias_ver
+    shopt -s nullglob
+    for alias_file in "${nvm_root}"/alias/*; do
+        [[ -f "$alias_file" ]] || continue
+        alias_name="${alias_file##*/}"
+        [[ "$alias_name" == "default" ]] && continue
+        alias_ver="$(resolve_nvm_target "$nvm_root" "$alias_name" "${installed[@]}")"
+        [[ -n "$alias_ver" ]] && keep["$alias_ver"]=1
+    done
+    shopt -u nullglob
+
+    # 5. Remove unprotected stale versions
+    for ver in "${installed[@]}"; do
+        if [[ -z "${keep[$ver]:-}" ]]; then
+            echo " -> Pruning stale NVM Node ${ver}..."
+            safe_rm_dir "${versions_dir}/${ver}"
+        fi
+    done
+}
+
 # 1. NODE / JS / NVM / PNPM / BUN / ELECTRON PRUNE
 echo "[+] Pruning JS/Node/NVM/Bun/Electron artifacts..."
 run_prune_cmd "Yarn cache" yarn cache clean --all
@@ -97,6 +235,7 @@ run_prune_cmd "Bun cache" bun pm cache rm
 
 NVM_ROOT="${NVM_DIR:-${DATA_DIR}/nvm}"
 BUN_ROOT="${BUN_INSTALL:-${HOME}/.bun}"
+prune_nvm_versions "${NVM_ROOT}"
 for _d in \
     "${NVM_ROOT}/.cache" \
     "${BUN_ROOT}/install/cache" \
@@ -191,10 +330,56 @@ for _d in \
     safe_rm_dir "$_d"
 done
 
-# Bounded home-wide __pycache__ sweep (single filesystem, prunes .git & node_modules)
-if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev \( -name '.git' -o -name 'node_modules' -o -path "${DATA_DIR}/containers" -o -type d ! -readable \) -prune -o -type d -name "__pycache__" -prune -exec rm -rf -- {} + 2>/dev/null; then
-    echo "[ERROR] pycache sweep failed." >&2
-    prune_failed=1
+# Bounded home-wide __pycache__ sweep (single filesystem, prunes unsearchable/virtual trees)
+_PYCACHE_LIST_FILE="$(mktemp)"
+_PYCACHE_ERR_FILE="$(mktemp)"
+_pycache_rc=0
+if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev -ignore_readdir_race \
+    \( -name '.git' -o -name 'node_modules' \
+       -o -path "${DATA_DIR}/containers" -o -path "${DATA_DIR}/flatpak" -o -path "${DATA_DIR}/Trash" \
+       -o -path "${CACHE_DIR}/doc" -o -path "${HOME}/.gvfs" \
+       -o -type d \( ! -readable -o ! -executable \) \) -prune \
+    -o -type d -name "__pycache__" -prune -print0 \
+    >"${_PYCACHE_LIST_FILE}" 2>"${_PYCACHE_ERR_FILE}"; then
+    _pycache_rc=$?
+fi
+
+if (( _pycache_rc != 0 )); then
+    _fatal_err=0
+    _skip_err_count=0
+    _first_skip_err=""
+    if (( _pycache_rc == 124 )) || [[ ! -s "${_PYCACHE_ERR_FILE}" ]]; then
+        _fatal_err=1
+    else
+        while IFS= read -r _err_line; do
+            [[ -n "$_err_line" ]] || continue
+            if [[ "$_err_line" == *"Permission denied"* || "$_err_line" == *"No such file or directory"* ]]; then
+                ((_skip_err_count++)) || true
+                [[ -z "$_first_skip_err" ]] && _first_skip_err="$_err_line"
+            else
+                _fatal_err=1
+                echo "[ERROR] pycache sweep: ${_err_line}" >&2
+            fi
+        done < "${_PYCACHE_ERR_FILE}"
+    fi
+    if (( _fatal_err != 0 )); then
+        echo "[ERROR] pycache sweep failed (rc=${_pycache_rc})." >&2
+        prune_failed=1
+    elif (( _skip_err_count > 0 )); then
+        echo "[WARN] pycache sweep skipped ${_skip_err_count} unreadable/transient path(s) (first: ${_first_skip_err})"
+    fi
+fi
+
+_ro_pyc_count=0
+while IFS= read -r -d '' _pyc; do
+    if [[ -w "$_pyc" && -w "${_pyc%/*}" ]]; then
+        safe_rm_dir "$_pyc"
+    else
+        ((_ro_pyc_count++)) || true
+    fi
+done < "${_PYCACHE_LIST_FILE}"
+if (( _ro_pyc_count > 0 )); then
+    echo "[WARN] pycache sweep skipped ${_ro_pyc_count} read-only __pycache__ dir(s)."
 fi
 
 # 7. DESKTOP / XDG TRANSIENT CACHES

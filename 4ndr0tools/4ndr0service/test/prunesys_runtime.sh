@@ -51,8 +51,8 @@ else
     fail_case "bounded prune failure propagates: expected rc=1, got rc=$rc1"
 fi
 
-# Case 2: Missing optional tools (docker/conda) & no-Gemfile bundle skip cleanly (rc=0)
-# and XDG/NVM/Rustup/Bun/Pyenv/Thumbnails caches are cleaned.
+# Case 2: Missing optional tools (docker/conda), no-Gemfile bundle, unreadable/unsearchable
+# dirs, and read-only __pycache__ parents skip cleanly (rc=0) while full-gamut caches are cleaned.
 c2="$tmp_root/c2"
 command mkdir -p "$c2/pkg" "$c2/bin" "$c2/work" \
     "$c2/home/.local/share/nvm/.cache" \
@@ -66,7 +66,9 @@ command mkdir -p "$c2/pkg" "$c2/bin" "$c2/work" \
     "$c2/home/.cache/gem" \
     "$c2/home/.cache/thumbnails" \
     "$c2/home/proj/__pycache__" \
-    "$c2/home/unreadable_overlay"
+    "$c2/home/unreadable_overlay" \
+    "$c2/home/unsearchable_dir/inner" \
+    "$c2/home/ro_parent/__pycache__"
 command touch \
     "$c2/home/.local/share/nvm/.cache/x" \
     "$c2/home/.local/share/rustup/tmp/x" \
@@ -78,8 +80,13 @@ command touch \
     "$c2/home/.cache/electron/x" \
     "$c2/home/.cache/gem/x" \
     "$c2/home/.cache/thumbnails/x" \
-    "$c2/home/proj/__pycache__/a.pyc"
-if (( EUID != 0 )); then command chmod 000 "$c2/home/unreadable_overlay"; fi
+    "$c2/home/proj/__pycache__/a.pyc" \
+    "$c2/home/ro_parent/__pycache__/b.pyc"
+if (( EUID != 0 )); then
+    command chmod 000 "$c2/home/unreadable_overlay"
+    command chmod 0400 "$c2/home/unsearchable_dir"
+    command chmod 0555 "$c2/home/ro_parent/__pycache__" "$c2/home/ro_parent"
+fi
 
 # Stub bundle that returns 10 when invoked without Gemfile
 cat >"$c2/bin/bundle" <<'STUB'
@@ -105,9 +112,9 @@ set +e
 rc2=$?
 set -e
 if [[ "$rc2" -eq 0 ]]; then
-    pass_case "missing optional tools and no-Gemfile bundle skip cleanly: rc=0"
+    pass_case "missing optional tools, unsearchable dirs, and ro __pycache__ skip cleanly: rc=0"
 else
-    fail_case "missing optional tools and no-Gemfile bundle: expected rc=0, got rc=$rc2"
+    fail_case "missing optional tools/unsearchable/ro __pycache__: expected rc=0, got rc=$rc2"
 fi
 
 if [[ ! -e "$c2/home/.local/share/nvm/.cache" \
@@ -124,6 +131,57 @@ if [[ ! -e "$c2/home/.local/share/nvm/.cache" \
     pass_case "full-gamut caches (nvm/rustup/bun/pyenv/uv/node-gyp/electron/gem/thumbnails) pruned"
 else
     fail_case "one or more full-gamut cache dirs survived prune"
+fi
+
+# Case 3: Intelligent NVM multi-version pruning preserves default, custom aliases,
+# and latest patch of top N stable majors while pruning stale minors/alphas and warning on stale default.
+c3="$tmp_root/c3"
+nvm3="$c3/home/.local/share/nvm"
+command mkdir -p "$c3/pkg" "$c3/bin" "$c3/work" "$nvm3/alias" \
+    "$nvm3/versions/node/v20.20.2/bin" \
+    "$nvm3/versions/node/v22.11.0/bin" \
+    "$nvm3/versions/node/v22.23.5/bin" \
+    "$nvm3/versions/node/v24.21.0/bin" \
+    "$nvm3/versions/node/v24.22.1/bin" \
+    "$nvm3/versions/node/v26.14.0/bin" \
+    "$nvm3/versions/node/v26.15.0/bin" \
+    "$nvm3/versions/node/v27.0.0-alpha.0.2.0/bin"
+printf '22.11.0\n' >"$nvm3/alias/default"
+printf 'v20.20.2\n' >"$nvm3/alias/work"
+
+cat >"$c3/pkg/common.sh" <<'COMMON3'
+#!/usr/bin/env bash
+# 4ndr0service suite sentinel (canonical resolver contract, v1.5.1)
+run_bounded() { shift 2; "$@"; }
+COMMON3
+command cp "$source_file" "$c3/pkg/prunesys"
+command chmod +x "$c3/pkg/prunesys"
+
+set +e
+out3="$(cd "$c3/work" && HOME="$c3/home" XDG_CACHE_HOME="$c3/home/.cache" XDG_DATA_HOME="$c3/home/.local/share" \
+    NVM_DIR="$nvm3" PRUNESYS_NVM_KEEP_MAJORS=2 PATH="$c3/bin:/usr/bin:/bin" \
+    command bash "$c3/pkg/prunesys" 2>&1)"
+rc3=$?
+set -e
+
+if [[ "$rc3" -eq 0 \
+   && -d "$nvm3/versions/node/v26.15.0" \
+   && -d "$nvm3/versions/node/v24.22.1" \
+   && -d "$nvm3/versions/node/v22.11.0" \
+   && -d "$nvm3/versions/node/v20.20.2" \
+   && ! -e "$nvm3/versions/node/v22.23.5" \
+   && ! -e "$nvm3/versions/node/v24.21.0" \
+   && ! -e "$nvm3/versions/node/v26.14.0" \
+   && ! -e "$nvm3/versions/node/v27.0.0-alpha.0.2.0" ]]; then
+    pass_case "NVM multi-version prune keeps default/aliases/top-2 majors and removes stale builds"
+else
+    fail_case "NVM multi-version prune mismatch (rc=$rc3)"
+fi
+
+if [[ "$out3" == *"nvm alias default v26.15.0"* ]]; then
+    pass_case "NVM stale default alias warning emitted"
+else
+    fail_case "NVM stale default alias warning missing"
 fi
 
 printf 'GUPv5.3.1 prunesys runtime proof: %d passed, %d failed\n' "$pass" "$fail"
