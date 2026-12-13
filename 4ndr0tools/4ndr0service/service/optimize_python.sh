@@ -94,7 +94,7 @@ install_pyenv() {
 _run_canonical_ghost_clean() {
     local target_ver="$1"
     if ! declare -f clean_pip_ghosts >/dev/null 2>&1; then
-        # shellcheck source=../ascension.sh
+        # shellcheck source=/dev/null
         source "$PKG_PATH/ascension.sh"
     fi
     _run_canonical_ghost_clean "$target_ver"

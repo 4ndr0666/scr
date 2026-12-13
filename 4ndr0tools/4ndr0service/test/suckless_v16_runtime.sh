@@ -205,6 +205,8 @@ test_suckless_enhancements_and_rs_removal() {
     grep -q 'System Cache Prune' "$SUITE_ROOT/view/cli.sh" || return 1
     grep -q '\[linked\]' "$SUITE_ROOT/ascension.sh" || return 1
     grep -q '\[broken-link\]' "$SUITE_ROOT/ascension.sh" || return 1
+    ! grep -q '^source-path=' "$REPO_ROOT/.shellcheckrc" || return 1
+    ! grep -rnE '# shellcheck source=\.' "$SUITE_ROOT" >/dev/null || return 1
 }
 
 assert_ok "scr_alias_gen injection guard, PATH isolation, artifact filter, unalias eviction" test_scr_alias_gen

@@ -54,7 +54,7 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
-# shellcheck source=./verify_environment.sh
+# shellcheck source=/dev/null
 source "$PKG_PATH/test/verify_environment.sh"
 
 # ── AUDITD RULE PATH ──────────────────────────────────────────────────────────

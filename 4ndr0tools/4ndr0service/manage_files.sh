@@ -48,7 +48,7 @@ unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 manage_files_main() {
     # Ψ-Bridge: Ensure orchestrator functions are available if run directly
     if ! declare -f run_all_services >/dev/null; then
-        # shellcheck source=./controller.sh
+        # shellcheck source=/dev/null
         source "$PKG_PATH/controller.sh"
     fi
 

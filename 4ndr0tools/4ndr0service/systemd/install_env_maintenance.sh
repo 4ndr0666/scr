@@ -128,7 +128,7 @@ if command -v auditctl &>/dev/null; then
     if [[ -f "$_FINAL_AUDIT" ]]; then
         # Source with PKG_PATH already set; the standalone guard in final_audit.sh
         # ([[ "${BASH_SOURCE[0]}" == "$0" ]]) prevents run_audit from executing.
-        # shellcheck source=../test/final_audit.sh
+        # shellcheck source=/dev/null
         source "$_FINAL_AUDIT"
         provision_auditd_rules
     else

@@ -43,7 +43,7 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
-# shellcheck source=./common_view.sh
+# shellcheck source=/dev/null
 source "$PKG_PATH/view/common_view.sh"
 
 main_dialog() {

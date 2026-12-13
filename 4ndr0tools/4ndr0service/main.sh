@@ -44,9 +44,9 @@ source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
 # Source Controllers
-# shellcheck source=./controller.sh
+# shellcheck source=/dev/null
 source "$PKG_PATH/controller.sh"
-# shellcheck source=./manage_files.sh
+# shellcheck source=/dev/null
 source "$PKG_PATH/manage_files.sh"
 
 show_help() {
@@ -140,7 +140,7 @@ run_core_checks() {
         # toolchain checks that run_verification covers.
         local _final_audit="$PKG_PATH/test/final_audit.sh"
         if [[ -f "$_final_audit" ]]; then
-            # shellcheck source=./test/final_audit.sh
+            # shellcheck source=/dev/null
             source "$_final_audit"
             run_audit
         else

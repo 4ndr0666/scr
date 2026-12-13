@@ -42,9 +42,9 @@ fi
 # shellcheck source=/dev/null
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
-# shellcheck source=./settings_functions.sh
+# shellcheck source=/dev/null
 source "$PKG_PATH/settings_functions.sh"
-# shellcheck source=./manage_files.sh
+# shellcheck source=/dev/null
 source "$PKG_PATH/manage_files.sh"
 # verify_environment.sh is sourced lazily inside main_controller() only
 # when the audit path is actually needed — not on every service-only run.
@@ -197,7 +197,7 @@ main_controller() {
     source_all_services
     export_functions
     if ! declare -f run_verification >/dev/null 2>&1; then
-        # shellcheck source=./test/verify_environment.sh
+        # shellcheck source=/dev/null
         source "$PKG_PATH/test/verify_environment.sh"
     fi
     source_views

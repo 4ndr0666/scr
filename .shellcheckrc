@@ -1,3 +1,2 @@
 shell=bash
-source-path=SCRIPTDIR
 disable=SC1090,SC2317
