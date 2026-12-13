@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
-# Paradigm: POSIX shell utility — idempotent host cache maintenance.
+# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.4).
 set -euo pipefail
 
 # ── SUITE ROOT RESOLUTION (canonical, v1.5.1) ─────────────────────────────────
-# The suite root is the directory containing common.sh, resolved from THIS
-# file's own physical location — never from the caller's current working
-# directory. An inherited PKG_PATH is honored only when this file is being
-# SOURCED and that path is valid (the sandbox/test contract); executed entry
-# points always self-resolve, so a stale exported PKG_PATH can never silently
-# redirect the suite to a foreign copy. Every self-resolved candidate must
-# carry the 4ndr0service sentinel — an unrelated common.sh in a parent
-# directory can never be adopted.
 if [[ "${BASH_SOURCE[0]}" != "$0" && -n "${PKG_PATH:-}" && -f "${PKG_PATH}/common.sh" ]]; then
     :   # sourced with a valid suite context — honor it
 else
@@ -50,6 +42,8 @@ echo "Starting APEX-Compliant Non-Destructive System Prune"
 echo "========================================================"
 
 prune_failed=0
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 run_prune() {
     local name="$1"
@@ -74,59 +68,136 @@ record_prune() {
     fi
 }
 
-# 1. NODE / JS PRUNE
-echo "[+] Pruning JS/Node artifacts..."
-record_prune run_prune "Yarn cache" yarn cache clean --all || true
-record_prune run_prune "NPM cache" npm cache clean --force || true
-if ! rm -rf "${HOME}/.cache/yarn"; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.yarn/cache"; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.npm/_cacache" 2>/dev/null; then prune_failed=1; fi
+run_prune_cmd() {
+    local name="$1"
+    shift
+    if ! command -v "$1" >/dev/null 2>&1; then
+        return 0
+    fi
+    record_prune run_prune "$name" "$@" || true
+}
 
-# 2. CARGO / RUST PRUNE (XDG-aligned)
-echo "[+] Pruning Cargo (Rust) caches..."
-CARGO_DIR="${CARGO_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/cargo}"
-chmod -R u+w "${CARGO_DIR}/registry/cache" 2>/dev/null || true
-chmod -R u+w "${CARGO_DIR}/registry/src" 2>/dev/null || true
-chmod -R u+w "${CARGO_DIR}/git" 2>/dev/null || true
-if ! rm -rf -- "${CARGO_DIR}/registry/cache"; then prune_failed=1; fi
-if ! rm -rf -- "${CARGO_DIR}/registry/src"; then prune_failed=1; fi
-if ! rm -rf -- "${CARGO_DIR}/git/db"; then prune_failed=1; fi
-if ! rm -rf -- "${CARGO_DIR}/git/checkouts"; then prune_failed=1; fi
+safe_rm_dir() {
+    local target="$1"
+    [[ -e "$target" ]] || return 0
+    if ! rm -rf -- "$target"; then
+        prune_failed=1
+    fi
+}
 
-# 3. RUBY (GEM & BUNDLER) PRUNE
+# 1. NODE / JS / NVM / PNPM / BUN / ELECTRON PRUNE
+echo "[+] Pruning JS/Node/NVM/Bun/Electron artifacts..."
+run_prune_cmd "Yarn cache" yarn cache clean --all
+run_prune_cmd "NPM cache" npm cache clean --force
+if command -v pnpm >/dev/null 2>&1 && pnpm --version >/dev/null 2>&1; then
+    record_prune run_prune "PNPM store" pnpm store prune || true
+fi
+run_prune_cmd "Bun cache" bun pm cache rm
+
+NVM_ROOT="${NVM_DIR:-${DATA_DIR}/nvm}"
+BUN_ROOT="${BUN_INSTALL:-${HOME}/.bun}"
+for _d in \
+    "${NVM_ROOT}/.cache" \
+    "${BUN_ROOT}/install/cache" \
+    "${HOME}/.yarn/cache" \
+    "${HOME}/.npm/_cacache" \
+    "${HOME}/.npm/_npx" \
+    "${HOME}/.node-gyp" \
+    "${CACHE_DIR}/yarn" \
+    "${CACHE_DIR}/npm" \
+    "${CACHE_DIR}/node" \
+    "${CACHE_DIR}/node-gyp" \
+    "${CACHE_DIR}/electron" \
+    "${CACHE_DIR}/electron-builder" \
+    "${CACHE_DIR}/bun" \
+    "${CACHE_DIR}/tsx" \
+    "${CACHE_DIR}/typescript"; do
+    safe_rm_dir "$_d"
+done
+
+# 2. CARGO / RUSTUP PRUNE (XDG-aligned; preserves binaries & toolchains)
+echo "[+] Pruning Cargo & Rustup transient caches..."
+CARGO_DIR="${CARGO_HOME:-${DATA_DIR}/cargo}"
+RUSTUP_DIR="${RUSTUP_HOME:-${DATA_DIR}/rustup}"
+chmod -R u+w "${CARGO_DIR}/registry/cache" "${CARGO_DIR}/registry/src" "${CARGO_DIR}/git" 2>/dev/null || true
+for _d in \
+    "${CARGO_DIR}/registry/cache" \
+    "${CARGO_DIR}/registry/src" \
+    "${CARGO_DIR}/git/db" \
+    "${CARGO_DIR}/git/checkouts" \
+    "${RUSTUP_DIR}/tmp" \
+    "${RUSTUP_DIR}/downloads"; do
+    safe_rm_dir "$_d"
+done
+
+# 3. RUBY (GEM, BUNDLER, RBENV, RVM) PRUNE
 echo "[+] Pruning Ruby, Bundler, and Gem caches..."
-record_prune run_prune "Ruby Gems" gem cleanup -q || true
-record_prune run_prune "Bundler" bundle clean --force || true
-if ! rm -rf "${HOME}/.bundle/cache"; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.rbenv/cache" 2>/dev/null; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.rvm/archives" 2>/dev/null; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.rvm/src" 2>/dev/null; then prune_failed=1; fi
+run_prune_cmd "Ruby Gems" gem cleanup -q
+if [[ -f Gemfile ]]; then
+    run_prune_cmd "Bundler" bundle clean --force
+fi
+for _d in \
+    "${HOME}/.bundle/cache" \
+    "${CACHE_DIR}/gem" \
+    "${RBENV_ROOT:-$HOME/.rbenv}/cache" \
+    "${HOME}/.rvm/archives" \
+    "${HOME}/.rvm/src"; do
+    safe_rm_dir "$_d"
+done
+shopt -s nullglob
+for _gem_cache in "${DATA_DIR}"/gem/ruby/*/cache; do
+    safe_rm_dir "$_gem_cache"
+done
+shopt -u nullglob
 
 # 4. GO (GOLANG) PRUNE
 echo "[+] Pruning Go module and build caches..."
-record_prune run_prune "Go caches" go clean -cache -testcache -fuzzcache -modcache || true
-GOPATH_DIR="${GOPATH:-${XDG_DATA_HOME:-$HOME/.local/share}/go}"
-GOMOD_DIR="${GOMODCACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/go/mod}"
+run_prune_cmd "Go caches" go clean -cache -testcache -fuzzcache -modcache
+GOPATH_DIR="${GOPATH:-${DATA_DIR}/go}"
+GOMOD_DIR="${GOMODCACHE:-${CACHE_DIR}/go/mod}"
 chmod -R u+w "${GOPATH_DIR}/pkg/mod" "${GOMOD_DIR}" 2>/dev/null || true
-if ! rm -rf -- "${GOPATH_DIR}/pkg/mod" "${GOMOD_DIR}" 2>/dev/null; then prune_failed=1; fi
-if ! rm -rf -- "${XDG_CACHE_HOME:-$HOME/.cache}/go-build" 2>/dev/null; then prune_failed=1; fi
+safe_rm_dir "${GOPATH_DIR}/pkg/mod"
+safe_rm_dir "${GOMOD_DIR}"
+safe_rm_dir "${CACHE_DIR}/go-build"
 
 # 5. DOCKER / PODMAN PRUNE
 echo "[+] Pruning Container artifacts..."
-record_prune run_prune "Docker system" docker system prune -f || true
-record_prune run_prune "Docker builder" docker builder prune -f || true
-record_prune run_prune "Podman system" podman system prune -f || true
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    record_prune run_prune "Docker system" docker system prune -f || true
+    record_prune run_prune "Docker builder" docker builder prune -f || true
+fi
+run_prune_cmd "Podman system" podman system prune -f
 
-# 6. PYTHON (PIP, POETRY, CONDA) PRUNE
+# 6. PYTHON (PIP, UV, PIPX, POETRY, CONDA, PYENV, PYCACHE) PRUNE
 echo "[+] Pruning Python caches..."
-record_prune run_prune "Pip cache" pip cache purge || true
-record_prune run_prune "Pip3 cache" pip3 cache purge || true
-record_prune run_prune "Poetry cache" poetry cache clear --all pypi -n || true
-record_prune run_prune "Conda cache" conda clean --all -y || true
-if ! rm -rf "${HOME}/.cache/pip"; then prune_failed=1; fi
-# GUP 4.2: the home-wide __pycache__ sweep is the one unbounded filesystem
-# walk in this script — a large HOME could previously stall the prune forever.
-if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev \( -name '.git' -o -name 'node_modules' \) -prune -o -type d -name "__pycache__" -prune -exec rm -rf -- {} + 2>/dev/null; then prune_failed=1; fi
+run_prune_cmd "Pip cache" pip cache purge
+run_prune_cmd "Pip3 cache" pip3 cache purge
+run_prune_cmd "uv cache" uv cache clean
+run_prune_cmd "Poetry cache" poetry cache clear --all pypi -n
+run_prune_cmd "Conda cache" conda clean --all -y
+
+PYENV_DIR="${PYENV_ROOT:-${DATA_DIR}/pyenv}"
+for _d in \
+    "${PYENV_DIR}/cache" \
+    "${CACHE_DIR}/pip" \
+    "${CACHE_DIR}/uv" \
+    "${CACHE_DIR}/pipx" \
+    "${CACHE_DIR}/pypoetry" \
+    "${CACHE_DIR}/mypy" \
+    "${CACHE_DIR}/ruff" \
+    "${CACHE_DIR}/pre-commit" \
+    "${CACHE_DIR}/pytest_cache"; do
+    safe_rm_dir "$_d"
+done
+
+# Bounded home-wide __pycache__ sweep (single filesystem, prunes .git & node_modules)
+if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev \( -name '.git' -o -name 'node_modules' \) -prune -o -type d -name "__pycache__" -prune -exec rm -rf -- {} + 2>/dev/null; then
+    prune_failed=1
+fi
+
+# 7. DESKTOP / XDG TRANSIENT CACHES
+echo "[+] Pruning XDG transient caches (thumbnails)..."
+safe_rm_dir "${CACHE_DIR}/thumbnails"
 
 if (( prune_failed != 0 )); then
     echo "[ERROR] One or more prune operations failed." >&2
