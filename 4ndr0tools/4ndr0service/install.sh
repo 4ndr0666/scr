@@ -286,7 +286,11 @@ log_step "Running post-install verification (--report)..."
 if [[ "$DRY_RUN" == "false" ]]; then
     if [[ -n "${SUDO_USER:-}" ]]; then
         _sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
-        sudo -u "$SUDO_USER" HOME="$_sudo_home" \
+        _sudo_uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+        sudo -u "$SUDO_USER" \
+            HOME="$_sudo_home" \
+            XDG_RUNTIME_DIR="/run/user/${_sudo_uid}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_sudo_uid}/bus" \
             "$INSTALL_LOCATION/main.sh" --report \
             || { log_error "--report verification failed; installation aborted."; exit 1; }
     else
