@@ -91,13 +91,21 @@ clean_pip_ghosts() {
         # unquoted patterns) but never removed by rm, while the success log
         # claimed "N artifact(s) removed". Only the variable is quoted now;
         # both wildcards are live glob characters.
-        sudo rm -rf "${site_pkgs}"/~irtual* 2>/dev/null || { local rc=$?; log_error "Failed removing ~irtual ghosts"; return "$rc"; }
-        sudo rm -rf "${site_pkgs}"/-irtual* 2>/dev/null || { local rc=$?; log_error "Failed removing -irtual ghosts"; return "$rc"; }
-        sudo rm -rf "${site_pkgs}"/*virtualenvondemand* 2>/dev/null || { local rc=$?; log_error "Failed removing virtualenvondemand ghosts"; return "$rc"; }
-        sudo rm -rf "${site_pkgs}"/*virtualenv-tools3* 2>/dev/null || { local rc=$?; log_error "Failed removing virtualenv-tools3 ghosts"; return "$rc"; }
+        local -a _rm_cmd=(rm -rf)
+        local -a _chown_cmd=(chown -R)
+        if [[ ! -w "$site_pkgs" ]]; then
+            _rm_cmd=(sudo rm -rf)
+            _chown_cmd=(sudo chown -R)
+        fi
+        "${_rm_cmd[@]}" "${site_pkgs}"/~irtual* 2>/dev/null || { local rc=$?; log_error "Failed removing ~irtual ghosts"; return "$rc"; }
+        "${_rm_cmd[@]}" "${site_pkgs}"/-irtual* 2>/dev/null || { local rc=$?; log_error "Failed removing -irtual ghosts"; return "$rc"; }
+        "${_rm_cmd[@]}" "${site_pkgs}"/*virtualenvondemand* 2>/dev/null || { local rc=$?; log_error "Failed removing virtualenvondemand ghosts"; return "$rc"; }
+        "${_rm_cmd[@]}" "${site_pkgs}"/*virtualenv-tools3* 2>/dev/null || { local rc=$?; log_error "Failed removing virtualenv-tools3 ghosts"; return "$rc"; }
 
-        sudo chown -R "${REAL_USER}:${REAL_USER}" \
-            "${USER_HOME}/.local/share/pyenv/versions/${py_version}" 2>/dev/null || { local rc=$?; log_error "Failed reclaiming Python ownership"; return "$rc"; }
+        if [[ ! -w "$site_pkgs" ]]; then
+            "${_chown_cmd[@]}" "${REAL_USER}:${REAL_USER}" \
+                "${USER_HOME}/.local/share/pyenv/versions/${py_version}" 2>/dev/null || { local rc=$?; log_error "Failed reclaiming Python ownership"; return "$rc"; }
+        fi
 
         log_info "Corruption detected — purging pip cache and reinstalling build tools..."
         run_bounded 120 "pip cache purge" python -m pip cache purge 2>/dev/null || { local rc=$?; log_error "Failed purging pip cache"; return "$rc"; }
@@ -234,10 +242,18 @@ list_hive_tools() {
         echo -e "${C_GREEN}Registered in config.json:${C_RESET}"
         for t in "${cfg_tools[@]}"; do
             [[ -z "$t" ]] && continue
+            local _link_state="[unlinked]"
+            if [[ -L "${BIN_TARGET}/${t}" ]]; then
+                if [[ -e "${BIN_TARGET}/${t}" ]]; then
+                    _link_state="[linked]"
+                else
+                    _link_state="[broken-link]"
+                fi
+            fi
             if [[ -d "${VENV_HOME}/${t}" ]]; then
-                echo -e "  ${C_GREEN}✔${C_RESET}  $t  (venv present)"
+                echo -e "  ${C_GREEN}✔${C_RESET}  $t  (venv present) ${_link_state}"
             else
-                echo -e "  ${C_YELLOW}!${C_RESET}  $t  (config entry but NO venv — orphaned reference)"
+                echo -e "  ${C_YELLOW}!${C_RESET}  $t  (config entry but NO venv — orphaned reference) ${_link_state}"
             fi
         done
     fi

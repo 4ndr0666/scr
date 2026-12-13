@@ -43,72 +43,8 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
-# ── AUDIT HELPER ──────────────────────────────────────────────────────────────
-# Q1 FIX: Option 9 now runs run_audit() from final_audit.sh (full audit:
-# env + systemd + auditd + pacman) not bare run_verification(). Inline source.
-_run_full_audit() {
-    local _fa="$PKG_PATH/test/final_audit.sh"
-    if [[ -f "$_fa" ]]; then
-        # shellcheck source=/dev/null
-        source "$_fa"
-        run_audit
-    else
-        log_warn "final_audit.sh not found at $_fa — falling back to run_verification"
-        if declare -f run_verification >/dev/null 2>&1; then
-            run_verification
-        else
-            source "$PKG_PATH/test/verify_environment.sh"
-            run_verification
-        fi
-    fi
-}
-
-# ── ASCENSION INLINE HELPERS ──────────────────────────────────────────────────
-# ISSUE-06 FIX: source payloads inline instead of forking subprocesses.
-# Eliminates mutex re-acquisition deadlock risk on every ascension/purge call.
-_ensure_asc_loaded() {
-    if ! declare -f run_sync >/dev/null 2>&1; then
-        local _asc="$PKG_PATH/ascension.sh"
-        if [[ -f "$_asc" ]]; then
-            # shellcheck source=/dev/null
-            source "$_asc"
-        else
-            log_warn "ascension.sh not found at $_asc"
-            return 1
-        fi
-    fi
-}
-
-_ensure_purge_loaded() {
-    if ! declare -f run_purge >/dev/null 2>&1; then
-        local _purge="$PKG_PATH/purge_matrix.sh"
-        if [[ -f "$_purge" ]]; then
-            # shellcheck source=/dev/null
-            source "$_purge"
-        else
-            log_warn "purge_matrix.sh not found at $_purge"
-            return 1
-        fi
-    fi
-}
-
-# ── MENU DISPATCH RESILIENCE ─────────────────────────────────────────────
-# Crash-resilience fix: a failed service/action must not terminate the whole
-# interactive session (baseline: any non-zero return killed the dialog loop
-# via set -e). Same helper contract as view/cli.sh.
-_run_menu_action() {
-    local label="$1"
-    shift
-    # `cmd || rc=$?` (not `local rc=$?` after a bare if): an if-statement
-    # with no else branch returns 0 even when its condition failed, which
-    # would mask the true service exit code in the log line.
-    local rc=0
-    "$@" || rc=$?
-    if (( rc != 0 )); then
-        log_error "Menu action '$label' failed (rc=$rc) — returning to menu."
-    fi
-    return 0
-}
+# shellcheck source=./common_view.sh
+source "$PKG_PATH/view/common_view.sh"
 
 main_dialog() {
     # D-08 ACTIVATION: interactive sessions run in recoverable mode — see
@@ -140,7 +76,7 @@ main_dialog() {
         # v1.5.0: NVM Optimization inserted as 5 (Node's prerequisite service,
         # now also directly reachable); subsequent entries renumbered.
         REPLY=$(dialog --stdout --title "4ndr0666OS | 4ndr0service" \
-            --menu "Main Menu: Operational Vectors" 30 70 18 \
+            --menu "Main Menu: Operational Vectors" 32 70 20 \
             1  "Go Optimization" \
             2  "Ruby Optimization" \
             3  "Cargo Optimization" \
@@ -156,8 +92,10 @@ main_dialog() {
             13 "Remove Isolated Python Tool" \
             14 "List Injected Hive Tools" \
             15 "Deep Clean: Remove Dead Artifacts" \
-            16 "File Management" \
-            17 "Settings" \
+            16 "System Cache Prune (prunesys)" \
+            17 "Rebuild SCR Zsh Aliases" \
+            18 "File Management" \
+            19 "Settings" \
             0  "Exit") || break
 
         clear
@@ -249,8 +187,10 @@ main_dialog() {
             fi
             ;;
 
-        16) manage_files_main ;;
-        17) modify_settings ;;
+        16) _run_menu_action "System Cache Prune" _run_prunesys ;;
+        17) _run_menu_action "Rebuild SCR Zsh Aliases" _run_scr_alias_rebuild ;;
+        18) manage_files_main ;;
+        19) modify_settings ;;
 
         0)
             log_info "Goodbye, Operator."

@@ -72,15 +72,13 @@ optimize_ruby_service() {
     ensure_dir "$gem_hive_bin"
 
     # 3. Toolchain Synchronization
-    local tools_json
-    # SC2155 compliance
-    tools_json=$(jq -r '(.ruby_gems // [])[]' "$CONFIG_FILE")
-    local -a r_gems
-    mapfile -t r_gems <<< "$tools_json"
+    local -a r_gems=()
+    mapfile -t r_gems < <(jq -r '(.ruby_gems // [])[]' "$CONFIG_FILE")
 
     if [[ ${#r_gems[@]} -gt 0 ]]; then
         log_info "Synchronizing Ruby Gems..."
         for gem in "${r_gems[@]}"; do
+            [[ -z "$gem" ]] && continue
             # We omit --user-install to force installation into our exported GEM_HOME
             if ! gem list -i "$gem" &>/dev/null; then
                 log_info "Deploying Gem: $gem"

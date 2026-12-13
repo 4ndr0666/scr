@@ -82,15 +82,16 @@ if ! rm -rf "${HOME}/.cache/yarn"; then prune_failed=1; fi
 if ! rm -rf "${HOME}/.yarn/cache"; then prune_failed=1; fi
 if ! rm -rf "${HOME}/.npm/_cacache" 2>/dev/null; then prune_failed=1; fi
 
-# 2. CARGO / RUST PRUNE
+# 2. CARGO / RUST PRUNE (XDG-aligned)
 echo "[+] Pruning Cargo (Rust) caches..."
-chmod -R u+w "${HOME}/.cargo/registry/cache" 2>/dev/null || true
-chmod -R u+w "${HOME}/.cargo/registry/src" 2>/dev/null || true
-chmod -R u+w "${HOME}/.cargo/git" 2>/dev/null || true
-if ! rm -rf "${HOME}/.cargo/registry/cache"; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.cargo/registry/src"; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.cargo/git/db"; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.cargo/git/checkouts"; then prune_failed=1; fi
+CARGO_DIR="${CARGO_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/cargo}"
+chmod -R u+w "${CARGO_DIR}/registry/cache" 2>/dev/null || true
+chmod -R u+w "${CARGO_DIR}/registry/src" 2>/dev/null || true
+chmod -R u+w "${CARGO_DIR}/git" 2>/dev/null || true
+if ! rm -rf -- "${CARGO_DIR}/registry/cache"; then prune_failed=1; fi
+if ! rm -rf -- "${CARGO_DIR}/registry/src"; then prune_failed=1; fi
+if ! rm -rf -- "${CARGO_DIR}/git/db"; then prune_failed=1; fi
+if ! rm -rf -- "${CARGO_DIR}/git/checkouts"; then prune_failed=1; fi
 
 # 3. RUBY (GEM & BUNDLER) PRUNE
 echo "[+] Pruning Ruby, Bundler, and Gem caches..."
@@ -104,10 +105,11 @@ if ! rm -rf "${HOME}/.rvm/src" 2>/dev/null; then prune_failed=1; fi
 # 4. GO (GOLANG) PRUNE
 echo "[+] Pruning Go module and build caches..."
 record_prune run_prune "Go caches" go clean -cache -testcache -fuzzcache -modcache || true
-GOPATH_DIR="${GOPATH:-$HOME/go}"
-chmod -R u+w "${GOPATH_DIR}/pkg/mod" 2>/dev/null || true
-if ! rm -rf "${GOPATH_DIR}/pkg/mod" 2>/dev/null; then prune_failed=1; fi
-if ! rm -rf "${HOME}/.cache/go-build" 2>/dev/null; then prune_failed=1; fi
+GOPATH_DIR="${GOPATH:-${XDG_DATA_HOME:-$HOME/.local/share}/go}"
+GOMOD_DIR="${GOMODCACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/go/mod}"
+chmod -R u+w "${GOPATH_DIR}/pkg/mod" "${GOMOD_DIR}" 2>/dev/null || true
+if ! rm -rf -- "${GOPATH_DIR}/pkg/mod" "${GOMOD_DIR}" 2>/dev/null; then prune_failed=1; fi
+if ! rm -rf -- "${XDG_CACHE_HOME:-$HOME/.cache}/go-build" 2>/dev/null; then prune_failed=1; fi
 
 # 5. DOCKER / PODMAN PRUNE
 echo "[+] Pruning Container artifacts..."
@@ -124,7 +126,7 @@ record_prune run_prune "Conda cache" conda clean --all -y || true
 if ! rm -rf "${HOME}/.cache/pip"; then prune_failed=1; fi
 # GUP 4.2: the home-wide __pycache__ sweep is the one unbounded filesystem
 # walk in this script — a large HOME could previously stall the prune forever.
-if ! run_bounded 600 "pycache sweep" find "${HOME}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null; then prune_failed=1; fi
+if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev \( -name '.git' -o -name 'node_modules' \) -prune -o -type d -name "__pycache__" -prune -exec rm -rf -- {} + 2>/dev/null; then prune_failed=1; fi
 
 if (( prune_failed != 0 )); then
     echo "[ERROR] One or more prune operations failed." >&2

@@ -64,27 +64,24 @@ optimize_electron_service() {
     log_info "Synchronizing Electron Matrix..."
     
     # 1. Dependency Validation (Hive Logic)
-    # Ensure NVM/Node is active so we don't install into root-owned /opt
+    # Always source NVM first when present so global npm installs target the user-owned
+    # NVM prefix rather than root-owned /usr/bin/npm (EACCES).
+    _load_nvm_context || true
     if ! command -v npm &>/dev/null; then
-        log_info "NPM not in immediate PATH. Attempting to load Hive context..."
-        if ! _load_nvm_context || ! command -v npm &>/dev/null; then
-            log_error "NPM not found. Hive Node.js must be optimized first."
-            return 1
-        fi
+        log_error "NPM not found. Hive Node.js must be optimized first."
+        return 1
     fi
-    
+
     # 2. Tool Extraction & Global Deployment
-    # We use global installs to keep binaries in the user-owned NVM/Hive sector
-    local tools_json
-    tools_json=$(jq -r '(.electron_tools // [])[]' "$CONFIG_FILE")
-    local -a e_tools
-    mapfile -t e_tools <<< "$tools_json"
+    local -a e_tools=()
+    mapfile -t e_tools < <(jq -r '(.electron_tools // [])[]' "$CONFIG_FILE")
 
     # Ensure electron is the foundation
     [[ " ${e_tools[*]} " == *" electron "* ]] || e_tools=("electron" "${e_tools[@]}")
 
     log_info "Deploying Electron tools to User Hive (NVM Sector)..."
     for tool in "${e_tools[@]}"; do
+        [[ -z "$tool" ]] && continue
         if ! npm list -g --depth=0 "$tool" &>/dev/null; then
             log_info "Deploying: $tool"
             run_bounded 600 "npm install -g $tool" npm install -g "$tool" || log_warn "Deployment failed: $tool"

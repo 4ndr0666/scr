@@ -90,67 +90,14 @@ install_pyenv() {
     load_pyenv
 }
 
-# ── GHOST EXORCISM (Integrated Pip Cleanup) ──────────────────────────────────
-clean_pip_ghosts() {
-    log_info "Initiating Ghost Exorcism Protocol..."
-
-    # Never fall back to a hardcoded version — query the live pyenv version or
-    # the running python3, so this function works regardless of which Python
-    # version the suite is configured for.
-    local py_version="${1:-}"
-    if [[ -z "$py_version" ]]; then
-        if command -v pyenv &>/dev/null; then
-            py_version=$(pyenv global 2>/dev/null | head -1)
-            [[ "$py_version" == "system" ]] && py_version=""
-        fi
-        if [[ -z "$py_version" ]]; then
-            py_version=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>/dev/null || echo "")
-        fi
-        [[ -z "$py_version" ]] && { log_warn "Cannot determine Python version — skipping ghost clean"; return 0; }
+# ── GHOST EXORCISM (Canonical Delegation to ascension.sh) ───────────────────
+_run_canonical_ghost_clean() {
+    local target_ver="$1"
+    if ! declare -f clean_pip_ghosts >/dev/null 2>&1; then
+        # shellcheck source=../ascension.sh
+        source "$PKG_PATH/ascension.sh"
     fi
-    local site_pkgs
-    site_pkgs=$(python3 -c "
-import sysconfig
-print(sysconfig.get_paths()['purelib'])
-" 2>/dev/null || echo "${USER_HOME}/.local/share/pyenv/versions/${py_version}/lib/python${py_version%.*}/site-packages")
-
-    if [[ ! -d "$site_pkgs" ]]; then
-        log_warn "Site-packages not found at $site_pkgs — skipping ghost clean"
-        return 0
-    fi
-
-    # Count ghosts before acting so the force-reinstall is gated on actual
-    # corruption rather than running unconditionally on every optimize pass.
-    local ghost_count=0
-    local pattern
-    for pattern in "~irtual*" "-irtual*" "*virtualenvondemand*" "*virtualenv-tools3*"; do
-        local n
-        n=$(find "$site_pkgs" -maxdepth 1 -name "$pattern" 2>/dev/null | wc -l)
-        ghost_count=$(( ghost_count + n ))
-    done
-
-    if [[ $ghost_count -gt 0 ]]; then
-        log_warn "Found $ghost_count ghost artifact(s) — removing..."
-        # GAP-C FIX: only the variable is quoted; both wildcards are live glob
-        # characters. The previous "${site_pkgs}/*virtualenvondemand"* form
-        # quoted the leading '*', making it a literal — ghosts were counted
-        # by find but silently never removed by rm (rm -f masks the miss).
-        sudo rm -rf "${site_pkgs}"/~irtual* 2>/dev/null || true
-        sudo rm -rf "${site_pkgs}"/-irtual* 2>/dev/null || true
-        sudo rm -rf "${site_pkgs}"/*virtualenvondemand* 2>/dev/null || true
-        sudo rm -rf "${site_pkgs}"/*virtualenv-tools3* 2>/dev/null || true
-
-        sudo chown -R "${REAL_USER}:${REAL_USER}" \
-            "${USER_HOME}/.local/share/pyenv/versions/${py_version}" 2>/dev/null || true
-
-        log_info "Corruption detected — purging pip cache and reinstalling build tools..."
-        python -m pip cache purge 2>/dev/null || true
-        python -m pip install --upgrade --force-reinstall --no-cache-dir --no-deps \
-            pip setuptools wheel 2>/dev/null || true
-        log_success "Ghost exorcism complete for Python ${py_version} ($ghost_count artifact(s) removed)"
-    else
-        log_success "Ghost exorcism complete for Python ${py_version} — environment is clean"
-    fi
+    _run_canonical_ghost_clean "$target_ver"
 }
 
 optimize_python_service() {
@@ -163,7 +110,7 @@ optimize_python_service() {
 
     # 1. Pyenv Bootstrap & Initial Shimming
     if ! load_pyenv; then
-        install_pyenv || exit 1
+        install_pyenv || return 1
     fi
 
     # 2. Ghost Link Idempotency (Phase 3 Sync)
@@ -251,7 +198,7 @@ optimize_python_service() {
     if ! command -v pipx &>/dev/null; then
         log_warn "Pipx absent. Executing PEP-668 compliant bootstrap..."
         if command -v pacman &>/dev/null; then
-            sudo pacman -S --needed --noconfirm python-pipx
+            install_sys_pkg "python-pipx" || return 1
         else
             log_error "Install pipx via pacman (python-pipx) before running this service."
             return 1

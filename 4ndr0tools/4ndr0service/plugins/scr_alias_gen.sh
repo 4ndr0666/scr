@@ -1,33 +1,16 @@
 #!/usr/bin/env bash
 # File: plugins/scr_alias_gen.sh
-# Description: The Tool Indexer — Maps SCR executables to high-speed Zsh aliases.
-# - Eliminates PATH-bloat by using absolute path aliasing.
-# - Scans the SCR repository for custom offensive/utility tools only.
-# - Generates a dynamic alias manifest for opt-in inclusion in .zshrc.
-#
-# Plugin Convention:
-#   load_plugins() sources every plugins/*.sh file, then calls the function
-#   named in PLUGIN_REGISTER (if set).  This plugin gates on manifest
-#   staleness so it does NOT re-scan on every suite startup.
-#
-# .zshrc integration (opt-in, add manually):
-#   [[ -f "${XDG_CACHE_HOME:-$HOME/.cache}/4ndr0service/tool_aliases.zsh" ]] && \
-#       source "${XDG_CACHE_HOME:-$HOME/.cache}/4ndr0service/tool_aliases.zsh"
+# Description: The Tool Indexer — Maps SCR executables to collision-safe Zsh aliases.
+# - Eliminates PATH-bloat by using single-quoted absolute path aliasing.
+# - Isolates in-SCR PATH self-collisions from external system/user binaries.
+# - Filters non-CLI artifacts (.hook, PKGBUILD*, configs, docs) and unsafe names.
+# - Emits `unalias` lines for evicted stale entries and clear scan telemetry.
 
 set -euo pipefail
 IFS=$'\n\t'
 
-# ── SUITE ROOT RESOLUTION (canonical, v1.5.1) ─────────────────────────────────
-# The suite root is the directory containing common.sh, resolved from THIS
-# file's own physical location — never from the caller's current working
-# directory. An inherited PKG_PATH is honored only when this file is being
-# SOURCED and that path is valid (the sandbox/test contract); executed entry
-# points always self-resolve, so a stale exported PKG_PATH can never silently
-# redirect the suite to a foreign copy. Every self-resolved candidate must
-# carry the 4ndr0service sentinel — an unrelated common.sh in a parent
-# directory can never be adopted.
 if [[ "${BASH_SOURCE[0]}" != "$0" && -n "${PKG_PATH:-}" && -f "${PKG_PATH}/common.sh" ]]; then
-    :   # sourced with a valid suite context — honor it
+    :
 else
     _4NDR0_SELF_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" && pwd -P)"
     _4NDR0_FOUND=""
@@ -55,21 +38,45 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
+_scr_is_excluded_artifact() {
+    local name="$1"
+    [[ "$name" == PKGBUILD* || "$name" == build-script-* ]] && return 0
+    local lower="${name,,}"
+    case "$lower" in
+        *.so|*.dll|*.dylib|*.a|*.rlib|*.rmeta|*.d|*.o|*.pyc|*.pyo|*.class|*.wasm|\
+        *.hook|*.service|*.timer|*.socket|*.target|*.desktop|*.rules|*.conf|*.cfg|\
+        *.ini|*.json|*.toml|*.yaml|*.yml|*.md|*.txt|*.patch|*.diff|*.lock|*.log)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Return 0 if `tool_name` resolves on PATH to an executable OUTSIDE `canon_root`.
+# Executables whose PATH hit resolves inside `canon_root` (e.g. .zshrc adding SCR
+# subdirs to PATH or symlinks pointing into SCR_ROOT) are NOT external collisions.
+_scr_command_exists_outside_root() {
+    local tool_name="$1"
+    local canon_root="$2"
+    local hit resolved
+    while IFS= read -r hit; do
+        [[ -z "$hit" ]] && continue
+        resolved="$(readlink -f "$hit" 2>/dev/null || printf '%s' "$hit")"
+        if [[ "$resolved" == "$canon_root"/* || "$hit" == "$canon_root"/* ]]; then
+            continue
+        fi
+        return 0
+    done < <(type -aP -- "$tool_name" 2>/dev/null || true)
+    return 1
+}
+
 plugin_scr_alias_gen() {
     local scr_root="${SCR_ROOT:-/home/git/clone/4ndr0666/scr}"
     local alias_file="${XDG_CACHE_HOME:-$HOME/.cache}/4ndr0service/tool_aliases.zsh"
     local dirty_flag="${XDG_CACHE_HOME:-$HOME/.cache}/.scr_dirty"
+    local force="${FORCE_SCR_ALIAS:-0}"
 
-    # ── STALENESS GATE ────────────────────────────────────────────────────────
-    # FIX: Original ran unconditionally on every suite startup via load_plugins().
-    # This caused I/O on every launch and — when the alias file was sourced by
-    # .zshrc — the calendar popup bug: any SCR script named 'cal' (or any name
-    # matching a shell builtin or common util) was aliased, hijacking it globally.
-    # Now we only regenerate when the dirty flag exists or the manifest is absent.
-    if [[ -f "$alias_file" && ! -f "$dirty_flag" ]]; then
-        # D-16 FIX: Verify scr_root still exists before serving cached manifest.
-        # If the SCR repository was moved or deleted after the last generation,
-        # the cached aliases would point to non-existent paths indefinitely.
+    if [[ "$force" != "1" && -f "$alias_file" && ! -f "$dirty_flag" ]]; then
         if [[ ! -d "$scr_root" ]]; then
             log_warn "SCR root $scr_root no longer exists. Invalidating stale alias manifest."
             rm -f "$alias_file"
@@ -84,81 +91,106 @@ plugin_scr_alias_gen() {
         return 0
     fi
 
-    log_info "Initializing Tool Indexer: Indexing SCR Repository..."
+    local canon_root
+    canon_root="$(readlink -f "$scr_root" 2>/dev/null || printf '%s' "$scr_root")"
+    canon_root="${canon_root%/}"
+
+    log_info "Scanning SCR_ROOT ($canon_root) for collision-safe Zsh aliases..."
     ensure_dir "$(dirname "$alias_file")"
 
-    # ── COLLISION STRATEGY: OPT-IN (PATH CHECK + NAMING CONVENTION) ──────────
-    # FIX: The previous opt-out blocklist (cal, gcal, ncal, cd, ls, git, ...)
-    # was dangerously narrow. Any SCR script whose basename matched a standard
-    # utility, Zsh builtin, or completion helper was silently aliased, clobbering
-    # normal shell behaviour. The calendar popup was caused by a script named
-    # 'cal' being aliased system-wide.
-    #
-    # New strategy — a tool is aliased ONLY when ALL of the following hold:
-    #   1. Its basename contains at least one hyphen or underscore.
-    #      Custom tool names follow this convention; single-word names ('cal',
-    #      'ps', 'find', 'top') almost always collide with system utilities.
-    #   2. Its basename is not currently reachable via PATH.
-    #      This is a live check, not a static list, so future PATH additions
-    #      automatically prevent new collisions without any list maintenance.
-    #
-    # Result: zero-maintenance safety. Unknown future collisions are impossible
-    # because the check runs against the live environment, not a fixed blocklist.
-
-    local header_written=0
-    local count=0
-    local tmp_file
-    tmp_file="$(mktemp)"
-
-    while IFS= read -r tool_path; do
-        local tool_name
-        tool_name=$(basename "$tool_path")
-
-        # Skip hidden files
-        [[ "$tool_name" =~ ^\..* ]] && continue
-
-        # Rule 1: name must contain a hyphen or underscore (custom tool convention)
-        if [[ "$tool_name" != *[-_]* ]]; then
-            continue
-        fi
-
-        # Rule 2: must not already be reachable on PATH
-        if command -v "$tool_name" &>/dev/null; then
-            continue
-        fi
-
-        # Write manifest header lazily (only when first qualifying tool found)
-        if [[ $header_written -eq 0 ]]; then
-            {
-                echo "# 4ndr0666OS: Dynamic SCR Tool Manifest"
-                echo "# Generated: $(date +'%Y-%m-%d %H:%M:%S')"
-                echo "# Source:    $scr_root"
-                echo "# Safety:    only custom-named tools (containing - or _) absent from PATH."
-                echo ""
-            } > "$tmp_file"
-            header_written=1
-        fi
-
-        echo "alias ${tool_name}=\"${tool_path}\"" >> "$tmp_file"
-        ((count++))
-    done < <(find "$scr_root" \( -type d \( -name '.git' -o -name 'target' -o -name 'node_modules' -o -name 'dist' -o -name 'build' -o -name '__pycache__' -o -name 'venv' -o -name '.venv' -o -name 'vendor' -o -name 'pkg' -o -name 'out' -o -name 'coverage' -o -name 'tmp' \) -prune \) -o \( -type f -executable -print \) 2>/dev/null | sort)
-
-    if [[ $count -gt 0 ]]; then
-        mv "$tmp_file" "$alias_file"
-        log_success "Indexing Complete: $count custom tools aliased → $alias_file"
-    else
-        rm -f "$tmp_file"
-        log_info "No qualifying SCR tools found (all names conflict with PATH or lack - / _)."
-        echo "# SCR Tool Manifest — no qualifying tools at $(date +'%Y-%m-%d %H:%M:%S')" > "$alias_file"
+    # Capture previously indexed alias names so evicted/stale ones emit unalias
+    local -A prev_aliases=()
+    if [[ -f "$alias_file" ]]; then
+        local line aname
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^alias[[:space:]]+([A-Za-z0-9._+-]+)= ]]; then
+                aname="${BASH_REMATCH[1]}"
+                prev_aliases["$aname"]=1
+            fi
+        done < "$alias_file"
     fi
 
-    # Clear dirty flag — regeneration complete
+    local -A seen_aliases=()
+    local -a emitted_lines=()
+    local found_exec=0
+    local count=0
+    local skipped_ext_path=0
+    local skipped_artifact_or_name=0
+    local tool_path tool_name escaped_path
+
+    while IFS= read -r tool_path; do
+        [[ -z "$tool_path" ]] && continue
+        found_exec=$((found_exec + 1))
+        tool_name="$(basename "$tool_path")"
+
+        # Allowlist shell-safe custom tool names containing - or _
+        if [[ ! "$tool_name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] \
+            || [[ "$tool_name" != *[-_]* ]] \
+            || _scr_is_excluded_artifact "$tool_name"; then
+            skipped_artifact_or_name=$((skipped_artifact_or_name + 1))
+            continue
+        fi
+
+        # Skip only when an executable with the same name exists OUTSIDE SCR_ROOT
+        if _scr_command_exists_outside_root "$tool_name" "$canon_root"; then
+            skipped_ext_path=$((skipped_ext_path + 1))
+            continue
+        fi
+
+        # First-seen wins deterministically (sorted input)
+        if [[ -n "${seen_aliases[$tool_name]:-}" ]]; then
+            continue
+        fi
+        seen_aliases["$tool_name"]=1
+        escaped_path="${tool_path//\'/\'\\\'\'}"
+        emitted_lines+=("alias ${tool_name}='${escaped_path}'")
+        count=$((count + 1))
+    done < <(find "$canon_root" \( -type d \( -name '.git' -o -name 'target' -o -name 'node_modules' -o -name 'dist' -o -name 'build' -o -name '__pycache__' -o -name 'venv' -o -name '.venv' -o -name 'vendor' -o -name 'pkg' -o -name 'out' -o -name 'coverage' -o -name 'tmp' \) -prune \) -o \( -type f -executable -print \) 2>/dev/null | sort)
+
+    local -a evicted=()
+    local old_name
+    for old_name in "${!prev_aliases[@]}"; do
+        if [[ -z "${seen_aliases[$old_name]:-}" ]]; then
+            evicted+=("$old_name")
+        fi
+    done
+
+    local tmp_file
+    tmp_file="$(mktemp "$(dirname "$alias_file")/.tool_aliases.XXXXXX")"
+    {
+        printf '# 4ndr0666OS: Dynamic SCR Tool Manifest\n'
+        printf '# Generated: %s\n' "$(date +'%Y-%m-%d %H:%M:%S')"
+        printf '# Source:    %s\n' "$canon_root"
+        printf '# Safety:    single-quoted, shell-safe custom names (-/_), external-PATH isolated.\n\n'
+        if (( ${#evicted[@]} > 0 )); then
+            printf '# Self-healed stale/shadowing aliases evicted during regeneration:\n'
+            local stale
+            for stale in "${evicted[@]}"; do
+                printf 'unalias %s 2>/dev/null || true\n' "$stale"
+            done
+            printf '\n'
+        fi
+        if (( count > 0 )); then
+            printf '%s\n' "${emitted_lines[@]}"
+        fi
+    } > "$tmp_file"
+    mv -f "$tmp_file" "$alias_file"
     rm -f "$dirty_flag"
 
-    log_info "Activate aliases in your shell by adding to ~/.zshrc:"
-    log_info "  [[ -f \"${alias_file}\" ]] && source \"${alias_file}\""
+    log_info "SCR scan summary: $found_exec executable(s) found -> $count indexed, $skipped_ext_path external PATH shadow(s), $skipped_artifact_or_name non-custom/artifact skipped."
+    if (( count > 0 )); then
+        log_success "Indexed $count SCR Zsh alias(es) into $alias_file (evicted ${#evicted[@]} stale)."
+    else
+        log_warn "Indexed 0 SCR Zsh alias(es) from $canon_root (evicted ${#evicted[@]} stale). Verify SCR_ROOT or executable permissions."
+    fi
 }
 
-# Plugin self-registration convention (see controller.sh load_plugins())
 PLUGIN_REGISTER="plugin_scr_alias_gen"
 export PLUGIN_REGISTER
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    if [[ "${1:-}" == "--force" ]]; then
+        FORCE_SCR_ALIAS=1
+    fi
+    plugin_scr_alias_gen
+fi

@@ -43,86 +43,8 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
-# ── AUDIT HELPER ──────────────────────────────────────────────────────────────
-# ISSUE-01 / Q1 FIX: Option 9 now runs run_audit() from final_audit.sh (the
-# full audit: env check + systemd + auditd + pacman dupes) instead of the
-# bare run_verification(). Inline source — no subprocess fork, no mutex
-# re-acquisition, no deadlock risk.
-_run_full_audit() {
-    local _fa="$PKG_PATH/test/final_audit.sh"
-    if [[ -f "$_fa" ]]; then
-        # shellcheck source=/dev/null
-        source "$_fa"
-        run_audit
-    else
-        log_warn "final_audit.sh not found at $_fa — falling back to run_verification"
-        if declare -f run_verification >/dev/null 2>&1; then
-            run_verification
-        else
-            source "$PKG_PATH/test/verify_environment.sh"
-            run_verification
-        fi
-    fi
-}
-
-# ── ASCENSION INLINE HELPERS ──────────────────────────────────────────────────
-# ISSUE-06 FIX: ascension.sh and purge_matrix.sh were forked as subprocesses,
-# causing the child to re-acquire the common.sh flock mutex against the same
-# lock file while the parent holds it. Under fast execution paths the 10-second
-# wait consumed by the child's flock --wait 10 was silent overhead on every
-# ascension/purge invocation from the menu.
-#
-# Fix: source the function payloads inline (same process, same mutex context,
-# no re-acquisition). The standalone bootstrap blocks in ascension.sh and
-# purge_matrix.sh are protected by [[ "${BASH_SOURCE[0]}" == "$0" ]] guards,
-# so sourcing loads functions only — it never re-runs main logic.
-_ensure_asc_loaded() {
-    if ! declare -f run_sync >/dev/null 2>&1; then
-        local _asc="$PKG_PATH/ascension.sh"
-        if [[ -f "$_asc" ]]; then
-            # shellcheck source=/dev/null
-            source "$_asc"
-        else
-            log_warn "ascension.sh not found at $_asc"
-            return 1
-        fi
-    fi
-}
-
-_ensure_purge_loaded() {
-    if ! declare -f run_purge >/dev/null 2>&1; then
-        local _purge="$PKG_PATH/purge_matrix.sh"
-        if [[ -f "$_purge" ]]; then
-            # shellcheck source=/dev/null
-            source "$_purge"
-        else
-            log_warn "purge_matrix.sh not found at $_purge"
-            return 1
-        fi
-    fi
-}
-
-# ── MENU DISPATCH RESILIENCE ─────────────────────────────────────────────
-# Crash-resilience fix: a failed service/action must not terminate the whole
-# interactive session. At baseline, any non-zero return from a menu dispatch
-# (e.g. a missing toolchain) killed the entire CLI via set -e — losing all 17
-# remaining menu capabilities. The helper traps the failure, logs it with the
-# preserved exit code, and returns to the menu. The `if` condition context
-# also suppresses set -e inside the dispatched function, letting its own
-# error handlers report cleanly.
-_run_menu_action() {
-    local label="$1"
-    shift
-    # `cmd || rc=$?` (not `local rc=$?` after a bare if): an if-statement
-    # with no else branch returns 0 even when its condition failed, which
-    # would mask the true service exit code in the log line.
-    local rc=0
-    "$@" || rc=$?
-    if (( rc != 0 )); then
-        log_error "Menu action '$label' failed (rc=$rc) — returning to menu."
-    fi
-    return 0
-}
+# shellcheck source=./common_view.sh
+source "$PKG_PATH/view/common_view.sh"
 
 main_cli() {
     log_info "Starting 4ndr0service CLI..."
@@ -149,6 +71,8 @@ main_cli() {
         "Remove Isolated Python Tool"
         "List Injected Hive Tools"
         "Deep Clean: Remove Dead Artifacts"
+        "System Cache Prune (prunesys)"
+        "Rebuild SCR Zsh Aliases"
         "File Management"
         "Settings"
         "Exit"
@@ -233,6 +157,8 @@ main_cli() {
             fi
             ;;
 
+        "System Cache Prune (prunesys)") _run_menu_action "System Cache Prune" _run_prunesys ;;
+        "Rebuild SCR Zsh Aliases")       _run_menu_action "Rebuild SCR Zsh Aliases" _run_scr_alias_rebuild ;;
         "File Management") manage_files_main ;;
         "Settings")        modify_settings ;;
 

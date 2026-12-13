@@ -93,11 +93,18 @@ AUDITEOF
             log_success "auditd rules loaded via augenrules"
         else
             local _active_rules=""
-            if [[ "$_augen_out" == *"No change"* ]]; then
+            if [[ "$_augen_out" == *"No change"* || "$_augen_out" == *"Rule exists"* ]]; then
                 _active_rules="$(sudo auditctl -l 2>/dev/null || true)"
+                if [[ "$_augen_out" == *"Rule exists"* ]]; then
+                    # Insert only missing canonical watches via targeted auditctl -w (never -D)
+                    grep -qw "config_watch" <<< "$_active_rules" || sudo auditctl -w "${XDG_CONFIG_HOME}/4ndr0service" -p rwxa -k config_watch 2>/dev/null || true
+                    grep -qw "data_watch" <<< "$_active_rules" || sudo auditctl -w "${XDG_DATA_HOME}" -p rwxa -k data_watch 2>/dev/null || true
+                    grep -qw "cache_watch" <<< "$_active_rules" || sudo auditctl -w "${XDG_CACHE_HOME}" -p rwxa -k cache_watch 2>/dev/null || true
+                    _active_rules="$(sudo auditctl -l 2>/dev/null || true)"
+                fi
             fi
-            if [[ "$_augen_out" == *"No change"* ]] &&                grep -qw "config_watch" <<< "$_active_rules" &&                grep -qw "data_watch" <<< "$_active_rules" &&                grep -qw "cache_watch" <<< "$_active_rules"; then
-                log_success "auditd rules already active (augenrules: No change)"
+            if [[ "$_augen_out" == *"No change"* || "$_augen_out" == *"Rule exists"* ]]                 && grep -qw "config_watch" <<< "$_active_rules"                 && grep -qw "data_watch" <<< "$_active_rules"                 && grep -qw "cache_watch" <<< "$_active_rules"; then
+                log_success "auditd rules verified active (idempotent reload)"
             else
                 log_error "augenrules --load failed (${_augen_out:-no output}) — auditd rules are not active"
                 return 1

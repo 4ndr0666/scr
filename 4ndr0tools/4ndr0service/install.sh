@@ -103,33 +103,50 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+_run_systemctl_user() {
+    if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" ]]; then
+        local _uid _home
+        _uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+        _home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+        sudo -u "$SUDO_USER"             HOME="$_home"             XDG_RUNTIME_DIR="/run/user/${_uid}"             DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_uid}/bus"             systemctl --user "$@"
+    else
+        systemctl --user "$@"
+    fi
+}
+
 if [[ "$UNINSTALL" == "true" ]]; then
     log_step "Initiating Scorch Protocol..."
     [[ -L "$SYMLINK_PATH" || -e "$SYMLINK_PATH" ]] && run sudo rm -f "$SYMLINK_PATH"
     [[ -d "$DEFAULT_INSTALL_LOCATION" ]] && run sudo rm -rf "$DEFAULT_INSTALL_LOCATION"
     run sudo rm -f /tmp/4ndr0service_*.lock
-    if [[ -f /etc/audit/rules.d/4ndr0service.rules ]]; then
-        run sudo rm -f /etc/audit/rules.d/4ndr0service.rules
-        if command -v augenrules &>/dev/null; then
-            run sudo augenrules --load 2>/dev/null || true
-        elif command -v auditctl &>/dev/null; then
-            run sudo auditctl -D 2>/dev/null || true
-        fi
-        log_ok "Removed auditd rules."
-    fi
     if [[ -n "${SUDO_USER:-}" ]]; then
         _real_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
     else
         _real_home="$HOME"
     fi
-    local_systemd="${XDG_CONFIG_HOME:-${_real_home}/.config}/systemd/user"
+    _real_cfg="${XDG_CONFIG_HOME:-${_real_home}/.config}"
+    _real_data="${XDG_DATA_HOME:-${_real_home}/.local/share}"
+    _real_cache="${XDG_CACHE_HOME:-${_real_home}/.cache}"
+    if [[ -f /etc/audit/rules.d/4ndr0service.rules ]]; then
+        run sudo rm -f /etc/audit/rules.d/4ndr0service.rules
+        if command -v augenrules &>/dev/null; then
+            run sudo augenrules --load 2>/dev/null || true
+        elif command -v auditctl &>/dev/null; then
+            # Targeted removal of managed watches only (never global rule flush)
+            run sudo auditctl -W "${_real_cfg}/4ndr0service" -p rwxa -k config_watch 2>/dev/null || true
+            run sudo auditctl -W "${_real_data}" -p rwxa -k data_watch 2>/dev/null || true
+            run sudo auditctl -W "${_real_cache}" -p rwxa -k cache_watch 2>/dev/null || true
+        fi
+        log_ok "Removed managed auditd rules."
+    fi
+    local_systemd="${_real_cfg}/systemd/user"
     for unit in env_maintenance.service env_maintenance.timer; do
         if [[ -f "$local_systemd/$unit" ]]; then
-            run systemctl --user disable --now "${unit%.service}" 2>/dev/null || true
+            run _run_systemctl_user disable --now "${unit}" 2>/dev/null || true
             run rm -f "$local_systemd/$unit"
         fi
     done
-    run systemctl --user daemon-reload 2>/dev/null || true
+    run _run_systemctl_user daemon-reload 2>/dev/null || true
     log_ok "Teardown complete. Zero traces remain."
     exit 0
 fi
@@ -239,11 +256,12 @@ if [[ "$SKIP_SYSTEMD" == "false" ]]; then
     log_step "Deploying systemd maintenance units..."
     _systemd_installer="$INSTALL_LOCATION/systemd/install_env_maintenance.sh"
     if [[ -x "$_systemd_installer" ]]; then
-        if systemctl --user status &>/dev/null 2>&1 || systemctl --user list-units &>/dev/null 2>&1; then
+        if _run_systemctl_user status &>/dev/null 2>&1 || _run_systemctl_user list-units &>/dev/null 2>&1; then
             if [[ "$DRY_RUN" == "false" ]]; then
                 if [[ "${SUDO_USER:-}" != "" ]]; then
                     _inst_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
-                    sudo -u "$SUDO_USER" HOME="$_inst_home" bash "$_systemd_installer" \
+                    _inst_uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+                    sudo -u "$SUDO_USER"                         HOME="$_inst_home"                         XDG_RUNTIME_DIR="/run/user/${_inst_uid}"                         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_inst_uid}/bus"                         bash "$_systemd_installer" \
                         || { log_error "systemd maintenance timer activation failed: $_systemd_installer"; exit 1; }
                 else
                     bash "$_systemd_installer" \

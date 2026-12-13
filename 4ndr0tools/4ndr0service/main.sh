@@ -147,8 +147,10 @@ run_core_checks() {
             log_warn "final_audit.sh not found — falling back to run_verification only"
             run_verification
         fi
-        # Ψ-Sync: Signal .zshrc to re-index SCR path
-        touch "${XDG_CACHE_HOME}/.scr_dirty"
+        # Ψ-Sync: Signal .zshrc to re-index SCR path only on mutating --fix runs
+        if [[ "$FIX_MODE" == "true" ]]; then
+            touch "${XDG_CACHE_HOME}/.scr_dirty"
+        fi
     else
         if [[ "$PARALLEL" == "true" ]]; then
             run_parallel_services

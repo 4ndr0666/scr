@@ -15,7 +15,7 @@ else
 fi
 source_file="$SUITE_DIR/ascension.sh"
 tmp_root="$(mktemp -d)"
-trap 'rm -rf "$tmp_root"' EXIT
+trap 'chmod -R u+w "$tmp_root" 2>/dev/null || true; rm -rf "$tmp_root"' EXIT
 
 failures=0
 passes=0
@@ -69,6 +69,16 @@ EOF
     command touch "$case_dir/site/~irtual-broken"
     command mkdir -p "$case_dir/.local/share/pyenv/versions/3.14.6/lib/python3.14/site-packages"
     command mv "$case_dir/site/~irtual-broken" "$case_dir/.local/share/pyenv/versions/3.14.6/lib/python3.14/site-packages/~irtual-broken"
+    if (( EUID != 0 )); then
+        command chmod 555 "$case_dir/.local/share/pyenv/versions/3.14.6/lib/python3.14/site-packages"
+    else
+        cat >"$case_dir/rm" <<'RMEOF'
+#!/usr/bin/env bash
+if [[ ${ASCENSION_SUDO_FAIL_RC:-0} -ne 0 ]]; then exit "$ASCENSION_SUDO_FAIL_RC"; fi
+exec /bin/rm "$@"
+RMEOF
+        command chmod +x "$case_dir/rm"
+    fi
     USER_HOME="$case_dir" REAL_USER="tester" PYENV_ROOT="$case_dir/pyenv" VENV_HOME="$case_dir/venvs" CONFIG_FILE="$case_dir/config.json" PATH="$case_dir:$PATH"
     export USER_HOME REAL_USER PYENV_ROOT VENV_HOME CONFIG_FILE PATH
     source "$case_dir/ascension_functions.sh"

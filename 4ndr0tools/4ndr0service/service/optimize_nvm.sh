@@ -99,14 +99,17 @@ optimize_nvm_service() {
         
         # SC2155: Capturing exit code of the API call
         local latest_nvm
-        latest_nvm=$(curl -s --max-time 30 https://api.github.com/repos/nvm-sh/nvm/releases/latest | jq -r '.tag_name')
-        
-        if [[ -z "$latest_nvm" || "$latest_nvm" == "null" ]]; then
-            handle_error "$LINENO" "Failed to retrieve latest NVM version from GitHub API."
+        latest_nvm=$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 https://api.github.com/repos/nvm-sh/nvm/releases/latest | jq -r '.tag_name')
+
+        if [[ ! "$latest_nvm" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            handle_error "$LINENO" "Invalid or empty NVM release tag from GitHub API: '${latest_nvm:-empty}'"
         fi
 
         log_info "Deploying NVM version: $latest_nvm"
-        curl -o- --max-time 120 "https://raw.githubusercontent.com/nvm-sh/nvm/${latest_nvm}/install.sh" | bash || handle_error "$LINENO" "NVM installation script failed."
+        run_bounded 180 "nvm install script ($latest_nvm)" \
+            bash -c 'set -euo pipefail; curl --proto "=https" --tlsv1.2 -fsSL --max-time 120 "$1" | bash' _ \
+            "https://raw.githubusercontent.com/nvm-sh/nvm/${latest_nvm}/install.sh" \
+            || handle_error "$LINENO" "NVM installation script failed."
     fi
 
     # 2. Hive Core Activation

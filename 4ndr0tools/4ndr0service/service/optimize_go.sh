@@ -75,15 +75,13 @@ optimize_go_service() {
     ensure_dir "${GOMODCACHE}"
 
     # 3. Toolchain Synchronization
-    local tools_json
-    # SC2155: Separated declare/assign to catch JQ failures
-    tools_json=$(jq -r '(.go_tools // [])[]' "$CONFIG_FILE")
-    local -a g_tools
-    mapfile -t g_tools <<< "$tools_json"
+    local -a g_tools=()
+    mapfile -t g_tools < <(jq -r '(.go_tools // [])[]' "$CONFIG_FILE")
 
     if [[ ${#g_tools[@]} -gt 0 ]]; then
         log_info "Synchronizing Go Offensive Tools..."
         for tool in "${g_tools[@]}"; do
+            [[ -z "$tool" ]] && continue
             log_info "Processing Binary Vector: $tool"
             # Go install is idempotent; it only rebuilds if the source has changed
             run_bounded 600 "go install $tool" go install "$tool" || log_warn "Go failed to deploy: $tool"

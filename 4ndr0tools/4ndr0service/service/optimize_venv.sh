@@ -106,10 +106,14 @@ optimize_venv_service() {
         if [[ "$pipx_out" == *"missing internal pipx metadata"* ]]; then
             log_warn "Pipx Registry Corruption: Initiating Amputation..."
 
-            local broken_pkgs
-            broken_pkgs=$(echo "$pipx_out" | awk '/package .* has missing internal pipx metadata/ {print $2}' | sort -u)
+            local -a broken_pkgs=()
+            mapfile -t broken_pkgs < <(printf '%s\n' "$pipx_out" | awk '/package .* has missing internal pipx metadata/ {print $2}' | sort -u)
 
-            for bpkg in $broken_pkgs; do
+            for bpkg in "${broken_pkgs[@]}"; do
+                if [[ ! "$bpkg" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                    log_warn "Skipping unsafe pipx package identifier: '$bpkg'"
+                    continue
+                fi
                 log_info "Attempting Sector Repair: $bpkg"
                 if ! run_bounded 900 "pipx sector repair ($bpkg)" pipx install --force "$bpkg"; then
                     log_error "Metadata Deadlock: Repair failed for $bpkg"
@@ -118,7 +122,7 @@ optimize_venv_service() {
                         log_warn "Standard Purge Failed. Executing Nuclear FS Deletion..."
                         local target_dir="$PIPX_VENVS/$bpkg"
                         if [[ -d "$target_dir" ]]; then
-                            rm -rf "$target_dir"
+                            rm -rf -- "$target_dir"
                             log_success "Liquidated Sector: $target_dir"
                         fi
                     else

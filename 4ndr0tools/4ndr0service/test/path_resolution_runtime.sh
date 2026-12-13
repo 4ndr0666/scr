@@ -226,6 +226,7 @@ SB6="$tmp_root/suite6"
 make_marker_common "$SB6"
 cp "$SUITE_DIR/controller.sh" "$SB6/controller.sh"
 cp "$SUITE_DIR/view/cli.sh" "$SB6/view/cli.sh"
+cp "$SUITE_DIR/view/common_view.sh" "$SB6/view/common_view.sh"
 : >"$SB6/settings_functions.sh"
 : >"$SB6/manage_files.sh"
 cat >"$SB6/service/optimize_stubs.sh" <<'EOF'
