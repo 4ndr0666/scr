@@ -1,15 +1,29 @@
 # Standalone Caddy v2 file browser for local Markdown documentation.
-# Renders local *.md files as HTML with a Github-flavored theme.
-# Treats README.md as in index file if present.
+# Renders local *.md files as HTML with a GitHub-flavored theme (zero CDN, offline-capable).
+# Treats README.md as an index file if present. Bound to loopback with admin API disabled.
+
+{
+	admin off
+}
 
 (markdown-render) {
 	respond `
 	<!doctype html>
 	<html lang="en">
 	<head>
+	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<link rel="stylesheet" href="/github-markdown.css">
 	<style>
+	body {
+		margin: 0;
+		background-color: #ffffff;
+	}
+	@media (prefers-color-scheme: dark) {
+		body {
+			background-color: #0d1117;
+		}
+	}
 	.markdown-body {
 		box-sizing: border-box;
 		min-width: 200px;
@@ -35,8 +49,8 @@
 }
 
 (markdown-stylesheet) {
-	@stylesheet path *.css
-	header @stylesheet Content-Type text/css
+	@stylesheet path /github-markdown.css
+	header @stylesheet Content-Type "text/css; charset=utf-8"
 	respond @stylesheet `
 	/* ref: https://github.com/sindresorhus/github-markdown-css */
 	.markdown-body {
@@ -1270,9 +1284,18 @@
 }
 
 :2014 {
+	bind 127.0.0.1
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
 	templates
 	file_server {
 		browse
+		hide .git .env .DS_Store *.bak Caddyfile Caddyfile.* .mkcaddy.* .mkplaylist.* .svp_auth.hash
 		index README.md index.html index.svg
 	}
 
@@ -1280,8 +1303,11 @@
 		import markdown-stylesheet
 	}
 
-	@markdown path *.md
-	header @markdown Content-Type text/html
+	@markdown {
+		path *.md
+		file
+	}
+	header @markdown Content-Type "text/html; charset=utf-8"
 	handle @markdown {
 		import markdown-render "{{ include .OriginalReq.URL.Path | markdown }}"
 	}
@@ -1289,8 +1315,8 @@
 	@readme file {
 		try_files {path}/README.md
 	}
-	header @readme Content-Type text/html
+	header @readme Content-Type "text/html; charset=utf-8"
 	handle @readme {
-		import markdown-render "{{include (print .OriginalReq.URL.Path `/README.md`) | markdown}}"
+		import markdown-render "{{ include (print (trimSuffix `/` .OriginalReq.URL.Path) `/README.md`) | markdown }}"
 	}
 }

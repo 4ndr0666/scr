@@ -6,7 +6,7 @@ set -f
 umask 077
 LC_ALL=C
 export LC_ALL
-VERSION=3.2.0
+VERSION=3.3.0
 PYTHON_BIN=${PYTHON_BIN:-python3}
 HEX_FG="#15ffff"
 HEX_BG="#000000"
@@ -148,16 +148,6 @@ detect_lan_ip() {
 				if (a[2] != "32") { print a[1]; exit }
 			}')
 		if [ -n "$_ip" ]; then printf '%s\n' "$_ip"; return 0; fi
-	fi
-	return 1
-}
-
-detect_vpn_ip() {
-	if have_cmd ip; then
-		for _wg_dev in $(ip -o link show up type wireguard 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 || true); do
-			_vip=$(ip -o -4 addr show dev "$_wg_dev" scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}')
-			if [ -n "$_vip" ]; then printf '%s\n' "$_vip"; return 0; fi
-		done
 	fi
 	return 1
 }
@@ -353,7 +343,11 @@ case $OPT_BASE_URL in
 		;;
 esac
 
-OUT_PATHS=$("$PYTHON_BIN" - "$TARGET_ARG" "$OPT_TYPE" "$OPT_SORT" "$OPT_ORDER" "$OPT_DEPTH" "$OPT_KEEP" "$OPT_EMPTY" "$OPT_CADDY" "$OPT_PORT" "$OPT_BIND" "$OPT_VALIDATE" "$OPT_BASE_URL" "$OPT_EXTM3U_META" <<'PYTHON_ENGINE'
+if [ "$OPT_CAST" = "yes" ] && [ -z "$OPT_BASE_URL" ]; then
+	die "-S casting requires an HTTP base URL (cannot combine -S with -u rel)"
+fi
+
+OUT_PATHS=$("$PYTHON_BIN" -I - "$TARGET_ARG" "$OPT_TYPE" "$OPT_SORT" "$OPT_ORDER" "$OPT_DEPTH" "$OPT_KEEP" "$OPT_EMPTY" "$OPT_CADDY" "$OPT_PORT" "$OPT_BIND" "$OPT_VALIDATE" "$OPT_BASE_URL" "$OPT_EXTM3U_META" <<'PYTHON_ENGINE'
 import contextlib
 import fcntl
 import ipaddress
@@ -390,13 +384,21 @@ def discover(root, kind, depth):
     directories = {(info.st_dev, info.st_ino)}
     while pending:
         folder, level = pending.pop()
-        with os.scandir(folder) as entries:
-            entries = sorted(entries, key=lambda entry: os.fsencode(entry.name))
+        try:
+            with os.scandir(folder) as entries:
+                entries = sorted(entries, key=lambda entry: os.fsencode(entry.name))
+        except OSError as exc:
+            log(f'[WARN] Skipping unreadable directory {folder}: {exc.strerror or exc}')
+            continue
         children = []
         for entry in entries:
             if entry.name in ('.git', '.env', '.DS_Store', '.svp_auth.hash', 'svp-ui') or entry.name.startswith(('.mkplaylist.', '.mkcaddy.')):
                 continue
-            info = entry.stat(follow_symlinks=False)
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                log(f'[WARN] Skipping unreadable entry {entry.path}: {exc.strerror or exc}')
+                continue
             if stat.S_ISDIR(info.st_mode):
                 identity = (info.st_dev, info.st_ino)
                 if (depth == 0 or level + 1 < depth) and identity not in directories:
@@ -530,7 +532,7 @@ def publish(primary, content, refresh, mode, prefix='.mkplaylist.'):
 def caddy_quote(value):
     if not value or any(ord(char) < 32 or ord(char) == 127 for char in value) or '{$' in value:
         raise ValueError('Caddy arguments must be nonempty single lines without control characters or {$ substitutions')
-    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return '"' + value.replace('\\', '\\\\').replace('{', '\\{').replace('"', '\\"') + '"'
 
 
 def caddy_config(root, playlist, port, bind):
@@ -603,7 +605,7 @@ def main():
             rel_uri = quote_from_bytes(os.fsencode(row[0]), safe='/-._~')
             url_line = f"{base_url}/{rel_uri}" if base_url else f"./{rel_uri}"
             if extm3u_meta == 'yes':
-                display_title = os.path.basename(row[0]).encode('utf-8', 'replace').decode('ascii', 'ignore') or 'media'
+                display_title = re.sub(r'[\r\n\x00]+', ' ', os.path.basename(row[0])).strip() or 'media'
                 lines.append(f"#EXTINF:-1,{display_title}")
             lines.append(url_line)
 
@@ -631,7 +633,7 @@ if __name__ == '__main__':
         signal.signal(signum, lambda number, frame: sys.exit(128 + number))
     try:
         main()
-    except (OSError, ValueError, OverflowError) as error:
+    except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired) as error:
         log(f'[ERROR] {error}')
         sys.exit(1)
 PYTHON_ENGINE
@@ -644,9 +646,29 @@ if [ "$OPT_CAST" = "yes" ]; then
 	_m3u_file=$(printf '%s\n' "$OUT_PATHS" | head -n 1)
 	_caddy_file=$(printf '%s\n' "$OUT_PATHS" | tail -n 1)
 	if have_cmd "$_caddy_bin" && [ -f "$_caddy_file" ]; then
-		pkill -f "caddy run --config $_caddy_file" 2>/dev/null || true
-		nohup "$_caddy_bin" run --config "$_caddy_file" --adapter caddyfile >/dev/null 2>&1 &
+		_caddy_dir=$(dirname -- "$_caddy_file")
+		_pid_file="${_caddy_dir}/.mkcaddy.pid"
+		_log_file="${_caddy_dir}/.mkcaddy.log"
+		if [ -f "$_pid_file" ]; then
+			_old_pid=$(cat -- "$_pid_file" 2>/dev/null || true)
+			case $_old_pid in
+				''|*[!0-9]*) ;;
+				*)
+					if kill -0 "$_old_pid" 2>/dev/null && grep -q "caddy" "/proc/${_old_pid}/cmdline" 2>/dev/null; then
+						kill "$_old_pid" 2>/dev/null || true
+						sleep 0.5
+					fi
+					;;
+			esac
+		fi
+		nohup "$_caddy_bin" run --config "$_caddy_file" --adapter caddyfile >"$_log_file" 2>&1 &
+		_caddy_pid=$!
+		printf '%s\n' "$_caddy_pid" > "$_pid_file"
 		sleep 1
+		if ! kill -0 "$_caddy_pid" 2>/dev/null; then
+			cat -- "$_log_file" >&2 || true
+			die "Caddy failed to start on $_caddy_file"
+		fi
 	elif [ -f "$_caddy_file" ]; then
 		warn_msg "Caddy ($_caddy_bin) not found in PATH; assuming playlist is already served at $OPT_BASE_URL"
 	fi
@@ -655,7 +677,7 @@ if [ "$OPT_CAST" = "yes" ]; then
 		http://*|https://*) _svp_endpoint="${OPT_ATV_IP%/}/r/play" ;;
 		*) _svp_endpoint="http://${OPT_ATV_IP}/r/play" ;;
 	esac
-	_cast_url="${OPT_BASE_URL}/$(basename -- "$_m3u_file")"
+	_cast_url="${OPT_BASE_URL%/}/$(basename -- "$_m3u_file")"
 	bold_msg "[CAST] Dispatching $_cast_url -> $_svp_endpoint"
-	curl -sfS -G --data-urlencode "url=${_cast_url}" "$_svp_endpoint" >/dev/null
+	curl -sfS --connect-timeout 5 --max-time 15 -G --data-urlencode "url=${_cast_url}" "$_svp_endpoint" >/dev/null
 fi

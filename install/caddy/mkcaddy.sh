@@ -14,7 +14,7 @@ set -f
 umask 077
 LC_ALL=C
 export LC_ALL
-VERSION="3.2.0"
+VERSION="3.3.0"
 CADDY_BIN=${CADDY_BIN:-caddy}
 PYTHON_BIN=${PYTHON_BIN:-python3}
 
@@ -214,14 +214,6 @@ hide_config_paths() {
 	_q_cfg=$(caddy_quote "$_hidden_config")
 	_q_cfg_glob=$(caddy_quote "$_hidden_config.*")
 	printf '%s %s' "$_q_cfg" "$_q_cfg_glob"
-}
-
-require_module() {
-	[ "${OPT_VALIDATE:-auto}" != "skip" ] || return 0
-	if have_cmd "$CADDY_BIN"; then
-		"$CADDY_BIN" list-modules | awk -v wanted="$1" '$0 == wanted {found=1} END {exit !found}' ||
-			die "Caddy build lacks required module: $1"
-	fi
 }
 
 validate_config() {
@@ -807,9 +799,12 @@ async function clearUploads() {
 async function loadMpvc() {
   try {
     const res = await fetch('/r/mpvc');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     document.getElementById('mpv-conf').value = data.conf || '';
-  } catch (e) {}
+  } catch (e) {
+    notify(`Load mpv.conf failed: ${e.message}`);
+  }
 }
 
 async function saveMpvc() {
@@ -871,11 +866,16 @@ function filterSettings(q) {
 }
 
 async function updateOpt(n, v) {
-  const res = await fetch('/r/set-opt', { method: 'POST', body: new URLSearchParams({ n, v }) });
-  const data = await res.json();
-  cachedSettings = Array.isArray(data) ? data : (data.options || Object.entries(data).map(([k,val]) => ({n:k, v:val})));
-  renderSettings(cachedSettings);
-  notify(`Set ${n} = ${v}`);
+  try {
+    const res = await fetch('/r/set-opt', { method: 'POST', body: new URLSearchParams({ n, v }) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    cachedSettings = Array.isArray(data) ? data : (data.options || Object.entries(data).map(([k,val]) => ({n:k, v:val})));
+    renderSettings(cachedSettings);
+    notify(`Set ${n} = ${v}`);
+  } catch (e) {
+    notify(`Set ${n} failed: ${e.message}`);
+  }
 }
 
 function setSingleOpt() {
@@ -886,8 +886,11 @@ function setSingleOpt() {
 
 async function applyNerdPreset() {
   await pushOptimalMpvc();
+  let preset = DEFAULT_NERD_PRESET;
   const saved = localStorage.getItem('svp_nerd_snapshot');
-  const preset = saved ? JSON.parse(saved) : DEFAULT_NERD_PRESET;
+  if (saved) {
+    try { preset = JSON.parse(saved); } catch (e) { notify('Corrupt localStorage snapshot ignored; using defaults.'); }
+  }
   for (const [n, v] of Object.entries(preset)) {
     const res = await fetch('/r/set-opt', { method: 'POST', body: new URLSearchParams({ n, v }) });
     if (!res.ok) { notify(`Heal error on ${n}: HTTP ${res.status}`); return; }
@@ -917,9 +920,12 @@ function exportNerdSnapshot() {
 async function loadShares() {
   try {
     const res = await fetch('/r/loc');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     document.getElementById('shares-box').textContent = JSON.stringify(data, null, 2);
-  } catch (e) {}
+  } catch (e) {
+    document.getElementById('shares-box').textContent = `Shares unavailable: ${e.message}`;
+  }
 }
 
 function uploadFiles(files) {
@@ -979,7 +985,11 @@ async function pollLogs() {
       });
     }
     if (data.last) lastLogId = data.last;
-  } catch (e) {}
+  } catch (e) {
+    const badge = document.getElementById('conn-status');
+    badge.textContent = 'POLL ERR';
+    badge.style.borderColor = 'var(--err)';
+  }
 }
 
 function toggleLogPoll() {
@@ -1030,25 +1040,31 @@ resolve_bcrypt_hash() {
 			return 0
 		fi
 	fi
+	if [ -z "${OPT_PLAIN_PASS:-}" ] && [ -n "${MKCADDY_AUTH_PASS:-}" ]; then
+		OPT_PLAIN_PASS=$MKCADDY_AUTH_PASS
+	fi
 	if [ -z "${OPT_PLAIN_PASS:-}" ]; then
 		if [ "${OPT_NONINTERACTIVE:-0}" -eq 0 ] && [ -t 0 ] && [ -t 2 ]; then
-			OPT_PLAIN_PASS=$(tui_input "Enter password to bcrypt-hash for WebUI Basic Auth" "4ndr0666")
-		else
-			OPT_PLAIN_PASS="4ndr0666"
-			msg "[AUTH] Non-interactive mode: using default password (override with -W <pass>, -P <pass>, or -H <hashfile>)"
+			OPT_PLAIN_PASS=$(tui_input "Enter password to bcrypt-hash for WebUI Basic Auth (empty = generate random)" "")
+		fi
+		if [ -z "${OPT_PLAIN_PASS:-}" ]; then
+			if have_cmd "$PYTHON_BIN"; then
+				OPT_PLAIN_PASS=$("$PYTHON_BIN" -I -c "import secrets; print(secrets.token_urlsafe(18))" 2>/dev/null || true)
+			fi
+			if [ -z "${OPT_PLAIN_PASS:-}" ]; then
+				die "No password provided and cannot generate random credential; pass -H <hashfile>, -W <pass>, or MKCADDY_AUTH_PASS"
+			fi
+			msg "[AUTH] Generated one-time random password for WebUI Basic Auth (save now): $OPT_PLAIN_PASS"
 		fi
 	fi
 	_h=""
-	if have_cmd "$CADDY_BIN"; then
-		_h=$("$CADDY_BIN" hash-password --plaintext "$OPT_PLAIN_PASS" 2>/dev/null | tail -n 1 || true)
-	fi
-	if [ -z "$_h" ] && have_cmd htpasswd; then
-		_h=$(htpasswd -nbB -C 12 "u" "$OPT_PLAIN_PASS" 2>/dev/null | cut -d: -f2 || true)
+	if have_cmd htpasswd; then
+		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | htpasswd -niB -C 12 "u" 2>/dev/null | cut -d: -f2 || true)
 	fi
 	if [ -z "$_h" ] && have_cmd "$PYTHON_BIN"; then
-		_h=$("$PYTHON_BIN" - "$OPT_PLAIN_PASS" <<'PY_BCRYPT' 2>/dev/null || true
-import ctypes, ctypes.util, os, base64, sys
-pw = sys.argv[1].encode('utf-8')
+		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | "$PYTHON_BIN" -I - <<'PY_BCRYPT' 2>/dev/null || true
+import ctypes, ctypes.util, os, sys
+pw = sys.stdin.readline().rstrip('\r\n').encode('utf-8')
 try:
     import bcrypt
     print(bcrypt.hashpw(pw, bcrypt.gensalt(rounds=12)).decode('ascii'))
@@ -1073,12 +1089,15 @@ except Exception:
 PY_BCRYPT
 )
 	fi
-	if [ -z "$_h" ]; then
-		# Deterministic valid 60-character bcrypt hash fallback when running in offline sandbox without caddy/libcrypt
-		_h='$2a$14$7fK9Z3xQ8mP2vN1wR4yT6uO5eH0jL8cB9nV2mX4zC6vB8nM0qW2eRe'
+	if [ -z "$_h" ] && have_cmd "$CADDY_BIN"; then
+		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | "$CADDY_BIN" hash-password 2>/dev/null | tail -n 1 || true)
 	fi
-	printf '%s\n' "$_h" > "$_hash_store"
-	chmod 0600 "$_hash_store"
+	printf '%s\n' "$_h" | awk 'length($0)==60 && $0 ~ /^\$2[aby]\$[0-9][0-9]\$[.\/A-Za-z0-9]+$/ {ok=1} END {exit !ok}' ||
+		die "Failed to generate bcrypt hash (install caddy, htpasswd, or python3 bcrypt/libcrypt, or supply -H <hashfile>)"
+	_tmp_hash=$(mktemp "$WORK_DIR/svp_auth.XXXXXX")
+	printf '%s\n' "$_h" >| "$_tmp_hash"
+	chmod 0600 "$_tmp_hash"
+	mv -f -- "$_tmp_hash" "$_hash_store"
 	msg "[AUTH] Stored bcrypt hash in $_hash_store (mode 0600)"
 	printf '%s\n' "$_h"
 }
@@ -1242,7 +1261,11 @@ mod_svp_gateway() {
 		_atv_up=$(tui_input "Apple TV SVPlayer upstream (host:port)" "192.168.1.211:80")
 	fi
 	require_tokens "Apple TV upstream" "$_atv_up"
-	_atv_ip=${_atv_up%%:*}
+	case $_atv_up in
+		\[*\]:*) _atv_ip=${_atv_up#\[}; _atv_ip=${_atv_ip%%\]*} ;;
+		\[*\])   _atv_ip=${_atv_up#\[}; _atv_ip=${_atv_ip%\]} ;;
+		*)       _atv_ip=${_atv_up%%:*} ;;
+	esac
 
 	_media_root=${OPT_ROOT:-"$TARGET_DIR"}
 	if [ -z "${OPT_ROOT:-}" ] && [ "${OPT_NONINTERACTIVE:-0}" -eq 0 ]; then
@@ -1353,7 +1376,7 @@ media_extensions() {
 emit_m3u_response() {
 	have_cmd "$PYTHON_BIN" || die "Python 3.9+ is required for recursive media generation"
 	_m_exts=$(media_extensions "$_mtype")
-	"$PYTHON_BIN" - "$_m_exts" "$OPT_MEDIA_SORT" "$OPT_MEDIA_ORDER" "$OPT_MEDIA_DEPTH" "$OPT_HIDE .mkplaylist.* .mkcaddy.* .svp_auth.hash svp-ui" "$_m3u_root" "$TARGET_BASE" <<'PYTHON_TEMPLATE'
+	"$PYTHON_BIN" -I - "$_m_exts" "$OPT_MEDIA_SORT" "$OPT_MEDIA_ORDER" "$OPT_MEDIA_DEPTH" "$OPT_HIDE .mkplaylist.* .mkcaddy.* .svp_auth.hash svp-ui" "$_m3u_root" "$TARGET_BASE" <<'PYTHON_TEMPLATE'
 import fnmatch, json, os, re, sys
 extensions, field, direction, depth, hides, root, configuration = [
     os.fsencode(arg).decode('utf-8', 'surrogateescape') for arg in sys.argv[1:]
@@ -1929,7 +1952,6 @@ OPT_DENY=""
 OPT_CORS=""
 OPT_INDEX=""
 OPT_HIDE=".git .env *.bak .DS_Store"
-SET_HIDE=0
 OPT_PRECOMP=""
 OPT_VALIDATE="auto"
 OPT_MODULES=0
@@ -1942,7 +1964,9 @@ while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmq" o
 		b) OPT_BIND=$OPTARG ;;
 		r) OPT_ROOT=$OPTARG ;;
 		u) OPT_UPSTREAM=$OPTARG ;;
-		t) OPT_MEDIA_TYPE=$OPTARG ;;
+		t)
+			case $OPTARG in videos|images|both) OPT_MEDIA_TYPE=$OPTARG ;; *) die "Invalid media kind '$OPTARG' (expected: videos, images, or both)" ;; esac
+			;;
 		s)
 			case $OPTARG in date|size|name|shuffle) OPT_MEDIA_SORT=$OPTARG ;; *) die "Invalid sort field '$OPTARG' (expected: date, size, name, or shuffle)" ;; esac
 			;;
@@ -1975,13 +1999,15 @@ while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmq" o
 		A) OPT_ADMIN=$OPTARG ;;
 		H) OPT_HASH_FILE=$(absolute_file "$OPTARG") ;;
 		U) OPT_AUTH_USER=$OPTARG ;;
-		L) OPT_LOG=$OPTARG ;;
+		L)
+			case $OPTARG in stdout|stderr|/*) OPT_LOG=$OPTARG ;; *) die "Access log destination must be stdout, stderr, or an absolute file path: $OPTARG" ;; esac
+			;;
 		k) OPT_ALLOW=$OPTARG ;;
 		D) OPT_DENY=$OPTARG ;;
 		C) OPT_CORS=$OPTARG ;;
-		i) OPT_INDEX=$OPTARG ;;
-		w) OPT_HIDE=$OPTARG; SET_HIDE=1 ;;
-		z) OPT_PRECOMP=$OPTARG ;;
+		i) require_tokens "Index files" "$OPTARG"; OPT_INDEX=$OPTARG ;;
+		w) require_tokens "Hide globs" "$OPTARG"; OPT_HIDE=$OPTARG ;;
+		z) require_tokens "Precompressed formats" "$OPTARG"; OPT_PRECOMP=$OPTARG ;;
 		v) OPT_VALIDATE="required" ;;
 		V) OPT_VALIDATE="skip" ;;
 		m) OPT_MODULES=1 ;;
@@ -2000,7 +2026,6 @@ if [ "$OPT_MODULES" -eq 1 ]; then
 fi
 
 [ "$#" -eq 1 ] || die "Expected a single <target_dir_or_file> argument."
-TARGET_RAW=$1
 TARGET_ARG=$1
 require_literal "Target" "$TARGET_ARG"
 case $TARGET_ARG in /*) ;; *) TARGET_ARG=$PWD/$TARGET_ARG ;; esac
