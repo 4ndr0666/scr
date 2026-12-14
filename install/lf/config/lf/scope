@@ -1,0 +1,131 @@
+#!/bin/sh
+
+# File preview handler for lf (Kitty native graphics protocol + Wayland/X11/SSH).
+
+set -f
+IFS="$(printf '%b_' '\n')"
+IFS="${IFS%_}"
+
+file="$1"
+w="$2"
+h="$3"
+x="$4"
+y="$5"
+
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lf"
+
+cache_key() {
+	mkdir -p -- "$CACHE_DIR"
+	resolved="$(readlink -f -- "$1")"
+	hash="$(stat --printf '%n\0%i\0%F\0%s\0%W\0%Y' -- "$resolved" | sha256sum)"
+	printf '%s/thumb.%s' "$CACHE_DIR" "${hash%% *}"
+}
+
+image() {
+	img="$1"
+	orig="$2"
+	if [ -f "$img" ] && [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
+		transfer_mode="file"
+		if [ -n "${SSH_CLIENT:-}${SSH_TTY:-}" ]; then
+			transfer_mode="stream"
+		fi
+		kitten icat --silent --stdin no --transfer-mode "$transfer_mode" \
+			--place "${w}x${h}@${x}x${y}" -- "$img" </dev/null >"${LF_KITTY_TTY:-/dev/tty}"
+		exit 1
+	elif command -v mediainfo >/dev/null 2>&1; then
+		mediainfo -- "$orig"
+	else
+		file --brief -- "$orig"
+	fi
+}
+
+bat_w=$(( w > 2 ? w - 2 : 1 ))
+
+case "$(file --dereference --brief --mime-type -- "$file")" in
+	image/avif)
+		cache="$(cache_key "$file").jpg"
+		[ ! -f "$cache" ] && magick -- "$file" "$cache" 2>/dev/null
+		image "$cache" "$file"
+		;;
+	image/vnd.djvu)
+		cache="$(cache_key "$file").jpg"
+		[ ! -f "$cache" ] && djvused "$file" -e 'select 1; save-page-with /dev/stdout' \
+			| magick -density 200 - "$cache" >/dev/null 2>&1
+		image "$cache" "$file"
+		;;
+	image/svg+xml)
+		cache="$(cache_key "$file").png"
+		[ ! -f "$cache" ] && inkscape --convert-dpi-method=none -o "$cache" \
+			--export-overwrite -D --export-png-color-mode=RGBA_16 -- "$file" >/dev/null 2>&1
+		image "$cache" "$file"
+		;;
+	image/x-xcf)
+		cache="$(cache_key "$file").jpg"
+		[ ! -f "$cache" ] && magick -- "$file[0]" "$cache" 2>/dev/null
+		image "$cache" "$file"
+		;;
+	image/*)
+		image "$file" "$file"
+		;;
+	text/html)
+		if command -v lynx >/dev/null 2>&1; then
+			lynx -width="$w" -display_charset=utf-8 -dump -- "$file"
+		elif command -v bat >/dev/null 2>&1; then
+			bat -p --theme ansi --terminal-width "$bat_w" -f -- "$file"
+		else
+			cat -- "$file"
+		fi
+		;;
+	text/troff)
+		man -l -- "$file" | col -b
+		;;
+	text/* | */xml | application/json | application/x-ndjson)
+		if command -v bat >/dev/null 2>&1; then
+			bat -p --theme ansi --terminal-width "$bat_w" -f -- "$file"
+		else
+			cat -- "$file"
+		fi
+		;;
+	audio/* | application/octet-stream)
+		if command -v mediainfo >/dev/null 2>&1; then
+			mediainfo -- "$file" || exit 1
+		else
+			file --brief -- "$file"
+		fi
+		;;
+	video/*)
+		cache="$(cache_key "$file").jpg"
+		[ ! -f "$cache" ] && ffmpegthumbnailer -i "$file" -o "$cache" -s 0 2>/dev/null
+		image "$cache" "$file"
+		;;
+	*/pdf)
+		cache="$(cache_key "$file")"
+		[ ! -f "$cache.jpg" ] && pdftoppm -jpeg -f 1 -singlefile -- "$file" "$cache" 2>/dev/null
+		image "$cache.jpg" "$file"
+		;;
+	*/epub+zip | */mobi*)
+		cache="$(cache_key "$file").jpg"
+		[ ! -f "$cache" ] && gnome-epub-thumbnailer -- "$file" "$cache" 2>/dev/null
+		image "$cache" "$file"
+		;;
+	application/*zip | application/x-tar | application/gzip | application/x-bzip2 | application/x-xz | application/zstd | application/x-7z-compressed | application/x-rar)
+		if command -v atool >/dev/null 2>&1; then
+			atool --list -- "$file"
+		elif command -v bsdtar >/dev/null 2>&1; then
+			bsdtar -tf "$file"
+		else
+			file --brief -- "$file"
+		fi
+		;;
+	*opendocument*)
+		odt2txt -- "$file"
+		;;
+	application/pgp-encrypted)
+		printf 'PGP encrypted file (auto-decryption disabled on hover)\n'
+		file --brief -- "$file"
+		;;
+	*)
+		file --brief -- "$file"
+		;;
+esac
+exit 0

@@ -1,0 +1,7 @@
+#!/bin/sh
+
+# Image preview cleaner for lf (Kitty native graphics protocol).
+
+if [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
+	exec kitten icat --clear --stdin no --silent </dev/null >"${LF_KITTY_TTY:-/dev/tty}"
+fi

@@ -1,0 +1,225 @@
+# File: lfrc
+# Author: 4ndr0666
+
+# Image Previews (Kitty native graphics protocol):
+# - ~/.config/lf/scope renders image/video/PDF/SVG/EPUB thumbnails directly via
+#   `kitten icat` (works natively on Hyprland/Wayland, X11, and SSH inside Kitty).
+# - ~/.config/lf/cleaner clears Kitty graphics on preview change.
+# - No ueberzug daemon or FIFO wrapper is required; invoke `lf` directly
+#   (~/.local/bin/lfub is kept as a transparent `exec lf "$@"` shim).
+
+# Basic vars
+set shellopts '-eu'
+set ifs "\n"
+set scrolloff 10
+set icons
+set period 1
+set hiddenfiles ".*:*.aux:*.log:*.bbl:*.bcf:*.blg:*.run.xml"
+set cleaner '~/.config/lf/cleaner'
+set previewer '~/.config/lf/scope'
+set autoquit true
+
+# cmds/functions
+cmd open ${{
+	case "$(file --mime-type --brief -- "$(readlink -f -- "$f")")" in
+		application/vnd.openxmlformats-officedocument.spreadsheetml.sheet)
+			localc $fx
+			;;
+		image/vnd.djvu|application/vnd.djvu|application/pdf|application/postscript|application/epub*)
+			setsid -f zathura $fx >/dev/null 2>&1
+			;;
+		text/*|application/json|inode/x-empty|application/x-subrip)
+			$EDITOR $fx
+			;;
+		image/x-xcf)
+			setsid -f gimp -- "$f" >/dev/null 2>&1
+			;;
+		image/svg+xml)
+			display -- "$f"
+			;;
+		image/*)
+			rotdir "$f" | grep -i "\.\(png\|jpg\|jpeg\|gif\|webp\|avif\|tif\|ico\)\(_large\)*$" |
+				setsid -f nsxiv -aio 2>/dev/null | while IFS= read -r file; do
+					[ -z "$file" ] && continue
+					escaped="$(printf '%s' "$file" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+					lf -remote "send $id select \"$escaped\""
+					lf -remote "send $id toggle"
+				done &
+			;;
+		audio/*|video/x-ms-asf)
+			mpv --audio-display=no -- "$f"
+			;;
+		video/*)
+			setsid -f mpv -quiet -- "$f" >/dev/null 2>&1
+			;;
+		application/pgp-encrypted)
+			$EDITOR $fx
+			;;
+		application/vnd.openxmlformats-officedocument.wordprocessingml.document|application/vnd.oasis.opendocument.text|application/vnd.oasis.opendocument.spreadsheet|application/vnd.oasis.opendocument.spreadsheet-template|application/vnd.openxmlformats-officedocument.presentationml.presentation|application/vnd.oasis.opendocument.presentation-template|application/vnd.oasis.opendocument.presentation|application/vnd.ms-powerpoint|application/vnd.oasis.opendocument.graphics|application/vnd.oasis.opendocument.graphics-template|application/vnd.oasis.opendocument.formula|application/vnd.oasis.opendocument.database)
+			setsid -f libreoffice $fx >/dev/null 2>&1
+			;;
+		application/octet-stream)
+			case "${f##*.}" in
+				doc|docx|xls|xlsx|odt|ppt|pptx) setsid -f libreoffice $fx >/dev/null 2>&1 ;;
+				ghw) setsid -f gtkwave -- "$f" >/dev/null 2>&1 ;;
+				ts) setsid -f mpv -quiet -- "$f" >/dev/null 2>&1 ;;
+				*) setsid -f zathura $fx >/dev/null 2>&1 ;;
+			esac
+			;;
+		*)
+			for item in $fx; do
+				setsid -f "${OPENER:-xdg-open}" -- "$item" >/dev/null 2>&1
+			done
+			;;
+	esac
+}}
+
+cmd mkdir $mkdir -p -- "$@"
+
+cmd extract ${{
+	clear
+	tput cup $(($(tput lines)/3))
+	tput bold
+	set -f
+	printf '%s\n' "$fx"
+	printf 'extract? [y/N] '
+	read -r ans || exit 0
+	case "${ans:-}" in
+		[yY])
+			for archive in $fx; do
+				case "$archive" in
+					*.tar.zst|*.tzst) tar --zstd -xf "$archive" ;;
+					*.zst)            unzstd -- "$archive" ;;
+					*.tar.bz2|*.tbz2) tar xjf "$archive" ;;
+					*.tar.gz|*.tgz)   tar xzf "$archive" ;;
+					*.tar.xz|*.txz)   tar xJf "$archive" ;;
+					*.tar)            tar xf "$archive" ;;
+					*.bz2)            bunzip2 -- "$archive" ;;
+					*.gz)             gunzip -- "$archive" ;;
+					*.xz)             unxz -- "$archive" ;;
+					*.rar)            unrar x -- "$archive" ;;
+					*.zip)            unzip -- "$archive" ;;
+					*.Z)              uncompress -- "$archive" ;;
+					*.7z)             7z x -- "$archive" ;;
+					*)                printf 'extract: unsupported format: %s\n' "$archive" >&2 ;;
+				esac
+			done
+			;;
+	esac
+}}
+
+cmd delete ${{
+	clear
+	tput cup $(($(tput lines)/3))
+	tput bold
+	set -f
+	printf '%s\n' "$fx"
+	printf 'delete? [y/N] '
+	read -r ans || exit 0
+	case "${ans:-}" in
+		[yY]) rm -rf -- $fx ;;
+	esac
+}}
+
+cmd moveto ${{
+	"$HOME/.local/bin/bm-route" move --lf-selection --confirm
+}}
+
+cmd copyto ${{
+	"$HOME/.local/bin/bm-route" copy --lf-selection --confirm
+}}
+
+cmd setbg ${{
+	if command -v setbg >/dev/null 2>&1; then
+		setbg "$f"
+	elif command -v swww >/dev/null 2>&1; then
+		swww img -- "$f"
+	elif command -v hyprctl >/dev/null 2>&1; then
+		hyprctl hyprpaper preload "$f" >/dev/null 2>&1 || true
+		hyprctl hyprpaper wallpaper ",$f" >/dev/null 2>&1
+	else
+		printf 'setbg: no wallpaper helper found (setbg/swww/hyprctl)\n' >&2
+		exit 1
+	fi
+}}
+
+cmd fzf_select ${{
+	res="$(fzf --reverse --header='Jump to location' || true)"
+	[ -z "$res" ] && exit 0
+	if [ -d "$res" ]; then
+		cmd="cd"
+	else
+		cmd="select"
+	fi
+	escaped="$(printf '%s' "$res" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	lf -remote "send $id $cmd \"$escaped\""
+}}
+
+cmd bulkrename ${{
+	tmpfile_old="$(mktemp)"
+	tmpfile_new="$(mktemp)"
+	trap 'rm -f -- "$tmpfile_old" "$tmpfile_new"' EXIT HUP INT TERM
+
+	if [ -n "${fs:-}" ]; then
+		basename -a -- $fs > "$tmpfile_old"
+	else
+		: > "$tmpfile_old"
+		for entry in *; do
+			[ -e "$entry" ] || [ -L "$entry" ] || continue
+			printf '%s\n' "$entry" >> "$tmpfile_old"
+		done
+	fi
+
+	cp -- "$tmpfile_old" "$tmpfile_new"
+	"${EDITOR:-nvim}" "$tmpfile_new"
+
+	[ "$(wc -l < "$tmpfile_old")" -eq "$(wc -l < "$tmpfile_new")" ] || exit 1
+
+	paste "$tmpfile_old" "$tmpfile_new" | while IFS="$(printf '\t')" read -r src dst; do
+		[ "$src" = "$dst" ] || [ -e "$dst" ] || mv -- "$src" "$dst"
+	done
+
+	lf -remote "send $id unselect"
+}}
+
+# Bindings
+map <c-f> fzf_select
+map J $"$HOME/.local/bin/bm-route" jump
+map H cd ~
+map g top
+map D delete
+map E extract
+map C copyto
+map M moveto
+map <c-n> push :mkdir<space>""<left>
+map <c-r> reload
+map <c-s> set hidden!
+map <enter> shell
+map x $$f
+map X !$f
+map o &mimeopen "$f"
+map O $mimeopen --ask "$f"
+
+map A :rename; cmd-end # at the very end
+map c push A<c-u> # new rename
+map I :rename; cmd-home # at the very beginning
+map i :rename # before extension
+map a :rename; cmd-right # after extension
+map B bulkrename
+map b setbg
+
+map <c-e> down
+map <c-y> up
+map V push :!nvim<space>
+
+map W $setsid -f "${TERMINAL:-kitty}" >/dev/null 2>&1
+
+map U $printf "%s" "$fx" | wl-copy
+map u $printf "%s" "$fx" | sed 's/.*\///' | wl-copy
+map . $printf "%s" "$fx" | sed -E 's/^.+\[/https:\/\/www.youtube.com\/watch?v=/' | sed -E 's/\]\..+//' | wl-copy
+map <gt> $printf "%s" "$fx" | sed -E 's/^.+\[/https:\/\/piped.video\/watch?v=/' | sed -E 's/\]\..+//' | wl-copy
+map T $nsxiv -t "$(pwd)" # opens thumbnail mode
+map <c-l> unselect
+
+# Source Bookmarks (generated by ~/.local/bin/shortcuts)
+source "~/.config/zsh/lf-shortcutrc"
