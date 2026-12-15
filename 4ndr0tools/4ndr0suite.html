@@ -1911,7 +1911,7 @@
                       type="text"
                       id="site-input"
                       class="field-input"
-                      placeholder="Add domain or URL (e.g., pinterest.com)"
+                      placeholder="Add domain or URL (e.g., bunkr.ws)"
                       autocomplete="off"
                       role="combobox"
                       aria-autocomplete="list"
@@ -2619,7 +2619,7 @@
       <h2 id="import-modal-title" class="modal-title">IMPORT WEBSITES</h2>
       <p class="modal-desc">Paste domains or full URLs separated by newlines, commas, or spaces. Duplicates and invalid entries are skipped automatically.</p>
       <label for="import-textarea" class="sr-only">Websites to import</label>
-      <textarea id="import-textarea" class="field-textarea" placeholder="https://www.example.com/page&#10;news.bbc.co.uk&#10;pinterest.com"></textarea>
+      <textarea id="import-textarea" class="field-textarea" placeholder="https://www.example.com/page&#10;news.bbc.co.uk&#10;bunkr.ws"></textarea>
       <label class="check-inline">
         <input type="checkbox" id="import-collapse-subdomains" checked>
         <span>Collapse subdomains to root domain (news.bbc.co.uk &rarr; bbc.co.uk)</span>
@@ -2801,42 +2801,12 @@
       const ALLOWED_SEARCH_TYPES = new Set(['', 'isch', 'nws', 'vid', 'shop']);
 
       const POPULAR_WEBSITES = [
-        'google.com', 'youtube.com', 'facebook.com', 'amazon.com', 'wikipedia.org',
-        'reddit.com', 'yahoo.com', 'x.com', 'twitter.com', 'instagram.com',
-        'linkedin.com', 'bing.com', 'ebay.com', 'netflix.com', 'microsoft.com',
-        'apple.com', 'walmart.com', 'pinterest.com', 'quora.com', 'cnn.com',
-        'nytimes.com', 'bbc.com', 'bbc.co.uk', 'theguardian.com', 'forbes.com',
-        'imdb.com', 'twitch.tv', 'fandom.com', 'github.com', 'stackoverflow.com',
-        'medium.com', 'tiktok.com', 'espn.com', 'weather.com', 'craigslist.org',
-        'etsy.com', 'target.com', 'homedepot.com', 'lowes.com', 'bestbuy.com',
-        'costco.com', 'zillow.com', 'realtor.com', 'redfin.com', 'trulia.com',
-        'indeed.com', 'glassdoor.com', 'yelp.com', 'tripadvisor.com', 'booking.com',
-        'expedia.com', 'airbnb.com', 'uber.com', 'doordash.com', 'spotify.com',
-        'soundcloud.com', 'vimeo.com', 'dailymotion.com', 'flickr.com', 'imgur.com',
-        'giphy.com', 'tumblr.com', 'wordpress.com', 'blogger.com', 'wix.com',
-        'squarespace.com', 'shopify.com', 'paypal.com', 'stripe.com', 'chase.com',
-        'bankofamerica.com', 'wellsfargo.com', 'capitalone.com', 'irs.gov', 'usps.com',
-        'ups.com', 'fedex.com', 'nih.gov', 'cdc.gov', 'mayoclinic.org',
-        'webmd.com', 'healthline.com', 'clevelandclinic.org', 'merriam-webster.com', 'dictionary.com',
-        'thesaurus.com', 'britannica.com', 'archive.org', 'goodreads.com', 'rottentomatoes.com',
-        'metacritic.com', 'ign.com', 'gamespot.com', 'polygon.com', 'kotaku.com',
-        'steampowered.com', 'epicgames.com', 'roblox.com', 'minecraft.net', 'chess.com',
-        'npr.org', 'pbs.org', 'apnews.com', 'reuters.com', 'bloomberg.com',
-        'wsj.com', 'washingtonpost.com', 'usatoday.com', 'latimes.com', 'chicagotribune.com',
-        'foxnews.com', 'nbcnews.com', 'cbsnews.com', 'abcnews.go.com', 'cnbc.com',
-        'theverge.com', 'techcrunch.com', 'wired.com', 'arstechnica.com', 'cnet.com',
-        'engadget.com', 'gizmodo.com', 'mashable.com', 'lifehacker.com', 'tomshardware.com',
-        'pcmag.com', 'zdnet.com', 'digitaltrends.com', 'howtogeek.com', 'makeuseof.com',
-        'docs.python.org', 'developer.mozilla.org', 'w3schools.com', 'geeksforgeeks.org', 'npmjs.com',
-        'pypi.org', 'crates.io', 'docs.rs', 'rust-lang.org', 'archlinux.org',
-        'debian.org', 'ubuntu.com', 'kernel.org', 'gnu.org', 'stackexchange.com',
-        'superuser.com', 'serverfault.com', 'askubuntu.com', 'news.ycombinator.com', 'lobste.rs',
-        'huggingface.co', 'arxiv.org', 'scholar.google.com', 'ieee.org', 'acm.org',
-        'nature.com', 'science.org', 'sciencedirect.com', 'springer.com', 'wiley.com',
-        'coursera.org', 'edx.org', 'udemy.com', 'khanacademy.org', 'duolingo.com',
-        'allrecipes.com', 'foodnetwork.com', 'seriouseats.com', 'bonappetit.com',
-        'canva.com', 'figma.com', 'notion.so', 'trello.com', 'slack.com',
-        'discord.com', 'zoom.us', 'dropbox.com', 'drive.google.com', 'icloud.com'
+        'filester.me', 'cyberdrop.me', 'fileditchfiles.st', 'turbo.cr', 'bunkr.ws',
+        'wetransfer.com', 'gofile.io', 'mega.nz', 'pixeldrain.com', 'rapidshare.io',
+        'k2s.cc', '9xbuddy.com', 'web.archive.org', 'kemono.cr', 'coomer.st',
+	'erothots.co', 'erome.com', 'turbovid.cr', 'thothub.to', 'siterips.org',
+	'hqporner.com', 'noodlemagazine.com', 'ukdevilz.com', 'eqporner.com',
+	'cse.google.com/cse?cx=6c02fb377e50d493c', 'xvideos.com', 'spankbang'
       ].filter((v, i, arr) => arr.indexOf(v) === i);
 
       const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -3453,7 +3423,7 @@
       function loadSearchState() {
         const storedEx = safeParseSiteArray(storage.getItem(STORAGE_KEYS.exclude));
         const storedIn = safeParseSiteArray(storage.getItem(STORAGE_KEYS.include));
-        searchState.excludeSites = storedEx !== null ? storedEx : [{ url: 'pinterest.com', enabled: true }];
+        searchState.excludeSites = storedEx !== null ? storedEx : [{ url: 'celebrityjihad.com', enabled: true }];
         searchState.includeSites = storedIn !== null ? storedIn : [];
         searchState.activeTab = storage.getItem(STORAGE_KEYS.searchTab) === 'include' ? 'include' : 'exclude';
         const savedType = storage.getItem(STORAGE_KEYS.searchType);
@@ -3813,7 +3783,7 @@
         e.preventDefault();
         hideSuggestions();
         const domain = normalizeDomain(searchEls.siteInput.value);
-        if (!domain) { showToast('Enter a valid domain or URL (e.g., pinterest.com).', 'error'); searchEls.siteInput.focus(); return; }
+        if (!domain) { showToast('Enter a valid domain or URL (e.g., bunkr.ws).', 'error'); searchEls.siteInput.focus(); return; }
         const list = getCurrentSearchList();
         if (list.some((s) => s.url === domain)) { showToast(`"${domain}" is already in this list.`, 'error'); return; }
         list.push({ url: domain, enabled: true });
