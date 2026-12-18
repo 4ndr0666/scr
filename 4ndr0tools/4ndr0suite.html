@@ -1772,7 +1772,7 @@
     }
     .xml-tree-node {
       margin-left: 14px;
-      border-left: 1px solid var(--border-subtle);
+      border-left: 1px solid var(--metal-700);
       padding-left: 8px;
     }
     .xml-tree-root {
@@ -1784,20 +1784,20 @@
       cursor: pointer;
       list-style: none;
       padding: 2px 4px;
-      font-family: var(--font-mono);
+      font-family: var(--font-data);
       font-size: 0.82rem;
       color: var(--text-primary);
     }
     .xml-tree-summary:focus-visible {
-      outline: 2px solid var(--accent-cyan);
+      outline: 2px solid var(--emitter);
       outline-offset: 2px;
     }
-    .xml-tag { color: var(--accent-cyan); font-weight: 600; }
-    .xml-attr-name { color: var(--accent-bright); }
+    .xml-tag { color: var(--emitter); font-weight: 600; }
+    .xml-attr-name { color: var(--emitter-hi); }
     .xml-attr-val { color: var(--text-primary); }
-    .xml-text { color: var(--text-primary); font-family: var(--font-mono); font-size: 0.82rem; padding: 2px 4px; }
-    .xml-comment { color: var(--text-secondary); font-style: italic; font-family: var(--font-mono); font-size: 0.8rem; padding: 2px 4px; }
-    .xml-cdata { color: var(--accent-bright); font-family: var(--font-mono); font-size: 0.8rem; padding: 2px 4px; }
+    .xml-text { color: var(--text-primary); font-family: var(--font-data); font-size: 0.82rem; padding: 2px 4px; }
+    .xml-comment { color: var(--text-secondary); font-style: italic; font-family: var(--font-data); font-size: 0.8rem; padding: 2px 4px; }
+    .xml-cdata { color: var(--emitter-hi); font-family: var(--font-data); font-size: 0.8rem; padding: 2px 4px; }
 
   </style>
 </head>
@@ -4973,12 +4973,13 @@
         if (keys.length === 0) return '{}';
         return keys.map((k) => {
           const v = value[k];
+          const yk = /^[ @#\-?:,\[\]{}&*!|>'"%`]/.test(k) ? formatYamlScalar(k) : k;
           if (v && typeof v === 'object') {
             const empty = Array.isArray(v) ? v.length === 0 : Object.keys(v).length === 0;
-            if (empty) return `${pad}${k}: ${Array.isArray(v) ? '[]' : '{}'}`;
-            return `${pad}${k}:\n${jsonToYaml(v, depth + 1)}`;
+            if (empty) return `${pad}${yk}: ${Array.isArray(v) ? '[]' : '{}'}`;
+            return `${pad}${yk}:\n${jsonToYaml(v, depth + 1)}`;
           }
-          return `${pad}${k}: ${formatYamlScalar(v)}`;
+          return `${pad}${yk}: ${formatYamlScalar(v)}`;
         }).join('\n');
       }
 
@@ -6964,11 +6965,11 @@
           if (ent === 'apos') return "'";
           if (ent.startsWith('#x')) {
             const cp = parseInt(ent.slice(2), 16);
-            return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
+            return Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : _m;
           }
           if (ent.startsWith('#')) {
             const cp = parseInt(ent.slice(1), 10);
-            return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
+            return Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : _m;
           }
           return _m;
         });
@@ -7095,16 +7096,19 @@
               const attrs = [];
               const attrSeen = new Set();
               let selfClosing = false;
+              let closed = false;
 
               while (i < len) {
                 const beforeWs = i;
                 skipWs();
                 if (src.startsWith('/>', i)) {
                   selfClosing = true;
+                  closed = true;
                   i += 2;
                   break;
                 }
                 if (src[i] === '>') {
+                  closed = true;
                   i += 1;
                   break;
                 }
@@ -7135,7 +7139,7 @@
                 stats.attributes += 1;
               }
 
-              if (i > len) return fail(`Unterminated start tag <${tagName}>.`, start);
+              if (!closed) return fail(`Unterminated start tag <${tagName}>.`, start);
               const lc = xmlLineColAt(src, start);
               const el = { type: 'element', name: tagName, attrs, children: [], openLine: lc.line };
               stats.elements += 1;
@@ -7148,6 +7152,7 @@
               }
 
               const depth = stack.length + 1;
+              if (depth > 512) return fail('Maximum nesting depth (512) exceeded.', start);
               if (depth > stats.maxDepth) stats.maxDepth = depth;
               if (!selfClosing) stack.push(el);
             }
@@ -7256,6 +7261,7 @@
         }
         (ast.prolog || []).forEach(emitMisc);
         emitEl(ast.root);
+        (ast.epilog || []).forEach(emitMisc);
         return parts.join('');
       }
 
@@ -7271,9 +7277,9 @@
         if (!hasAttrs && childEls.length === 0) {
           return joinedText;
         }
-        const obj = {};
+        const obj = Object.create(null);
         if (hasAttrs) {
-          obj['@attributes'] = {};
+          obj['@attributes'] = Object.create(null);
           el.attrs.forEach((a) => { obj['@attributes'][a.name] = a.value; });
         }
         childEls.forEach((child) => {
@@ -7290,7 +7296,7 @@
       }
 
       function xmlToJson(ast) {
-        const out = {};
+        const out = Object.create(null);
         out[ast.root.name] = xmlElementToObj(ast.root);
         return out;
       }
@@ -7301,7 +7307,7 @@
           return { ok: false, error: 'XML -> CSV requires repeating child elements under the root node.' };
         }
         const rows = childEls.map((el) => {
-          const row = {};
+          const row = Object.create(null);
           (el.attrs || []).forEach((a) => { row[`@${a.name}`] = a.value; });
           const subEls = (el.children || []).filter((c) => c.type === 'element');
           if (subEls.length === 0) {
@@ -7311,9 +7317,19 @@
               .join(' ');
             if (txt) row[el.name] = txt;
           } else {
+            const grouped = Object.create(null);
             subEls.forEach((sub) => {
               const val = xmlElementToObj(sub);
-              row[sub.name] = typeof val === 'string' ? val : JSON.stringify(val);
+              if (Object.prototype.hasOwnProperty.call(grouped, sub.name)) {
+                if (!Array.isArray(grouped[sub.name])) grouped[sub.name] = [grouped[sub.name]];
+                grouped[sub.name].push(val);
+              } else {
+                grouped[sub.name] = val;
+              }
+            });
+            Object.keys(grouped).forEach((k) => {
+              const v = grouped[k];
+              row[k] = typeof v === 'string' ? v : JSON.stringify(v);
             });
           }
           return row;
@@ -7484,7 +7500,7 @@
 
       function setXmlStatus(msg, kind) {
         xmlEls.status.textContent = msg;
-        xmlEls.status.dataset.state = kind || '';
+        xmlEls.status.className = 'json-status' + (kind ? ' ' + kind : '');
       }
 
       function buildXmlTreeNode(el, isRoot) {
@@ -7606,6 +7622,10 @@
           xmlEls.input.dispatchEvent(new Event('input'));
           xmlEls.formatBtn.click();
         };
+        reader.onerror = () => {
+          setXmlStatus('Failed to read XML file.', 'err');
+          showToast('Failed to read XML file.', 'error');
+        };
         reader.readAsText(file);
         xmlEls.fileInput.value = '';
       });
@@ -7641,6 +7661,8 @@
         xmlEls.tree.innerHTML = '';
         xmlEls.queryInput.value = '';
         xmlEls.inMeta.textContent = '0 B \u00B7 0 lines';
+        xmlState.outMode = 'xml';
+        xmlEls.outLabel.textContent = 'OUTPUT (XML)';
         setXmlStatus('Cleared XML workspace.', '');
       });
 
@@ -7757,7 +7779,7 @@
         if (!xmlEls.output.value) return showToast('No output to copy.', 'error');
         try {
           await navigator.clipboard.writeText(xmlEls.output.value);
-          showToast('Copied XML output to clipboard.', 'success');
+          showToast(`Copied ${xmlState.outMode.toUpperCase()} output to clipboard.`, 'success');
         } catch (_err) {
           showToast('Clipboard write blocked.', 'error');
         }
