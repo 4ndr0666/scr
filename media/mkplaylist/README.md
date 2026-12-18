@@ -72,7 +72,9 @@ install -Dm755 ./mkplaylist ~/.local/bin/mkplaylist
 | **`-c`** | *Flag* | Off | Generate a coinciding `Caddyfile` (with `admin off` and CORS `*`) in the target root. |
 | **`-a`** | `:<port>` | `:3000` | Listen port for the generated `Caddyfile` (automatically implies `-c` and `-u auto`). |
 | **`-b`** | `"<ip1> <ip2>"\|all` | `"<LAN_IP> 127.0.0.1"` | Bind addresses for the generated `Caddyfile` (automatically implies `-c` and `-u auto`). |
-| **`-S`** | *Flag* | Off | Start Caddy in the background with the generated `Caddyfile` and cast `playlist.m3u` to SVPlayer. |
+| **`-m`** | `<count>` | `0` (unlimited) | Max entries per playlist chunk (`>0` writes non-dotfile `playlist.m3u` + `playlist.part-NN.m3u` to stay under AppleTV5,3's 15s `/r/play` fetch timeout). |
+| **`-S`** | *Flag* | Off | Start Caddy on the generated unified `:3000` `Caddyfile` (PID + `ss -tlnp` cleanup, `curl -fsS` health-check) and cast `playlist.m3u` to SVPlayer. |
+| **`-U`** | *Flag* | Off | With `-S`, cast `playlist.m3u` via `POST /r/upload` (30s timeout) instead of HTTP `/r/play` fetch. |
 | **`-I`** | `<ip_or_host>` | `192.168.1.211` | Target Apple TV SVPlayer IP address used when `-S` is active. |
 | **`-v`** | *Flag* | `auto` | Require `caddy adapt --validate` to succeed before publishing files (fail closed if `caddy` is absent). |
 | **`-V`** | *Flag* | `auto` | Explicitly skip `caddy` validation even if `caddy` is installed. |
@@ -151,6 +153,16 @@ When `-c` (or `-a` / `-b` / `-S`) is passed, `mkplaylist` generates a hardened `
 		header Content-Type "audio/x-mpegurl; charset=utf-8"
 		header Cache-Control "no-cache, no-store, must-revalidate"
 		header Access-Control-Allow-Origin "*"
+		file_server
+	}
+	handle "/r/*" {
+		reverse_proxy 192.168.1.211:80 {
+			flush_interval -1
+		}
+	}
+	handle "/" {
+		root * "/home/git/clone/4ndr0666/scr/install/svp/tools"
+		rewrite * /custom_web-ui.index.html
 		file_server
 	}
 	handle {
@@ -235,13 +247,13 @@ Target Directory (/Nas/Nas)
 mkplaylist -n -M -t videos -s date -o desc -a :3000 -S /Nas/Nas/Movies
 ```
 
-### Recipe B: Generating a Playlist for an Existing `mkcaddy.sh -p svp-gateway` Instance on `:8090`
+### Recipe B: Generating a Chunked Playlist for an Existing `mkcaddy.sh -p svp-gateway` Instance on `:3000`
 ```bash
-# Generate playlist.m3u with http://192.168.1.100:8090/ URLs without starting a second Caddy instance:
-mkplaylist -n -M -t videos -s date -o desc -u "http://192.168.1.100:8090" /Nas/Nas
+# Generate 50-item chunked playlist.m3u (+ playlist.part-NN.m3u) without starting a second Caddy instance:
+mkplaylist -n -M -t videos -s date -o desc -m 50 -u "http://192.168.1.91:3000" /Nas/Nas
 
 # Cast via svp-cli through the authenticated gateway:
-SVP_HOST="http://andro:YourStrongPass@127.0.0.1:8090" svp-cli play "http://192.168.1.100:8090/playlist.m3u"
+SVP_HOST="http://andro:YourStrongPass@127.0.0.1:3000" svp-cli play "http://192.168.1.91:3000/playlist.m3u"
 ```
 
 ### Recipe C: Preserving Historical Numbered Playlists (`-K`)

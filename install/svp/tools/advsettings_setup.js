@@ -20,7 +20,7 @@
     "frc.shader.11": "2",          // Standard/Sharp shader for A8 GPU
     "frc.mask.mode": "1",          // Artifact masking
     "frc.scene.mode": "1",         // Repeat frame on scene change
-    "cast.buffer.size": "250"      // Match 250MiB RAM limit
+    "cast.buffer.size": "48"       // Match 48MiB A8 RAM limit (116MB free on AppleTV5,3)
   };
 
   console.log("[Ψ] Injecting SVPlayer Nerd Settings...");

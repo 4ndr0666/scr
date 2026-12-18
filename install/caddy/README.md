@@ -20,7 +20,8 @@
 ## 0. What's New in `v3.4.0`
 
 - **True In-Place Idempotence by Default (`commit_file`):** Atomically replaces `Caddyfile` in place (`[UPDATED]`) when content changes and logs `[IDEMPOTENT]` when unchanged—zero `Caddyfile.1` / `Caddyfile.2` clutter. Pass `-K` to opt back into numbered variant archiving.
-- **Native SVPlayer WebUI Proxy by Default in `svp-gateway`:** Proxies both `/` and `/r/*` directly to `192.168.1.211:80` behind Basic Auth (`header_up -Authorization`), preserving SVPlayer's native share forms, upload queue, and `/r/settings` widgets. Pass `-X` if you explicitly want the legacy custom `svp-ui/index.html` deployed.
+- **Unified `:3000` Single-Port Gateway & Custom WebUI by Default (`svp-gateway`):** Defaults to `:3000` and deploys `custom_web-ui.index.html` (`SVPlayer Command Deck`) at `/` with `/r/*` reverse-proxied to `192.168.1.211:80` and unauthenticated LAN access to `/playlist.m3u` + media files. Pass `-N` to proxy SVPlayer's native WebUI instead (`-X` retained for compatibility).
+- **Idempotent Dispatch & Health-Check (`-R`):** Validates the committed `Caddyfile`, cleanly stops any prior Caddy listener on the target port (PID + `ss -tlnp`, zero `pkill -f`), starts `caddy run` in the background, and verifies readiness via `curl -fsS`.
 
 ## 1. Architectural Audit & Bug Mitigations Applied in `v3.2.0`
 
@@ -70,7 +71,7 @@ ln -sf ~/.local/bin/mkcaddy.sh ~/.local/bin/mkcaddy
 | Option | Argument | Default | Description |
 | :--- | :--- | :--- | :--- |
 | **`-p`** | `<preset>` | `svp-gateway` (in `-n`) | Architecture preset: `svp-gateway`, `file-browser`, `m3u-streamer`, `reverse-proxy`, `spa-api`, `php-webapp`, `secure-gateway`, `multi-service`, `redirect-canon`, `custom`. |
-| **`-a`** | `<addr>` | `:8090` | Site listen address, hostname, or `:port`. |
+| **`-a`** | `<addr>` | `:3000` | Site listen address, hostname, or `:port`. |
 | **`-b`** | `"<ips>"\|all` | `"<LAN_IP> 127.0.0.1"` | Space-separated interface IP addresses for `bind` directive, or `all`. |
 | **`-r`** | `<path>` | `<target_dir>` | Document/media root directory for `file_server`, `svp-gateway`, `m3u-streamer`, `spa-api`, or `php-webapp`. |
 | **`-u`** | `<upstream>` | `192.168.1.211:80` (for `svp-gateway`) | Backend upstream address(es) for `reverse_proxy` or `php_fastcgi`. |
@@ -93,6 +94,8 @@ ln -sf ~/.local/bin/mkcaddy.sh ~/.local/bin/mkcaddy
 | **`-k`** | `"<CIDRs>"` | *None* | Allow only requests matching these client IP/CIDR ranges (`403 Forbidden` otherwise). |
 | **`-D`** | `"<CIDRs>"` | *None* | Deny requests matching these client IP/CIDR ranges (`403 Forbidden`). |
 | **`-C`** | `<origin>` | *None* | Enable CORS headers and `OPTIONS` preflight responder for `<origin>` (e.g., `*`). |
+| **`-N`** | *Flag* | Off | In `svp-gateway`, proxy SVPlayer's native WebUI at `/` instead of deploying `svp-ui/index.html` (`-X` keeps custom WebUI). |
+| **`-R`** | *Flag* | Off | Validate, stop any prior listener on the target port, start/reload Caddy, and verify with `curl -fsS`. |
 | **`-i`** | `"<filenames>"` | *None* | Custom index filenames for `file_server`. |
 | **`-w`** | `"<globs>"` | `.git .env *.bak .DS_Store` | Custom `hide` globs for `file_server`. |
 | **`-z`** | `"<formats>"` | *None* | Enable `precompressed` static asset serving (e.g., `"zstd br gzip"`). |
@@ -124,16 +127,16 @@ ln -sf ~/.local/bin/mkcaddy.sh ~/.local/bin/mkcaddy
 Run one command to deploy the entire SVPlayer security gateway and custom WebUI in `/Nas/Nas`:
 
 ```bash
-mkcaddy.sh -n -p svp-gateway -a :8090 -r /Nas/Nas -u 192.168.1.211:80 -U andro -W 'YourStrongPass' /Nas/Nas/Caddyfile
+mkcaddy.sh -n -R -p svp-gateway -a :3000 -r /Nas/Nas -u 192.168.1.211:80 -U andro -W 'YourStrongPass' /Nas/Nas/Caddyfile
 ```
 
 What this single command creates on disk:
 1. **`/Nas/Nas/svp-ui/index.html`:** The complete `#15FFFF` on `#000000` SVPlayer Command Deck WebUI featuring:
-   * **▶ Stream Cast Card:** Direct URL input + 1-click preset buttons for `/playlist.m3u`, `:3000/playlist.m3u`, and `:8080/playlist.m3u`.
+   * **▶ Stream Cast Card:** Direct URL input (`http://192.168.1.91:3000/playlist.m3u`) + 1-click unified `/playlist.m3u` cast via `window.location.origin`.
    * **⬆ Drag-and-Drop Multi-File Uploader:** Uses `XMLHttpRequest` multipart uploads to `/r/upload` with a live progress bar.
-   * **⚙ Hardware-Tuned `mpv.conf` Editor:** Pull, edit, save, or 1-click load the Apple A8 (`220MiB` RAM-only) configuration.
+   * **⚙ Hardware-Tuned `mpv.conf` Editor:** Pull, edit, save, or 1-click load the Apple A8 (`48MiB` / `16MiB` back-buffer RAM-only) configuration.
    * **🔧 Live `/r/settings` Nerd Inspector:** Real-time key search filter, inline editing of every setting, 1-click JSON export (`💾 Export Settings JSON`), and **⚡ 1-Click Heal**.
-   * **📡 Real-Time Telemetry Log Poller & Shares Viewer:** Polls `/r/log?last=<id>` every 2 seconds and displays `/r/loc` shares.
+   * **📡 Real-Time Telemetry Log Poller & Shares Viewer:** Polls `/r/log?last=<id>` (`data.list`) every 2 seconds and displays `/r/loc` shares.
 2. **`/Nas/Nas/.svp_auth.hash`:** Mode `0600` file storing your 60-character bcrypt password hash.
 3. **`/Nas/Nas/Caddyfile`:** Validated Caddy configuration with `admin off`.
 
@@ -171,7 +174,7 @@ Running `mkcaddy.sh ./Caddyfile` in a terminal without `-n` opens an `fzf` (or n
 
 | Goal | Command |
 | :--- | :--- |
-| Deploy Authenticated SVPlayer Gateway + WebUI on `:8090` | `mkcaddy.sh -n -p svp-gateway -a :8090 -r /Nas/Nas -u 192.168.1.211:80 -U andro -W 'MyPass' ./Caddyfile` |
+| Deploy Authenticated SVPlayer Gateway + WebUI on `:3000` | `mkcaddy.sh -n -R -p svp-gateway -a :3000 -r /Nas/Nas -u 192.168.1.211:80 -U andro -W 'MyPass' ./Caddyfile` |
 | Deploy Dynamic M3U Streamer on `:3000` (Shuffled) | `mkcaddy.sh -n -p m3u-streamer -a :3000 -r /Nas/Nas -t videos -s shuffle ./Caddyfile.m3u` |
 | Deploy Static File Browser with Compression & Security Headers | `mkcaddy.sh -n -p file-browser -a :8080 -r /Nas/Nas -B -E -S ./Caddyfile.browse` |
 | Generate Config on Machine Without Caddy Installed | Pass `-V` to skip `caddy adapt --validate` during generation. |
@@ -179,13 +182,13 @@ Running `mkcaddy.sh ./Caddyfile` in a terminal without `-n` opens an `fzf` (or n
 
 ## 13. Complete Generated Caddyfile Blueprints by Preset
 
-### Blueprint A: `svp-gateway` (`mkcaddy.sh -n -p svp-gateway -a :8090 -r /Nas/Nas -u 192.168.1.211:80 ./Caddyfile`)
+### Blueprint A: `svp-gateway` (`mkcaddy.sh -n -R -p svp-gateway -a :3000 -r /Nas/Nas -u 192.168.1.211:80 ./Caddyfile`)
 ```caddyfile
 {
 	admin off
 }
 
-:8090 {
+:3000 {
 	bind 192.168.1.100 127.0.0.1
 	route {
 		handle {

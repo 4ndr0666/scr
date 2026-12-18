@@ -62,6 +62,7 @@ SYSCTL_UFW_FILE="${UFW_SYSCTL_FILE:-/etc/sysctl.d/99-zz-ufw-hardening.conf}"
 BACKUP_DIR="${UFW_BACKUP_DIR:-/etc/ufw/backups}"
 UFW_DEFAULTS_FILE="${UFW_DEFAULTS_PATH:-/etc/default/ufw}"
 SSH_PORT="${UFW_SSH_PORT:-22}"
+SVP_CADDY_PORT="${UFW_SVP_PORT:-${SVP_CADDY_PORT:-3000}}"
 RESOLV_FILE="${UFW_RESOLV_FILE:-/etc/resolv.conf}"
 RESOLV_BACKUP="${UFW_RESOLV_BACKUP:-/etc/resolv.conf.ufw-orig}"
 NM_CONN_DIR="${UFW_NM_CONN_DIR:-/etc/NetworkManager/system-connections}"
@@ -1517,14 +1518,15 @@ configure_ufw() {
 	if [[ -n "$PRIMARY_IF" ]]; then
 		apply_ufw_rule "limit in on $PRIMARY_IF to any port $SSH_PORT proto tcp comment 'Limit SSH'"
 		local primary_ip_cidr
-		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" 2>/dev/null | awk '$1=="inet" {print $2; exit}' || true)
+		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="inet"){print $(i+1); exit}}' || true)
 		if [[ -n "$primary_ip_cidr" ]]; then
 			local local_subnet
 			local_subnet=$(cidr_to_network "$primary_ip_cidr" || true)
 			if [[ -n "$local_subnet" ]]; then
+				apply_ufw_rule "allow in on $PRIMARY_IF from $local_subnet to any port $SVP_CADDY_PORT proto tcp comment 'SVP Caddy Gateway'"
 				apply_ufw_rule "allow in on $PRIMARY_IF from $local_subnet to any comment 'Allow LAN IN'"
 				apply_ufw_rule "allow out on $PRIMARY_IF to $local_subnet from any comment 'Allow LAN OUT'"
-				log OK "Local network access rules applied for subnet $local_subnet on $PRIMARY_IF"
+				log OK "Local network access rules applied for subnet $local_subnet on $PRIMARY_IF (incl. SVP :${SVP_CADDY_PORT})"
 			else
 				log WARN "Could not calculate local subnet from CIDR $primary_ip_cidr"
 			fi
@@ -1582,12 +1584,14 @@ tear_down() {
 	run_cmd_dry ufw limit "$SSH_PORT"/tcp
 	if detect_primary_interface >/dev/null 2>&1 && [[ -n "$PRIMARY_IF" ]]; then
 		local primary_ip_cidr local_subnet
-		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" 2>/dev/null | awk '$1=="inet" {print $2; exit}' || true)
+		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="inet"){print $(i+1); exit}}' || true)
 		if [[ -n "$primary_ip_cidr" ]]; then
 			local_subnet=$(cidr_to_network "$primary_ip_cidr" || true)
 			if [[ -n "$local_subnet" ]]; then
+				apply_ufw_rule "allow in on $PRIMARY_IF from $local_subnet to any port $SVP_CADDY_PORT proto tcp comment 'SVP Caddy Gateway'"
 				apply_ufw_rule "allow in on $PRIMARY_IF from $local_subnet to any comment 'Allow LAN IN'"
-				log OK "Preserved local LAN inbound access for subnet $local_subnet on $PRIMARY_IF"
+				apply_ufw_rule "allow out on $PRIMARY_IF to $local_subnet from any comment 'Allow LAN OUT'"
+				log OK "Preserved local LAN inbound access for subnet $local_subnet on $PRIMARY_IF (incl. SVP :${SVP_CADDY_PORT})"
 			fi
 		fi
 	fi

@@ -55,7 +55,10 @@ when -u is specified, eliminating manual MKPLAYLIST_BASE_URL exports.
   -c          Generate a Caddyfile (with admin off) serving this playlist and root
   -a <port>   Caddy listen port (default: :3000; implies -c and -u auto)
   -b <ips>    Caddy bind IPs, or all (auto-fixes 192.1.168.x octet typos!)
-  -S          Start Caddy on the generated config and cast playlist.m3u to SVPlayer
+  -m <count>  Cap playlist.m3u to top <count> entries (0=unlimited; zero playlist.part-*.m3u clutter)
+  -S          Start Caddy on the generated config and cast playlist.m3u via /r/upload (audio/x-mpegurl)
+  -U          Explicitly force /r/upload cast (default for -S)
+  -P          With -S, cast playlist.m3u via HTTP /r/play?url=... instead of /r/upload
   -I <ip>     SVPlayer Apple TV IP for -S casting (default: 192.168.1.211)
   -v / -V     Require (-v) or skip (-V) Caddy validation before publishing
   -n          No interactive prompts
@@ -215,6 +218,8 @@ OPT_EMPTY=no
 OPT_PORT=""
 OPT_BIND=""
 OPT_CAST=no
+OPT_UPLOAD_CAST=yes
+OPT_MAX_ENTRIES=0
 OPT_ATV_IP="192.168.1.211"
 OPT_VALIDATE=auto
 SET_TYPE=0
@@ -225,7 +230,7 @@ SET_PORT=0
 SET_BIND=0
 SET_URL=0
 
-while getopts ":t:s:o:rd:u:McnheKa:b:SI:vV" opt; do
+while getopts ":t:s:o:rd:u:m:McnheKa:b:SUPI:vV" opt; do
 	case $opt in
 		t) OPT_TYPE=$(normalize_type "$OPTARG"); SET_TYPE=1 ;;
 		s) OPT_SORT=$(normalize_sort "$OPTARG"); SET_SORT=1 ;;
@@ -240,7 +245,13 @@ while getopts ":t:s:o:rd:u:McnheKa:b:SI:vV" opt; do
 		e) OPT_EMPTY=yes ;;
 		a) OPT_PORT=$OPTARG; SET_PORT=1; OPT_CADDY=yes ;;
 		b) OPT_BIND=$(sanitize_bind_ips "$OPTARG"); SET_BIND=1; OPT_CADDY=yes ;;
+		m)
+			case $OPTARG in ''|*[!0-9]*) die "Max entries (-m) must be a nonnegative integer (0=unlimited)" ;; esac
+			OPT_MAX_ENTRIES=$OPTARG
+			;;
 		S) OPT_CAST=yes; OPT_CADDY=yes ;;
+		U) OPT_UPLOAD_CAST=yes; OPT_CAST=yes; OPT_CADDY=yes ;;
+		P) OPT_UPLOAD_CAST=no; OPT_CAST=yes; OPT_CADDY=yes ;;
 		I) OPT_ATV_IP=$OPTARG ;;
 		v) OPT_VALIDATE=required ;;
 		V) OPT_VALIDATE=skip ;;
@@ -270,7 +281,17 @@ if [ "$SET_TYPE" -eq 0 ]; then
 	fi
 fi
 
-if [ "$SET_SORT" -eq 0 ] && [ "$SET_ORDER" -eq 0 ]; then
+_target_is_m3u=0
+case $TARGET_ARG in
+	*.m3u|*.M3U|*.m3u8|*.M3U8)
+		[ -f "$TARGET_ARG" ] && _target_is_m3u=1
+		;;
+esac
+
+if [ "$_target_is_m3u" -eq 1 ] && [ "$SET_SORT" -eq 0 ] && [ "$SET_ORDER" -eq 0 ]; then
+	OPT_SORT="playlist"
+	OPT_ORDER="asc"
+elif [ "$SET_SORT" -eq 0 ] && [ "$SET_ORDER" -eq 0 ]; then
 	if [ "$IS_INTERACTIVE" -eq 1 ]; then
 		_sel_sort=$(tui_select "Sort Order" "date:desc - Date Descending [DEFAULT]" "date:asc  - Date Ascending" "size:desc - Size Descending" "size:asc  - Size Ascending" "name:asc  - Name Ascending" "name:desc - Name Descending" "shuffle   - Shuffle / Random")
 		case $_sel_sort in
@@ -291,7 +312,7 @@ else
 	if [ "$OPT_SORT" = "shuffle" ]; then OPT_ORDER="random"; else [ -n "$OPT_ORDER" ] || OPT_ORDER="desc"; fi
 fi
 
-if [ "$SET_DEPTH" -eq 0 ] && [ "$IS_INTERACTIVE" -eq 1 ]; then
+if [ "$_target_is_m3u" -eq 0 ] && [ "$SET_DEPTH" -eq 0 ] && [ "$IS_INTERACTIVE" -eq 1 ]; then
 	_sel_depth=$(tui_select "Scan Depth" "0 - Unlimited (all subdirectories) [DEFAULT]" "1 - Root directory only" "Custom depth...")
 	case $_sel_depth in
 		0*) OPT_DEPTH=0 ;;
@@ -357,7 +378,18 @@ if [ "$OPT_CAST" = "yes" ] && [ -z "$OPT_BASE_URL" ]; then
 	die "-S casting requires an HTTP base URL (cannot combine -S with -u rel)"
 fi
 
-OUT_PATHS=$("$PYTHON_BIN" -I - "$TARGET_ARG" "$OPT_TYPE" "$OPT_SORT" "$OPT_ORDER" "$OPT_DEPTH" "$OPT_KEEP" "$OPT_EMPTY" "$OPT_CADDY" "$OPT_PORT" "$OPT_BIND" "$OPT_VALIDATE" "$OPT_BASE_URL" "$OPT_EXTM3U_META" <<'PYTHON_ENGINE'
+_MKP_SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P || printf '')
+OPT_WEBUI_FILE=""
+for _cand in \
+	"${SVP_DIR:-}/custom_web-ui.index.html" \
+	"${_MKP_SCRIPT_DIR}/../../install/svp/tools/custom_web-ui.index.html"; do
+	if [ -n "$_cand" ] && [ -f "$_cand" ] && [ -r "$_cand" ]; then
+		OPT_WEBUI_FILE=$_cand
+		break
+	fi
+done
+
+OUT_PATHS=$("$PYTHON_BIN" -I - "$TARGET_ARG" "$OPT_TYPE" "$OPT_SORT" "$OPT_ORDER" "$OPT_DEPTH" "$OPT_KEEP" "$OPT_EMPTY" "$OPT_CADDY" "$OPT_PORT" "$OPT_BIND" "$OPT_VALIDATE" "$OPT_BASE_URL" "$OPT_EXTM3U_META" "$OPT_ATV_IP" "$OPT_WEBUI_FILE" "$OPT_MAX_ENTRIES" <<'PYTHON_ENGINE'
 import contextlib
 import fcntl
 import ipaddress
@@ -371,7 +403,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import quote_from_bytes
+import hashlib
+from urllib.parse import quote_from_bytes, unquote, urlparse
 
 VIDEO = frozenset('mp4 wmv mkv avi mov mpeg mpg mpe m4v webm ts flv ogv 3gp 3g2 m2ts mts m2v vob vro mxf asf divx f4v mp3 flac aac m4a m4b ogg oga opus wav wave aif aiff aifc au snd wma ac3 eac3 dts amr ape alac tak wv caf mka'.split())
 IMAGE = frozenset('jpg jpeg jpe png gif webp bmp dib tiff tif svg avif heic heif apng jxl ico'.split())
@@ -532,7 +565,25 @@ def caddy_quote(value):
     return '"' + value.replace('\\', '\\\\').replace('{', '\\{').replace('"', '\\"') + '"'
 
 
-def caddy_config(root, playlist, port, bind):
+def normalize_atv_upstream(raw):
+    val = (raw or '192.168.1.211').strip()
+    for prefix in ('http://', 'https://'):
+        if val.startswith(prefix):
+            val = val[len(prefix):]
+    val = val.split('/', 1)[0]
+    if val.startswith('['):
+        if ']:' in val:
+            host, _ = val[1:].split(']:', 1)
+            return val, host
+        host = val.strip('[]')
+        return f'[{host}]:80', host
+    if ':' in val:
+        host, _ = val.split(':', 1)
+        return val, host
+    return f'{val}:80', val
+
+
+def caddy_config(root, playlist, port, bind, atv_ip='192.168.1.211', webui_file=''):
     port = port.removeprefix(':')
     if not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
         raise ValueError('Listen port must be an integer from 1 to 65535')
@@ -543,6 +594,19 @@ def caddy_config(root, playlist, port, bind):
     binding = '\tbind ' + ' '.join(addresses) + '\n' if addresses else ''
     root_text = os.fsencode(root).decode('utf-8')
     endpoint = '/' + quote_from_bytes(os.fsencode(playlist.name), safe='-._~')
+    atv_up, atv_host = normalize_atv_upstream(atv_ip)
+    ui_block = ''
+    if webui_file and Path(webui_file).is_file():
+        ui_path = Path(webui_file).resolve()
+        ui_dir_text = os.fsencode(ui_path.parent).decode('utf-8')
+        ui_name = '/' + quote_from_bytes(os.fsencode(ui_path.name), safe='-._~')
+        ui_block = (
+            '\thandle / {\n'
+            f'\t\troot * {caddy_quote(ui_dir_text)}\n'
+            f'\t\trewrite * {caddy_quote(ui_name)}\n'
+            '\t\theader Cache-Control "no-cache"\n'
+            '\t\tfile_server\n\t}\n'
+        )
     return ('{\n\tadmin off\n}\n\n'
             f':{int(port)} {{\n{binding}\troot * {caddy_quote(root_text)}\n'
             f'\thandle {caddy_quote(endpoint)} {{\n'
@@ -550,6 +614,13 @@ def caddy_config(root, playlist, port, bind):
             '\t\theader Cache-Control "no-cache, no-store, must-revalidate"\n'
             '\t\theader Access-Control-Allow-Origin "*"\n'
             '\t\tfile_server\n\t}\n'
+            '\thandle /r/* {\n'
+            f'\t\treverse_proxy {atv_up} {{\n'
+            '\t\t\tflush_interval -1\n'
+            f'\t\t\theader_up Host {atv_host}\n'
+            '\t\t\theader_up -Authorization\n'
+            '\t\t}\n\t}\n'
+            f'{ui_block}'
             '\thandle {\n\t\theader Access-Control-Allow-Origin "*"\n'
             '\t\tfile_server {\n'
             '\t\t\thide .git .env .DS_Store *.bak .mkplaylist.* .mkcaddy.* .svp_auth.hash svp-ui Caddyfile Caddyfile.*\n'
@@ -577,39 +648,153 @@ def validate_caddy(root, content, policy):
     log('[VALIDATED] Caddy accepted the configuration (admin off enforced)')
 
 
+REMOTE_SCHEMES = ('http://', 'https://', 'rtsp://', 'rtmp://', 'smb://', 'dav://', 'ftp://')
+SIDECAR_SUB_EXTS = ('.srt', '.ass', '.ssa', '.vtt')
+
+
+def ingest_m3u_to_stage(m3u_path, kind, depth, field):
+    resolved_m3u = m3u_path.resolve(strict=True)
+    m3u_dir = resolved_m3u.parent
+    raw_text = resolved_m3u.read_text(encoding='utf-8', errors='replace')
+    if raw_text.startswith('\ufeff'):
+        raw_text = raw_text[1:]
+
+    slug = re.sub(r'[^A-Za-z0-9._-]+', '_', resolved_m3u.stem).strip('_') or 'playlist'
+    digest = hashlib.sha256(str(resolved_m3u).encode('utf-8')).hexdigest()[:8]
+    xdg_cache = os.environ.get('XDG_CACHE_HOME') or str(Path.home() / '.cache')
+    stage_root = Path(xdg_cache) / 'mkplaylist' / 'stage' / f'{slug}-{digest}'
+    stage_root.mkdir(parents=True, exist_ok=True)
+
+    descriptor = os.open(stage_root, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+
+    for child in stage_root.iterdir():
+        if child.is_symlink():
+            child.unlink(missing_ok=True)
+
+    entries = []
+    pending_extinf = None
+    missing_count = 0
+    idx = 0
+
+    def stage_local_file(src_path, extinf_line):
+        nonlocal idx
+        idx += 1
+        safe_base = re.sub(r'[/\x00-\x1f\x7f]+', '_', src_path.name).strip() or f'item_{idx}'
+        link_name = f'{idx:04d}_{safe_base}'
+        os.symlink(src_path, stage_root / link_name)
+        stem = src_path.stem
+        for sub_ext in SIDECAR_SUB_EXTS:
+            sub_src = src_path.with_name(stem + sub_ext)
+            if sub_src.is_file():
+                sub_safe = re.sub(r'[/\x00-\x1f\x7f]+', '_', sub_src.name).strip()
+                sub_link = stage_root / f'{idx:04d}_{sub_safe}'
+                if not sub_link.exists() and not sub_link.is_symlink():
+                    os.symlink(sub_src, sub_link)
+        entries.append(('local', link_name, extinf_line or src_path.name))
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith('#EXTINF:'):
+            pending_extinf = line
+            continue
+        if line.startswith('#'):
+            continue
+        lower = line.lower()
+        if lower.startswith(REMOTE_SCHEMES):
+            entries.append(('remote', line, pending_extinf))
+            pending_extinf = None
+            continue
+        if lower.startswith('file://'):
+            local_str = unquote(urlparse(line).path)
+        else:
+            local_str = os.path.expanduser(line)
+        cand = Path(local_str)
+        if not cand.is_absolute():
+            cand = m3u_dir / cand
+        try:
+            st = cand.stat()
+        except OSError:
+            missing_count += 1
+            pending_extinf = None
+            continue
+        if stat.S_ISREG(st.st_mode):
+            stage_local_file(cand.resolve(strict=True), pending_extinf)
+        elif stat.S_ISDIR(st.st_mode):
+            dir_root = cand.resolve(strict=True)
+            for row in order_records(discover(dir_root, kind, depth), 'name', 'asc'):
+                stage_local_file(dir_root / row[0], None)
+        else:
+            missing_count += 1
+        pending_extinf = None
+
+    if missing_count:
+        log(f'[WARN] Skipped {missing_count} missing/unreadable entry(ies) from {resolved_m3u}')
+    if field == 'shuffle':
+        random.SystemRandom().shuffle(entries)
+    return stage_root, descriptor, entries
+
+
 def main():
-    target, kind, field, direction, depth_arg, keep, empty, caddy, port, bind, validation, base_url_arg, extm3u_meta = sys.argv[1:]
+    target, kind, field, direction, depth_arg, keep, empty, caddy, port, bind, validation, base_url_arg, extm3u_meta, atv_ip, webui_file, max_entries_arg = sys.argv[1:]
+    max_entries = int(max_entries_arg)
     depth = int(depth_arg)
     given = Path(target)
     info = given.stat()
-    if stat.S_ISDIR(info.st_mode):
+    is_m3u_input = stat.S_ISREG(info.st_mode) and given.suffix.lower() in ('.m3u', '.m3u8')
+    if is_m3u_input:
+        root, descriptor, records = ingest_m3u_to_stage(given, kind, depth, field)
+    elif stat.S_ISDIR(info.st_mode):
         root = given.resolve(strict=True)
+        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     elif stat.S_ISREG(info.st_mode):
         root = given.resolve(strict=True).parent
+        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     else:
         raise ValueError('Target must be a directory or a regular file')
 
-    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        records = order_records(discover(root, kind, depth), field, direction)
+        if not is_m3u_input:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            records = order_records(discover(root, kind, depth), field, direction)
         if not records and empty != 'yes':
             raise ValueError('No matching media found; existing outputs preserved (use -e to allow an empty playlist)')
 
+        total_records = len(records)
+        selected = records[:max_entries] if max_entries > 0 and total_records > max_entries else records
+        if len(selected) < total_records:
+            log(f'[LIMIT] Capped playlist.m3u to {len(selected)} of {total_records} entries (-m {max_entries}; zero part-file clutter)')
+
         base_url = base_url_arg.rstrip('/')
         lines = []
-        for row in records:
-            rel_uri = quote_from_bytes(os.fsencode(row[0]), safe='/-._~')
-            url_line = f"{base_url}/{rel_uri}" if base_url else f"./{rel_uri}"
-            if extm3u_meta == 'yes':
-                display_title = re.sub(r'[\r\n\x00]+', ' ', os.path.basename(row[0])).strip() or 'media'
-                lines.append(f"#EXTINF:-1,{display_title}")
-            lines.append(url_line)
+        for row in selected:
+            if is_m3u_input:
+                entry_kind, entry_val, entry_meta = row
+                if entry_kind == 'remote':
+                    url_line = entry_val
+                else:
+                    rel_uri = quote_from_bytes(os.fsencode(entry_val), safe='/-._~')
+                    url_line = f"{base_url}/{rel_uri}" if base_url else f"./{rel_uri}"
+                if entry_meta and str(entry_meta).startswith('#EXTINF:'):
+                    lines.append(re.sub(r'[\r\n\x00]+', ' ', str(entry_meta)).strip())
+                elif extm3u_meta == 'yes':
+                    display_title = re.sub(r'[\r\n\x00]+', ' ', str(entry_meta or os.path.basename(entry_val))).strip() or 'media'
+                    lines.append(f"#EXTINF:-1,{display_title}")
+                lines.append(url_line)
+            else:
+                rel_uri = quote_from_bytes(os.fsencode(row[0]), safe='/-._~')
+                url_line = f"{base_url}/{rel_uri}" if base_url else f"./{rel_uri}"
+                if extm3u_meta == 'yes':
+                    display_title = re.sub(r'[\r\n\x00]+', ' ', os.path.basename(row[0])).strip() or 'media'
+                    lines.append(f"#EXTINF:-1,{display_title}")
+                lines.append(url_line)
 
         content = ('#EXTM3U\n' + ''.join(line + '\n' for line in lines)).encode('utf-8')
         primary = root / 'playlist.m3u'
         planned = matching_or_free(primary, content) if keep == 'yes' else primary
-        config = caddy_config(root, planned, port, bind) if caddy == 'yes' else None
+        config = caddy_config(root, planned, port, bind, atv_ip=atv_ip, webui_file=webui_file) if caddy == 'yes' else None
         if config is not None:
             validate_caddy(root, config, validation)
         output = publish(primary, content, refresh=keep != 'yes', mode=0o644, prefix='.mkplaylist.')
@@ -665,13 +850,52 @@ if [ "$OPT_CAST" = "yes" ]; then
 			esac
 			rm -f -- "$_pid_file"
 		fi
+		if have_cmd ss; then
+			_l_pids=$(ss -tlnp 2>/dev/null | awk -v p=":${_port_num}" '$4 ~ (p "$") && /caddy/ {
+				s = $0
+				while (match(s, /pid=[0-9]+/)) {
+					print substr(s, RSTART + 4, RLENGTH - 4)
+					s = substr(s, RSTART + RLENGTH)
+				}
+			}' | sort -u)
+			for _lp in $_l_pids; do
+				if kill -0 "$_lp" 2>/dev/null; then
+					kill "$_lp" 2>/dev/null || die "Port :${_port_num} is held by PID ${_lp} (stop it before casting)"
+					_wait=0
+					while [ "$_wait" -lt 20 ] && kill -0 "$_lp" 2>/dev/null; do
+						sleep 0.1
+						_wait=$((_wait + 1))
+					done
+				fi
+			done
+		fi
 		nohup "$_caddy_bin" run --config "$_caddy_file" --adapter caddyfile >"$_log_file" 2>&1 &
 		_caddy_pid=$!
 		printf '%s\n' "$_caddy_pid" > "$_pid_file"
-		sleep 1
-		if ! kill -0 "$_caddy_pid" 2>/dev/null; then
+		printf '%s\n' "$_caddy_file" > "${_svp_cache}/caddy-${_port_num}.cfg"
+		_m3u_name=$(basename -- "$_m3u_file")
+		_ready=0
+		_try=0
+		while [ "$_try" -lt 30 ]; do
+			if ! kill -0 "$_caddy_pid" 2>/dev/null; then
+				cat -- "$_log_file" >&2 || true
+				die "Caddy failed to start on $_caddy_file"
+			fi
+			if have_cmd curl; then
+				if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${_port_num}/${_m3u_name}" >/dev/null 2>&1; then
+					_ready=1
+					break
+				fi
+			else
+				_ready=1
+				break
+			fi
+			sleep 0.1
+			_try=$((_try + 1))
+		done
+		if [ "$_ready" -ne 1 ]; then
 			cat -- "$_log_file" >&2 || true
-			die "Caddy failed to start on $_caddy_file"
+			die "Caddy health-check failed for http://127.0.0.1:${_port_num}/${_m3u_name}"
 		fi
 	elif [ -f "$_caddy_file" ]; then
 		warn_msg "Caddy ($_caddy_bin) not found in PATH; assuming playlist is already served at $OPT_BASE_URL"
@@ -681,7 +905,13 @@ if [ "$OPT_CAST" = "yes" ]; then
 		http://*|https://*) _svp_endpoint="${OPT_ATV_IP%/}/r/play" ;;
 		*) _svp_endpoint="http://${OPT_ATV_IP}/r/play" ;;
 	esac
-	_cast_url="${OPT_BASE_URL%/}/$(basename -- "$_m3u_file")"
-	bold_msg "[CAST] Dispatching $_cast_url -> $_svp_endpoint"
-	curl -sfS --connect-timeout 5 --max-time 15 -G --data-urlencode "url=${_cast_url}" "$_svp_endpoint" >/dev/null
+	if [ "$OPT_UPLOAD_CAST" = "yes" ]; then
+		_upload_ep="${_svp_endpoint%/r/play}/r/upload"
+		bold_msg "[UPLOAD] Pushing $_m3u_file -> $_upload_ep"
+		curl -sfS --connect-timeout 5 --max-time 30 -X POST -F "file=@${_m3u_file};type=audio/x-mpegurl" "$_upload_ep" >/dev/null
+	else
+		_cast_url="${OPT_BASE_URL%/}/$(basename -- "$_m3u_file")"
+		bold_msg "[CAST] Dispatching $_cast_url -> $_svp_endpoint"
+		curl -sfS --connect-timeout 5 --max-time 30 -G --data-urlencode "url=${_cast_url}" "$_svp_endpoint" >/dev/null
+	fi
 fi

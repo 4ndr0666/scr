@@ -77,9 +77,10 @@ ln -sf ~/.local/bin/svp-cli ~/.local/bin/svp
 
 | Variable | Default Value | Description |
 | :--- | :--- | :--- |
-| **`SVP_HOST`** | `http://192.168.1.211` | Target Apple TV URL, or your Basic-Auth-protected `mkcaddy.sh -p svp-gateway` URL (e.g., `http://andro:SecretPass@127.0.0.1:8090`). |
+| **`SVP_HOST`** | `http://192.168.1.211` | Target Apple TV URL, or your Basic-Auth-protected `mkcaddy.sh -p svp-gateway` URL (e.g., `http://andro:SecretPass@127.0.0.1:3000`). |
 | **`SVP_STREAM_DIR`** | `$HOME/streamdir` | Directory used for extracted streams when calling `svp-cli m3u8`. |
-| **`SVP_CADDY_PORT`** | `3000` | Local Caddy port used by `svp-cli cast-local`. |
+| **`SVP_CADDY_PORT`** | `3000` | Unified local Caddy gateway port used by `svp-cli cast-local` (Option 4) and `PRESET_URL_1`. |
+| **`SVP_PLAYLIST_MAX`** | `50` | Max entries per chunk passed to `mkplaylist -m` in Option 4 (`0` disables chunking; keeps AppleTV5,3 A8 under the 15s `/r/play` timeout). |
 | **`XDG_CONFIG_HOME`** | `$HOME/.config` | Base directory for `~/.config/svp/{mpv.conf,nerd-settings.json,svp-nerd-injector.js}`. |
 
 ## 4. Complete Subcommand Reference
@@ -189,8 +190,8 @@ cache-pause=yes
 cache-pause-initial=yes
 cache-pause-wait=3
 cache-secs=15
-demuxer-max-bytes=220MiB
-demuxer-max-back-bytes=40MiB
+demuxer-max-bytes=48MiB
+demuxer-max-back-bytes=16MiB
 demuxer-readahead-secs=12
 
 # 2. HLS / M3U8 & Caddy LAN Stream Resilience
@@ -222,7 +223,7 @@ Running `svp-cli install-watchdog` creates `~/.config/systemd/user/svp-autoheal.
 ## 9. Seamless Integration with Standalone `M3` and `mkplaylist`
 
 * When `svp-cli m3u8` is invoked, `resolve_m3_script()` checks for the standalone `M3` binary in the script's directory and in `PATH`, forwarding all thread, retry, output, `--live`, `--cast`, and `--upload` flags directly to `M3`.
-* When `svp-cli cast-local <directory>` is invoked, it automatically resolves `mkplaylist` or `/media/mkplaylist.sh` and invokes `mkplaylist -n -t videos -s date -o desc -a :3000 -b "<LAN_IP> 127.0.0.1" -I "$SVP_HOST" -S <directory>` to build a LAN-URL playlist and cast it to the Apple TV (or through your authenticated `svp-gateway`).
+* When `svp-cli cast-local <directory>` (Option 4) is invoked, it normalizes quoted/`~` paths, resolves `mkplaylist` (`$MKPLAYLIST_DIR`, repo-relative `../../../media/mkplaylist/mkplaylist`, or `PATH`), and invokes `mkplaylist -n -t videos -s date -o desc -a :3000 -b "<LAN_IP> 127.0.0.1" -m "${SVP_PLAYLIST_MAX:-50}" -I "$SVP_HOST" -S <directory>` to build a chunked LAN-URL `playlist.m3u`, serve the unified `:3000` gateway (`/` WebUI + `/r/*` proxy + media), and cast to AppleTV5,3.
 
 ## 10. Security Audit Subcommand (`svp-cli audit` & Port `62078/tcp`)
 
@@ -238,4 +239,4 @@ Run `svp-cli` with no arguments to open the interactive TUI menu covering direct
 | :--- | :--- | :--- |
 | `curl: (7) Failed to connect to 192.168.1.211 port 80` | Apple TV is asleep or SVPlayer app is backgrounded on tvOS. | Wake Apple TV and bring SVPlayer to the foreground; set **Settings → General → Sleep After → Never**. |
 | Uploaded `.srt` subtitle does not appear | Basename mismatch or missing `sub-auto=fuzzy` in `mpv.conf`. | Run `svp-cli conf optimal` and ensure video and subtitle share the exact basename (`film.mp4` + `film.srt`). |
-| Basic Auth error when using Caddy Gateway | `SVP_HOST` missing credentials. | Export `SVP_HOST="http://andro:YourPass@127.0.0.1:8090"`. |
+| Basic Auth error when using Caddy Gateway | `SVP_HOST` missing credentials. | Export `SVP_HOST="http://andro:YourPass@127.0.0.1:3000"`. |

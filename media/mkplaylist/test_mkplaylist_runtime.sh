@@ -91,5 +91,68 @@ else
     fail_case "static hardening checks failed on mkplaylist"
 fi
 
-printf 'mkplaylist v3.3.0 runtime proof: %d passed, %d failed\n' "$pass" "$fail"
+# 7. Unified :3000 gateway Caddyfile includes /r/* proxy and custom WebUI route
+t7="$TMP_ROOT/t7"
+mkdir -p "$t7"
+touch "$t7/video.mp4"
+sh "$MKPLAYLIST" -n -V -c -a :3000 -I 192.168.1.211 "$t7" >/dev/null 2>&1
+if grep -q '^:3000 {' "$t7/Caddyfile" \
+   && grep -q 'handle /r/\*' "$t7/Caddyfile" \
+   && grep -q 'reverse_proxy 192.168.1.211:80' "$t7/Caddyfile" \
+   && grep -q 'handle / {' "$t7/Caddyfile"; then
+    pass_case "unified :3000 Caddyfile includes /r/* Apple TV proxy and / custom WebUI route"
+else
+    fail_case "unified :3000 Caddyfile missing /r/* proxy or / WebUI route"
+fi
+
+# 8. -m chunks large directories into non-dotfile playlist.m3u + playlist.part-NN.m3u
+t8="$TMP_ROOT/t8"
+mkdir -p "$t8"
+for i in 1 2 3 4 5; do touch "$t8/clip0${i}.mp4"; done
+sh "$MKPLAYLIST" -n -m 2 -u rel "$t8" >/dev/null 2>&1
+if [[ -f "$t8/playlist.m3u" ]] \
+   && [[ ! -e "$t8/playlist.part-02.m3u" ]] \
+   && [[ "$(grep -c '^\./' "$t8/playlist.m3u")" -eq 2 ]]; then
+    pass_case "-m caps playlist.m3u to bounded entries with zero playlist.part-*.m3u clutter"
+else
+    fail_case "-m playlist cap check failed"
+fi
+
+# 9. mpv-playlistmanager .m3u ingestion: multi-dir symlinks, dir expansion, missing warn, remote passthrough, zero media-dir clutter
+t9="$TMP_ROOT/t9"
+mkdir -p "$t9/dirA" "$t9/dirB" "$t9/dirC" "$t9/cache"
+printf 'a' > "$t9/dirA/clip.mp4"
+printf 'sub' > "$t9/dirA/clip.srt"
+printf 'b' > "$t9/dirB/clip.mp4"
+printf 'c' > "$t9/dirC/from_dir.mkv"
+cat > "$t9/mpv_saved.m3u" <<M3U_EOF
+#EXTM3U
+#EXTINF:123,First Clip
+$t9/dirA/clip.mp4
+$t9/dirB/clip.mp4
+$t9/dirC
+$t9/missing_file.mp4
+http://example.invalid/live.m3u8
+M3U_EOF
+t9_err="$t9/run.err"
+t9_out="$(XDG_CACHE_HOME="$t9/cache" sh "$MKPLAYLIST" -n -V -c -a 3000 -b 127.0.0.1 -u http://192.168.1.91:3000 -m 10 "$t9/mpv_saved.m3u" 2>"$t9_err")"
+t9_stage="$(dirname "$(printf '%s\n' "$t9_out" | head -n 1)")"
+if [[ -f "$t9_stage/playlist.m3u" ]] \
+   && [[ -f "$t9_stage/Caddyfile" ]] \
+   && [[ -L "$t9_stage/0001_clip.mp4" ]] \
+   && [[ -L "$t9_stage/0001_clip.srt" ]] \
+   && [[ -L "$t9_stage/0002_clip.mp4" ]] \
+   && [[ -L "$t9_stage/0003_from_dir.mkv" ]] \
+   && grep -q '0001_clip.mp4' "$t9_stage/playlist.m3u" \
+   && grep -q '0002_clip.mp4' "$t9_stage/playlist.m3u" \
+   && grep -q '0003_from_dir.mkv' "$t9_stage/playlist.m3u" \
+   && grep -q 'http://example.invalid/live.m3u8' "$t9_stage/playlist.m3u" \
+   && grep -q 'Skipped 1 missing' "$t9_err" \
+   && grep -q 'type=audio/x-mpegurl' "$MKPLAYLIST"; then
+    pass_case "mpv-playlistmanager .m3u stages multi-dir symlinks + sidecar subs, expands dirs, warns on missing, preserves remote URLs"
+else
+    fail_case "mpv-playlistmanager .m3u ingestion check failed"
+fi
+
+printf 'mkplaylist v3.4.0 runtime proof: %d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

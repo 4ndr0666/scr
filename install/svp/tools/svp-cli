@@ -23,6 +23,8 @@ NERD_SNAPSHOT="${SVP_CONFIG_DIR}/nerd-settings.json"
 MPV_SNAPSHOT="${SVP_CONFIG_DIR}/mpv.conf"
 JS_SNIPPET_FILE="${SVP_CONFIG_DIR}/svp-nerd-injector.js"
 CADDY_PORT="${SVP_CADDY_PORT:-3000}"
+PLAYLIST_MAX="${SVP_PLAYLIST_MAX:-50}"
+MPV_SOCKET="${SVP_MPV_SOCKET:-/tmp/mpvsocket}"
 
 THREAD_COUNT=8
 RETRY_COUNT=5
@@ -39,7 +41,7 @@ USE_FFMPEG_CONCAT=0
 LIVE_REAL_TIME_MERGE=0
 LIVE_PERFORM_AS_VOD=0
 
-PRESET_URL_1="http://192.168.1.123:3000/playlist.m3u"
+PRESET_URL_1="http://192.168.1.91:${CADDY_PORT}/playlist.m3u"
 PRESET_LABEL_1="Caddy Playlist"
 PRESET_URL_2="https://example.com/live.m3u8"
 PRESET_LABEL_2="Preset Stream 2"
@@ -165,8 +167,8 @@ cache-pause=yes
 cache-pause-initial=yes
 cache-pause-wait=3
 cache-secs=15
-demuxer-max-bytes=220MiB
-demuxer-max-back-bytes=40MiB
+demuxer-max-bytes=48MiB
+demuxer-max-back-bytes=16MiB
 demuxer-readahead-secs=12
 
 # 2. HLS / M3U8 & Caddy LAN Stream Resilience
@@ -230,8 +232,8 @@ cache-pause=yes
 cache-pause-initial=yes
 cache-pause-wait=3
 cache-secs=15
-demuxer-max-bytes=220MiB
-demuxer-max-back-bytes=40MiB
+demuxer-max-bytes=48MiB
+demuxer-max-back-bytes=16MiB
 demuxer-readahead-secs=12
 network-timeout=15
 stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=4
@@ -379,6 +381,21 @@ svp_upload() {
 	done
 }
 
+svp_normalize_path() {
+	local p="$1"
+	p="${p#"${p%%[![:space:]]*}"}"
+	p="${p%"${p##*[![:space:]]}"}"
+	if [[ "$p" == "'"*"'" ]] || [[ "$p" == '"'*'"' ]]; then
+		p="${p:1:${#p}-2}"
+	fi
+	local tilde='~'
+	case "$p" in
+		"$tilde") p="$HOME" ;;
+		"$tilde"/*) p="${HOME}/${p#"$tilde"/}" ;;
+	esac
+	printf '%s\n' "$p"
+}
+
 svp_stop_caddy_port() {
 	local port_num="${1#:}"
 	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
@@ -396,23 +413,199 @@ svp_stop_caddy_port() {
 		fi
 		rm -f -- "$pid_file"
 	fi
-	pkill -f "caddy.*:${port_num}" 2>/dev/null || true
+	if command -v ss >/dev/null 2>&1; then
+		local lp
+		while IFS= read -r lp; do
+			[[ -n "$lp" ]] || continue
+			if kill -0 "$lp" 2>/dev/null; then
+				kill "$lp" 2>/dev/null || die "Port :${port_num} is held by PID ${lp} (stop it before casting)"
+				local i=0
+				while [[ "$i" -lt 20 ]] && kill -0 "$lp" 2>/dev/null; do
+					sleep 0.1
+					i=$((i + 1))
+				done
+			fi
+		done < <(ss -tlnp 2>/dev/null | awk -v p=":${port_num}" '$4 ~ (p "$") && /caddy/ {
+			s = $0
+			while (match(s, /pid=[0-9]+/)) {
+				print substr(s, RSTART + 4, RLENGTH - 4)
+				s = substr(s, RSTART + RLENGTH)
+			}
+		}' | sort -u)
+	fi
+}
+
+svp_cast_mpv() {
+	local sock="${1:-$MPV_SOCKET}"
+	[[ -S "$sock" ]] || die "Active mpv IPC socket not found: $sock"
+	local py_out
+	py_out="$(python3 -I - "$sock" <<'PYEOF'
+import json, socket, sys
+
+sock_path = sys.argv[1]
+def ipc(cmd):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(sock_path)
+        s.sendall((json.dumps({"command": cmd}) + "
+").encode("utf-8"))
+        buf = b""
+        while b"
+" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        for line in buf.decode("utf-8", errors="replace").splitlines():
+            try:
+                obj = json.loads(line)
+                if "error" in obj:
+                    return obj.get("data")
+            except Exception:
+                pass
+        return None
+    finally:
+        s.close()
+
+cur_path = ipc(["get_property", "path"]) or ""
+pl = ipc(["get_property", "playlist"]) or []
+pos = ipc(["get_property", "playlist-pos"])
+if not isinstance(pos, int) or pos < 0:
+    pos = 0
+print(json.dumps({"path": cur_path, "playlist": pl, "pos": pos}))
+PYEOF
+	)" || die "Failed querying mpv IPC socket: $sock"
+
+	local cur_path pl_len
+	cur_path="$(printf '%s' "$py_out" | jq -r '.path // empty')"
+	pl_len="$(printf '%s' "$py_out" | jq -r '.playlist | length')"
+	[[ -n "$cur_path" || "$pl_len" -gt 0 ]] || die "mpv has no active media loaded on $sock"
+
+	if [[ "$pl_len" -le 1 ]]; then
+		local target="${cur_path}"
+		if [[ -z "$target" ]]; then
+			target="$(printf '%s' "$py_out" | jq -r '.playlist[0].filename // empty')"
+		fi
+		case "$target" in
+			http://*|https://*|rtsp://*|rtmp://*)
+				svp_play "$target"
+				;;
+			*)
+				svp_cast_local "$target"
+				;;
+		esac
+		return 0
+	fi
+
+	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+	mkdir -p "$cache_dir"
+	local active_m3u="${cache_dir}/mpv-active.m3u"
+	python3 -I - "$active_m3u" "$py_out" <<'PYEOF'
+import json, sys
+out_path = sys.argv[1]
+data = json.loads(sys.argv[2])
+pl = data.get("playlist") or []
+pos = data.get("pos", 0)
+ordered = pl[pos:] + pl[:pos] if 0 <= pos < len(pl) else pl
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("#EXTM3U
+")
+    for item in ordered:
+        fn = (item.get("filename") or "").strip()
+        if fn:
+            fh.write(fn + "
+")
+PYEOF
+	svp_cast_local "$active_m3u"
+}
+
+svp_cast_clip() {
+	command -v wl-paste >/dev/null 2>&1 || die "wl-paste is required for cast-clip"
+	local clip
+	clip="$(wl-paste --no-newline 2>/dev/null || wl-paste 2>/dev/null || true)"
+	clip="$(svp_normalize_path "$clip")"
+	[[ -n "$clip" ]] || die "Clipboard is empty"
+	if [[ -e "$clip" ]]; then
+		svp_cast_local "$clip"
+		return 0
+	fi
+	case "$clip" in
+		http://*|https://*)
+			local lc="${clip,,}"
+			case "$lc" in
+				*.mp4|*.mp4\?*|*.mkv|*.mkv\?*|*.m3u8|*.m3u8\?*|*.m3u|*.m3u\?*|*.ts|*.ts\?*|*.webm|*.webm\?*|*.mov|*.mov\?*)
+					svp_play "$clip"
+					;;
+				*)
+					if command -v yt-dlp >/dev/null 2>&1; then
+						local resolved
+						resolved="$(yt-dlp -g -f 'best[ext=mp4]/best' --no-playlist "$clip" 2>/dev/null | head -n 1 || true)"
+						if [[ -n "$resolved" ]]; then
+							svp_play "$resolved"
+							return 0
+						fi
+					fi
+					svp_play "$clip"
+					;;
+			esac
+			;;
+		*)
+			die "Clipboard content is neither an existing local path nor an HTTP(S) URL: $clip"
+			;;
+	esac
+}
+
+svp_status_report() {
+	local as_json=0
+	[[ "${1:-}" == "--json" ]] && as_json=1
+	local lan_ip caddy_pid="" caddy_cfg="" atv_ok="false" log_last="null" mpv_sock_ok="false"
+	lan_ip="$(detect_lan_ip || true)"
+	[[ -n "$lan_ip" ]] || lan_ip="127.0.0.1"
+	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+	if [[ -f "${cache_dir}/caddy-${CADDY_PORT}.pid" ]]; then
+		local p
+		p="$(cat -- "${cache_dir}/caddy-${CADDY_PORT}.pid" 2>/dev/null || true)"
+		if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then
+			caddy_pid="$p"
+		fi
+	fi
+	[[ -f "${cache_dir}/caddy-${CADDY_PORT}.cfg" ]] && caddy_cfg="$(cat -- "${cache_dir}/caddy-${CADDY_PORT}.cfg" 2>/dev/null || true)"
+	[[ -S "$MPV_SOCKET" ]] && mpv_sock_ok="true"
+	local log_json=""
+	if log_json="$(curl -fsS --connect-timeout 2 --max-time 4 "${SVP_HOST}/r/log?last=0" 2>/dev/null)"; then
+		atv_ok="true"
+		log_last="$(printf '%s' "$log_json" | jq -r '.last // "null"' 2>/dev/null || printf 'null')"
+	fi
+	if [[ "$as_json" -eq 1 ]]; then
+		jq -n 			--arg host "$SVP_HOST" 			--arg lan_ip "$lan_ip" 			--argjson caddy_port "$CADDY_PORT" 			--arg caddy_pid "$caddy_pid" 			--arg caddy_cfg "$caddy_cfg" 			--argjson atv_reachable "$atv_ok" 			--argjson log_last "$log_last" 			--arg mpv_socket "$MPV_SOCKET" 			--argjson mpv_socket_active "$mpv_sock_ok" 			'{host:$host, lan_ip:$lan_ip, caddy_port:$caddy_port, caddy_pid:(if $caddy_pid=="" then null else ($caddy_pid|tonumber) end), caddy_cfg:(if $caddy_cfg=="" then null else $caddy_cfg end), atv_reachable:$atv_reachable, log_last:$log_last, mpv_socket:$mpv_socket, mpv_socket_active:$mpv_socket_active}'
+	else
+		printf 'SVP_HOST=%s | LAN=%s:%s | caddy_pid=%s | atv_reachable=%s (log_last=%s) | mpv_socket=%s (%s)
+' 			"$SVP_HOST" "$lan_ip" "$CADDY_PORT" "${caddy_pid:-none}" "$atv_ok" "$log_last" "$MPV_SOCKET" "$mpv_sock_ok"
+	fi
 }
 
 svp_cast_local() {
 	[[ $# -ge 1 ]] || die "Usage: svp-cli cast-local <file_or_dir> [mkplaylist flags...]"
-	local target
-	target="$(realpath "$1")"
+	local raw_target
+	raw_target="$(svp_normalize_path "$1")"
 	shift
+	[[ -e "$raw_target" ]] || die "Target path does not exist: $raw_target"
+	local target
+	target="$(realpath "$raw_target")"
 	local -a extra_flags=("$@")
 	local lan_ip
 	lan_ip="$(detect_lan_ip)"
 	[[ -n "$lan_ip" ]] || lan_ip="127.0.0.1"
 	local self_dir
-	self_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+	self_dir="$(cd -- "$(dirname -- "$(realpath "$0")")" && pwd -P)"
 	local mkp_bin=""
-	for cand in "${self_dir}/mkplaylist" "${self_dir}/mkplaylist.sh" "/media/mkplaylist.sh"; do
-		if [[ -x "$cand" ]]; then mkp_bin="$cand"; break; fi
+	for cand in \
+		"${MKPLAYLIST_DIR:-}/mkplaylist" \
+		"${self_dir}/../../../media/mkplaylist/mkplaylist" \
+		"${self_dir}/mkplaylist" \
+		"${self_dir}/mkplaylist.sh"; do
+		if [[ -n "$cand" && -x "$cand" ]]; then mkp_bin="$cand"; break; fi
 	done
 	if [[ -z "$mkp_bin" ]]; then
 		for cand in mkplaylist mkplaylist.sh; do
@@ -420,14 +613,23 @@ svp_cast_local() {
 		done
 	fi
 
-	if [[ -d "$target" ]]; then
+	local target_lc="${target,,}"
+	if [[ -f "$target" && ( "$target_lc" == *.m3u || "$target_lc" == *.m3u8 ) ]]; then
+		[[ -n "$mkp_bin" ]] || die "mkplaylist is required to stage and cast local .m3u/.m3u8 playlists"
+		if [[ ${#extra_flags[@]} -gt 0 ]]; then
+			"$mkp_bin" "${extra_flags[@]}" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+		else
+			"$mkp_bin" -n -m "$PLAYLIST_MAX" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+		fi
+		return 0
+	elif [[ -d "$target" ]]; then
 		if [[ -n "$mkp_bin" ]]; then
 			if [[ ${#extra_flags[@]} -gt 0 ]]; then
 				"$mkp_bin" "${extra_flags[@]}" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
 			elif [[ -t 0 && -t 2 ]]; then
-				"$mkp_bin" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+				"$mkp_bin" -m "$PLAYLIST_MAX" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
 			else
-				"$mkp_bin" -n -t videos -s date -o desc -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+				"$mkp_bin" -n -t videos -s date -o desc -m "$PLAYLIST_MAX" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
 			fi
 			return 0
 		fi
@@ -443,10 +645,45 @@ svp_cast_local() {
 	if command -v caddy >/dev/null 2>&1; then
 		local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
 		mkdir -p "$cache_dir"
+		local cfg_file="${cache_dir}/caddy-${CADDY_PORT}.Caddyfile"
+		local log_file="${cache_dir}/caddy-${CADDY_PORT}.log"
+		local pid_file="${cache_dir}/caddy-${CADDY_PORT}.pid"
+		local atv_up="${SVP_HOST#http://}"
+		atv_up="${atv_up#https://}"
+		atv_up="${atv_up%%/*}"
+		local atv_host="${atv_up%%:*}"
+		[[ "$atv_up" == *:* ]] || atv_up="${atv_up}:80"
+		local ui_file=""
+		for cand in "${SVP_DIR:-}/custom_web-ui.index.html" "${self_dir}/custom_web-ui.index.html"; do
+			if [[ -n "$cand" && -f "$cand" ]]; then ui_file="$cand"; break; fi
+		done
+		{
+			printf '{\n\tadmin off\n}\n\n:%s {\n\tbind %s 127.0.0.1\n\troot * "%s"\n' "$CADDY_PORT" "$lan_ip" "$serve_dir"
+			printf '\thandle /r/* {\n\t\treverse_proxy %s {\n\t\t\tflush_interval -1\n\t\t\theader_up Host %s\n\t\t\theader_up -Authorization\n\t\t}\n\t}\n' "$atv_up" "$atv_host"
+			if [[ -n "$ui_file" ]]; then
+				printf '\thandle / {\n\t\troot * "%s"\n\t\trewrite * "/%s"\n\t\theader Cache-Control "no-cache"\n\t\tfile_server\n\t}\n' "$(dirname "$ui_file")" "$(basename "$ui_file")"
+			fi
+			printf '\thandle {\n\t\theader Access-Control-Allow-Origin "*"\n\t\tfile_server\n\t}\n}\n'
+		} > "$cfg_file"
 		svp_stop_caddy_port "$CADDY_PORT"
-		nohup caddy file-server --root "$serve_dir" --listen "${lan_ip}:${CADDY_PORT}" >"${cache_dir}/caddy-${CADDY_PORT}.log" 2>&1 &
-		printf '%s\n' "$!" > "${cache_dir}/caddy-${CADDY_PORT}.pid"
-		sleep 1
+		nohup caddy run --config "$cfg_file" --adapter caddyfile >"$log_file" 2>&1 &
+		local cpid=$!
+		printf '%s\n' "$cpid" > "$pid_file"
+		printf '%s\n' "$cfg_file" > "${cache_dir}/caddy-${CADDY_PORT}.cfg"
+		local ready=0 try=0
+		while [[ "$try" -lt 30 ]]; do
+			if ! kill -0 "$cpid" 2>/dev/null; then
+				cat -- "$log_file" >&2 || true
+				die "Caddy failed to start on :${CADDY_PORT}"
+			fi
+			if curl -fsS --connect-timeout 1 --max-time 2 -I "http://127.0.0.1:${CADDY_PORT}/${play_uri}" >/dev/null 2>&1; then
+				ready=1
+				break
+			fi
+			sleep 0.1
+			try=$((try + 1))
+		done
+		[[ "$ready" -eq 1 ]] || { cat -- "$log_file" >&2 || true; die "Caddy health-check failed for http://127.0.0.1:${CADDY_PORT}/${play_uri}"; }
 	else
 		warn "caddy not found in PATH; assuming port ${CADDY_PORT} is already served"
 	fi
@@ -528,9 +765,48 @@ interactive_menu() {
 				[[ -n "$TARGET_URL" ]] && m3_extract "upload"
 				;;
 			4)
-				printf 'Local File, Playlist (.m3u), or Directory Path: '
+				printf 'Local File, Playlist (.m3u), or Directory Path [Enter = pick mpv playlist]: '
 				IFS= read -r p || continue
-				[[ -n "$p" ]] && svp_cast_local "$p"
+				if [[ -z "$p" ]]; then
+					local mpv_pl_dir="${SVP_MPV_PLAYLIST_DIR:-}"
+					if [[ -z "$mpv_pl_dir" && -f "$HOME/.config/mpv/script-opts/playlistmanager.conf" ]]; then
+						mpv_pl_dir="$(awk -F= '/^[[:space:]]*playlist_savepath[[:space:]]*=/{sub(/^[[:space:]]+/,"",$2); sub(/[[:space:]]+$/,"",$2); print $2; exit}' "$HOME/.config/mpv/script-opts/playlistmanager.conf")"
+						mpv_pl_dir="${mpv_pl_dir/#\~/$HOME}"
+						mpv_pl_dir="${mpv_pl_dir/#~~/$HOME/.config/mpv}"
+					fi
+					[[ -n "$mpv_pl_dir" ]] || mpv_pl_dir="$HOME/.config/mpv/playlists"
+					if [[ -d "$mpv_pl_dir" ]]; then
+						local -a mpv_pls=()
+						while IFS= read -r f; do
+							[[ -n "$f" ]] && mpv_pls+=("$f")
+						done < <(find "$mpv_pl_dir" -maxdepth 2 -type f \( -iname '*.m3u' -o -iname '*.m3u8' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+						if [[ ${#mpv_pls[@]} -eq 0 ]]; then
+							warn "No .m3u/.m3u8 playlists found in $mpv_pl_dir"
+							continue
+						elif command -v fzf >/dev/null 2>&1; then
+							p="$(printf '%s\n' "${mpv_pls[@]}" | fzf --prompt='mpv playlist > ' --height=40% --layout=reverse --border=rounded || true)"
+						else
+							local idx=1
+							for f in "${mpv_pls[@]}"; do
+								printf '  %d) %s\n' "$idx" "$f"
+								idx=$((idx + 1))
+							done
+							printf 'Select playlist number: '
+							local sel=""
+							IFS= read -r sel || continue
+							if [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#mpv_pls[@]} )); then
+								p="${mpv_pls[$((sel - 1))]}"
+							fi
+						fi
+					else
+						warn "mpv playlist dir not found: $mpv_pl_dir (set SVP_MPV_PLAYLIST_DIR)"
+					fi
+				fi
+				if [[ -n "$p" ]]; then
+					if ! svp_cast_local "$p"; then
+						warn "Option 4 cast failed; see error above."
+					fi
+				fi
 				;;
 			5)
 				bash "$0" heal
@@ -636,6 +912,15 @@ case "$cmd" in
 		;;
 	cast-local)
 		svp_cast_local "$@"
+		;;
+	cast-mpv)
+		svp_cast_mpv "$@"
+		;;
+	cast-clip)
+		svp_cast_clip "$@"
+		;;
+	status)
+		svp_status_report "$@"
 		;;
 	clear)
 		curl -sfS "${SVP_HOST}/r/upload-clear" >/dev/null
@@ -779,7 +1064,7 @@ case "$cmd" in
 			last_id=0
 			while true; do
 				res="$(curl -sfS "${SVP_HOST}/r/log?last=${last_id}")"
-				echo "$res" | jq -r '.log[]? | if type=="object" then "\(.t) [\(.s)]: \(.m)" else . end' 2>/dev/null || true
+				echo "$res" | jq -r '(.list // .log)[]? | if type=="object" then "\(.t) [\(.s)]: \(.m)" else . end' 2>/dev/null || true
 				new_id="$(echo "$res" | jq -r '.last // empty' 2>/dev/null || true)"
 				[[ -n "$new_id" && "$new_id" != "null" ]] && last_id="$new_id"
 				sleep 2

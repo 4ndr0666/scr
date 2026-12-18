@@ -30,17 +30,17 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    border-bottom: 1px solid var(--fg);
-    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
     margin-bottom: 16px;
   }
-  h1 { font-size: 18px; letter-spacing: 1px; text-shadow: 0 0 8px rgba(21,255,255,0.4); }
+  h1 { font-size: 16px; letter-spacing: 2px; color: var(--hl); text-transform: uppercase; }
   .badge {
-    background: var(--bg-alt);
-    border: 1px solid var(--fg);
-    padding: 3px 8px;
+    border: 1px solid var(--border);
+    padding: 2px 8px;
     font-size: 11px;
-    border-radius: 3px;
+    background: var(--bg-alt);
+    color: var(--fg);
   }
   .grid {
     display: grid;
@@ -50,133 +50,127 @@
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 4px;
     padding: 14px;
     display: flex;
     flex-direction: column;
     gap: 10px;
   }
   .card h2 {
-    font-size: 14px;
+    font-size: 13px;
     color: var(--hl);
-    border-bottom: 1px dashed var(--border);
+    border-bottom: 1px solid #093d3d;
     padding-bottom: 6px;
+    text-transform: uppercase;
     display: flex;
     justify-content: space-between;
     align-items: center;
   }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   input[type="text"], textarea, select {
-    width: 100%;
-    background: var(--bg);
+    background: #010808;
     color: var(--fg);
     border: 1px solid var(--border);
-    padding: 8px;
+    padding: 6px 8px;
     font-family: var(--font);
     font-size: 12px;
-    border-radius: 3px;
     outline: none;
   }
-  input[type="text"]:focus, textarea:focus {
-    border-color: var(--fg);
-    box-shadow: 0 0 6px rgba(21,255,255,0.25);
-  }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  input[type="text"]:focus, textarea:focus { border-color: var(--hl); }
+  textarea { width: 100%; min-height: 220px; resize: vertical; }
   button {
     background: var(--bg-alt);
     color: var(--fg);
-    border: 1px solid var(--fg);
-    padding: 7px 12px;
+    border: 1px solid var(--border);
+    padding: 6px 12px;
     font-family: var(--font);
     font-size: 12px;
     cursor: pointer;
-    border-radius: 3px;
-    transition: all 0.15s ease;
+    text-transform: uppercase;
+    transition: background 0.15s, border-color 0.15s;
   }
-  button:hover {
-    background: var(--fg);
-    color: var(--bg);
-    font-weight: bold;
-  }
-  button.danger { border-color: var(--err); color: var(--err); }
-  button.danger:hover { background: var(--err); color: var(--bg); }
+  button:hover { background: #0d3333; border-color: var(--hl); color: #fff; }
+  button.danger { border-color: #661414; color: var(--err); }
+  button.danger:hover { background: #330808; border-color: var(--err); }
+  button.ok { border-color: #146633; color: var(--ok); }
+  button.ok:hover { background: #083318; border-color: var(--ok); }
   #drop-zone {
-    border: 2px dashed var(--border);
-    padding: 22px;
+    border: 1px dashed var(--fg-dim);
+    padding: 20px;
     text-align: center;
+    background: #020a0a;
     cursor: pointer;
-    border-radius: 4px;
-    background: var(--bg);
-    transition: border-color 0.2s;
-  }
-  #drop-zone.dragover { border-color: var(--fg); background: var(--bg-alt); }
-  progress {
-    width: 100%;
-    height: 10px;
-    accent-color: var(--fg);
-    display: none;
-  }
-  #log-box {
-    height: 280px;
-    overflow-y: auto;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    padding: 8px;
-    font-size: 11px;
-    white-space: pre-wrap;
     color: var(--fg-dim);
   }
-  .settings-list {
-    max-height: 280px;
+  #drop-zone.dragover { border-color: var(--hl); background: #072222; color: var(--fg); }
+  progress { width: 100%; height: 8px; accent-color: var(--hl); }
+  #log-box {
+    background: #010505;
+    border: 1px solid #093d3d;
+    padding: 8px;
+    height: 220px;
+    overflow-y: auto;
+    font-size: 11px;
+    white-space: pre-wrap;
+    color: #9efdfd;
+  }
+  #settings-list {
+    max-height: 260px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  .setting-item {
-    display: flex;
-    justify-content: space-between;
+  .opt-row {
+    display: grid;
+    grid-template-columns: 1fr 120px auto;
+    gap: 6px;
     align-items: center;
-    background: var(--bg);
-    padding: 6px 8px;
-    border: 1px solid #093333;
+    padding: 4px;
+    background: #020c0c;
+    border: 1px solid #082e2e;
   }
-  .setting-item input { width: 130px; padding: 4px; }
+  .opt-key { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #toast {
     position: fixed;
     bottom: 16px;
     right: 16px;
-    background: var(--bg-alt);
-    border: 1px solid var(--fg);
+    background: #051c1c;
+    border: 1px solid var(--hl);
+    color: var(--fg);
     padding: 10px 16px;
+    font-size: 12px;
     display: none;
-    z-index: 999;
+    z-index: 9999;
+  }
+  #shares-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
   }
 </style>
 </head>
 <body>
-
 <header>
   <h1>Ψ SVPLAYER COMMAND DECK // APPLETV5,3</h1>
   <div class="row">
     <span class="badge" id="conn-status">CONNECTING...</span>
-    <button onclick="applyNerdPreset()">⚡ Restore Nerd Settings + mpv.conf</button>
-    <button class="danger" onclick="clearUploads()">🗑 Clear ATV Cache</button>
+    <button class="ok" onclick="oneClickHeal()">⚡ 1-CLICK HEAL ATV</button>
+    <button class="danger" onclick="clearUploads()">🗑 Purge Uploads</button>
   </div>
 </header>
 
 <div class="grid">
-  <!-- Stream / Cast Card -->
   <div class="card">
-    <h2><span>▶ Stream Cast (M3U8 / HTTP / Caddy)</span></h2>
+    <h2><span>▶ Stream Cast (M3U8 / HTTP / Caddy :3000)</span></h2>
     <div class="row">
-      <input type="text" id="play-url" placeholder="http://192.168.1.X:3000/playlist.m3u or .m3u8 URL">
+      <input type="text" id="play-url" placeholder="http://192.168.1.91:3000/playlist.m3u or .m3u8 URL" style="flex:1">
       <button onclick="castUrl()">CAST NOW</button>
     </div>
     <div class="row" id="quick-presets">
-      <button onclick="quickCast(':3000/playlist.m3u')">Caddy :3000/playlist.m3u</button>
-      <button onclick="quickCast(':8080/playlist.m3u')">Caddy :8080/playlist.m3u</button>
+      <button onclick="quickCast('/playlist.m3u')">Cast /playlist.m3u</button>
     </div>
-    <h2><span>⬆ Direct Media / Subtitle Upload</span></h2>
+    <h2><span>⬆ Direct Media & Subtitle Upload (/r/upload)</span></h2>
     <div id="drop-zone" onclick="document.getElementById('file-input').click()">
       Drop .mp4, .mkv, .m3u8, .srt, .ass here or click to browse
       <input type="file" id="file-input" multiple style="display:none" onchange="uploadFiles(this.files)">
@@ -185,204 +179,215 @@
     <div id="upload-msg" style="font-size:11px;color:var(--fg-dim);"></div>
   </div>
 
-  <!-- MPV.CONF Editor Card -->
   <div class="card">
     <h2>
-      <span>⚙ Hardware-Tuned mpv.conf</span>
+      <span>⚙ Hardware-Tuned mpv.conf (/r/mpvc)</span>
       <div class="row">
         <button onclick="loadMpvc()">Pull</button>
-        <button onclick="pushOptimalMpvc()">Load Optimal A8 Config</button>
-        <button onclick="saveMpvc()">Save to ATV</button>
+        <button onclick="pushOptimalMpvc()">Load Optimal A8</button>
+        <button class="ok" onclick="saveMpvc()">Save</button>
       </div>
     </h2>
-    <textarea id="mpv-conf" rows="12" spellcheck="false"></textarea>
+    <textarea id="mpv-conf" spellcheck="false" placeholder="Loading /r/mpvc..."></textarea>
   </div>
 
-  <!-- All Settings / Nerd Injector Card -->
   <div class="card">
     <h2>
-      <span>🔧 SVPlayer All Settings (/r/settings)</span>
-      <button onclick="loadSettings()">Refresh</button>
+      <span>🔧 SVPlayer Nerd Settings (/r/settings)</span>
+      <div class="row">
+        <button onclick="loadSettings()">Refresh</button>
+        <button class="ok" onclick="applyAllOptimalNerd()">Apply Optimal</button>
+      </div>
     </h2>
-    <div class="row">
-      <input type="text" id="opt-key" placeholder="Option Key (e.g. main.setup.frc.profile)" style="flex:1">
-      <input type="text" id="opt-val" placeholder="Value" style="width:110px">
-      <button onclick="setSingleOpt()">Set</button>
-    </div>
-    <div class="settings-list" id="settings-container">Loading settings...</div>
+    <input type="text" id="opt-filter" placeholder="Filter option key..." oninput="renderSettings()">
+    <div id="settings-list">Loading /r/settings...</div>
   </div>
 
-  <!-- Live Telemetry Log Card -->
   <div class="card">
     <h2>
       <span>📡 Real-Time Engine Telemetry (/r/log)</span>
       <div class="row">
-        <button onclick="toggleLogPoll()" id="btn-poll">Pause Poll</button>
+        <button id="btn-poll" onclick="toggleLogPoll()">Pause Poll</button>
         <button onclick="document.getElementById('log-box').textContent=''">Clear</button>
       </div>
     </h2>
     <div id="log-box"></div>
+    <h2><span>🖧 Network Shares (/r/loc)</span><button onclick="loadShares()">Refresh</button></h2>
+    <div id="shares-list">Loading...</div>
   </div>
 </div>
 
 <div id="toast"></div>
 
 <script>
+let allSettings = [];
 let lastLogId = 0;
 let pollActive = true;
 
 const OPTIMAL_MPV_CONF = `# === Ψ-4ndr0666 AppleTV5,3 (A8 2GB RAM) Hardened Config ===
-# 1. Strictly RAM-only Cache (prevents tvOS eMMC wear & cache_delete purges)
-cache=yes
-cache-on-disk=no
-cache-pause=yes
-cache-pause-initial=yes
-cache-pause-wait=3
-cache-secs=15
-demuxer-max-bytes=220MiB
-demuxer-max-back-bytes=40MiB
-demuxer-readahead-secs=12
-
-# 2. HLS / M3U8 & Caddy LAN Resilience
-network-timeout=15
-stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=4
-hls-bitrate=max
-prefetch-playlist=yes
-
-# 3. Apple A8 GPU / MoltenVK / Frame Interpolation Sync
-hwdec=videotoolbox-copy
+hwdec=videotoolbox
+hwdec-codecs=all
+vo=gpu-next
+gpu-api=metal
+profile=fast
+scale=bilinear
+cscale=bilinear
+dscale=bilinear
+deband=no
 video-sync=display-resample
 interpolation=no
-framedrop=vo
-vd-lavc-threads=2
-ad-lavc-threads=2
-tls-verify=no`;
+cache=yes
+cache-on-disk=no
+demuxer-max-bytes=48MiB
+demuxer-max-back-bytes=16MiB
+demuxer-readahead-secs=20
+network-timeout=30
+stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5
+sub-auto=fuzzy
+sub-font-size=44
+audio-channels=auto-safe`;
 
-// Nerd settings dictionary - customize keys matching your /r/settings dump
-const NERD_SETTINGS_PRESET = {
-  "cast.allow_wan": "0",
-  "main.setup.frc.enabled": "1"
+const OPTIMAL_NERD = {
+  "svp.enabled": "false",
+  "mpv.hwdec": "videotoolbox",
+  "network.cache": "150"
 };
 
-function notify(msg) {
+function notify(msg, isErr = false) {
   const t = document.getElementById('toast');
-  t.textContent = `[Ψ] ${msg}`;
+  t.textContent = msg;
+  t.style.borderColor = isErr ? 'var(--err)' : 'var(--hl)';
   t.style.display = 'block';
-  setTimeout(() => t.style.display = 'none', 3000);
+  setTimeout(() => { t.style.display = 'none'; }, 3500);
 }
 
 async function castUrl() {
   const input = document.getElementById('play-url');
   const url = input.value.trim();
   if (!url) return;
-  await fetch(`/r/play?url=${encodeURIComponent(url)}`);
-  notify(`Casted: ${url}`);
-  input.value = '';
+  try {
+    const res = await fetch(`/r/play?url=${encodeURIComponent(url)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    notify(`Casted: ${url}`);
+    input.value = '';
+  } catch (e) { notify(`Cast failed: ${e.message}`, true); }
 }
 
-function quickCast(suffix) {
-  const host = window.location.hostname;
-  document.getElementById('play-url').value = `http://${host}${suffix}`;
+function quickCast(path) {
+  document.getElementById('play-url').value = `${window.location.origin}${path}`;
   castUrl();
 }
 
 async function clearUploads() {
   if (!confirm('Clear all uploaded files in Apple TV cache?')) return;
-  await fetch('/r/upload-clear');
-  notify('Apple TV upload cache purged.');
+  try {
+    const res = await fetch('/r/upload-clear');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    notify('Apple TV upload cache purged.');
+  } catch (e) { notify(`Purge failed: ${e.message}`, true); }
 }
 
 async function loadMpvc() {
-  const res = await fetch('/r/mpvc');
-  const data = await res.json();
-  document.getElementById('mpv-conf').value = data.conf || '';
+  try {
+    const res = await fetch('/r/mpvc');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    document.getElementById('mpv-conf').value = data.conf || '';
+  } catch (e) { notify(`Failed to pull mpv.conf: ${e.message}`, true); }
 }
 
 async function saveMpvc() {
-  const conf = document.getElementById('mpv-conf').value;
-  const body = new URLSearchParams({ conf });
-  await fetch('/r/mpvc', { method: 'POST', body });
-  notify('mpv.conf committed to Apple TV.');
+  try {
+    const conf = document.getElementById('mpv-conf').value;
+    const res = await fetch('/r/mpvc', { method: 'POST', body: new URLSearchParams({ conf }) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    notify('mpv.conf committed to Apple TV.');
+  } catch (e) { notify(`Failed to save mpv.conf: ${e.message}`, true); }
 }
 
 function pushOptimalMpvc() {
   document.getElementById('mpv-conf').value = OPTIMAL_MPV_CONF;
-  saveMpvc();
+  notify('Loaded Optimal AppleTV5,3 mpv.conf. Click Save to commit.');
 }
 
 async function loadSettings() {
   try {
     const res = await fetch('/r/settings');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    renderSettings(data);
-    document.getElementById('conn-status').textContent = 'ONLINE // 192.168.1.211';
-    document.getElementById('conn-status').style.borderColor = 'var(--ok)';
+    const badge = document.getElementById('conn-status');
+    badge.textContent = 'ONLINE // APPLETV5,3';
+    badge.style.borderColor = 'var(--ok)';
+    allSettings = Array.isArray(data) ? data : Object.entries(data).map(([k, v]) => ({ n: k, v }));
+    renderSettings();
   } catch (e) {
-    document.getElementById('conn-status').textContent = 'OFFLINE';
-    document.getElementById('conn-status').style.borderColor = 'var(--err)';
+    const badge = document.getElementById('conn-status');
+    badge.textContent = 'OFFLINE / AUTH ERR';
+    badge.style.borderColor = 'var(--err)';
   }
 }
 
-function renderSettings(data) {
-  const container = document.getElementById('settings-container');
+function renderSettings() {
+  const filter = document.getElementById('opt-filter').value.toLowerCase();
+  const container = document.getElementById('settings-list');
   container.innerHTML = '';
-  const items = Array.isArray(data) ? data : (data.options || Object.entries(data).map(([n,v]) => ({n, v})));
-  items.forEach(item => {
-    const key = item.n ?? item[0];
-    const val = item.v ?? item[1];
-    if (typeof val === 'object') return;
+  allSettings.forEach(item => {
+    const key = item.n || item.name || item.key || '';
+    const val = item.v !== undefined ? item.v : (item.val !== undefined ? item.val : '');
+    if (filter && !key.toLowerCase().includes(filter)) return;
     const row = document.createElement('div');
-    row.className = 'setting-item';
-    row.innerHTML = `<span>${key}</span><input type="text" value="${val}" onchange="updateOpt('${key}', this.value)">`;
+    row.className = 'opt-row';
+    const keySpan = document.createElement('span');
+    keySpan.className = 'opt-key';
+    keySpan.title = key;
+    keySpan.textContent = key;
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = String(val);
+    const btn = document.createElement('button');
+    btn.textContent = 'Set';
+    btn.onclick = () => setOpt(key, inp.value);
+    row.append(keySpan, inp, btn);
     container.appendChild(row);
   });
 }
 
-async function updateOpt(n, v) {
-  const body = new URLSearchParams({ n, v });
-  const res = await fetch('/r/set-opt', { method: 'POST', body });
-  const data = await res.json();
-  renderSettings(data);
-  notify(`Updated ${n} = ${v}`);
+async function setOpt(n, v) {
+  try {
+    const res = await fetch('/r/set-opt', { method: 'POST', body: new URLSearchParams({ n, v }) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    notify(`Updated ${n} = ${v}`);
+  } catch (e) { notify(`Failed to set ${n}: ${e.message}`, true); }
 }
 
-function setSingleOpt() {
-  const n = document.getElementById('opt-key').value.trim();
-  const v = document.getElementById('opt-val').value.trim();
-  if (n) updateOpt(n, v);
-}
-
-async function applyNerdPreset() {
-  pushOptimalMpvc();
-  for (const [n, v] of Object.entries(NERD_SETTINGS_PRESET)) {
-    await updateOpt(n, v);
+async function applyAllOptimalNerd() {
+  for (const [n, v] of Object.entries(OPTIMAL_NERD)) {
+    await setOpt(n, v);
   }
-  notify('All Nerd Settings & mpv.conf restored!');
+  loadSettings();
 }
 
-function uploadFiles(files) {
-  const prog = document.getElementById('upload-prog');
-  const msg = document.getElementById('upload-msg');
-  Array.from(files).forEach(file => {
-    const xhr = new XMLHttpRequest();
-    const form = new FormData();
-    form.append('file', file);
-    prog.style.display = 'block';
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) {
-        const pct = Math.round((e.loaded / e.total) * 100);
-        prog.value = pct;
-        msg.textContent = `Uploading ${file.name}: ${pct}%`;
-      }
-    };
-    xhr.onload = () => {
-      msg.textContent = `Completed: ${file.name}`;
-      notify(`Uploaded ${file.name}`);
-      setTimeout(() => prog.style.display = 'none', 1500);
-    };
-    xhr.open('POST', '/r/upload', true);
-    xhr.send(form);
-  });
+async function oneClickHeal() {
+  if (!confirm('Purge Apple TV uploads and push optimal A8 mpv.conf + Nerd settings?')) return;
+  try {
+    await fetch('/r/upload-clear');
+    document.getElementById('mpv-conf').value = OPTIMAL_MPV_CONF;
+    await saveMpvc();
+    await applyAllOptimalNerd();
+    notify('Apple TV healed & synced.');
+  } catch (e) { notify(`Heal error: ${e.message}`, true); }
+}
+
+async function loadShares() {
+  try {
+    const res = await fetch('/r/loc');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const list = document.getElementById('shares-list');
+    list.textContent = JSON.stringify(data, null, 2);
+  } catch (e) {
+    document.getElementById('shares-list').textContent = `Share fetch failed: ${e.message}`;
+  }
 }
 
 const dz = document.getElementById('drop-zone');
@@ -391,23 +396,61 @@ dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
 dz.addEventListener('drop', e => {
   e.preventDefault();
   dz.classList.remove('dragover');
-  if (e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+  uploadFiles(e.dataTransfer.files);
 });
+
+function uploadFiles(files) {
+  if (!files || !files.length) return;
+  const prog = document.getElementById('upload-prog');
+  const msg = document.getElementById('upload-msg');
+  Array.from(files).forEach(file => {
+    const form = new FormData();
+    form.append('file', file);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/r/upload', true);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        prog.value = Math.round((e.loaded / e.total) * 100);
+        msg.textContent = `Uploading ${file.name}: ${prog.value}%`;
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        msg.textContent = `Uploaded: ${file.name}`;
+        notify(`Uploaded: ${file.name}`);
+      } else {
+        msg.textContent = `Upload failed (${xhr.status}): ${file.name}`;
+        notify(`Upload failed: ${file.name}`, true);
+      }
+    };
+    xhr.onerror = () => {
+      msg.textContent = `Network error uploading ${file.name}`;
+      notify(`Upload error: ${file.name}`, true);
+    };
+    xhr.send(form);
+  });
+}
 
 async function pollLogs() {
   if (!pollActive) return;
   try {
     const res = await fetch(`/r/log?last=${lastLogId}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const box = document.getElementById('log-box');
-    if (Array.isArray(data.log) && data.log.length > 0) {
-      data.log.forEach(entry => {
+    const entries = Array.isArray(data.list) ? data.list : (Array.isArray(data.log) ? data.log : []);
+    if (entries.length > 0) {
+      entries.forEach(entry => {
         const line = typeof entry === 'string' ? entry : `${entry.t || ''} [${entry.s || 'I'}]: ${entry.m || JSON.stringify(entry)}`;
         box.textContent = line + '\n' + box.textContent;
       });
     }
     if (data.last) lastLogId = data.last;
-  } catch (e) {}
+  } catch (e) {
+    const badge = document.getElementById('conn-status');
+    badge.textContent = 'POLL ERR';
+    badge.style.borderColor = 'var(--err)';
+  }
 }
 
 function toggleLogPoll() {
@@ -417,6 +460,7 @@ function toggleLogPoll() {
 
 loadMpvc();
 loadSettings();
+loadShares();
 setInterval(pollLogs, 2000);
 </script>
 </body>

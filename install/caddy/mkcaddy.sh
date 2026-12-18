@@ -285,7 +285,7 @@ ${C_BOLD}ARCHITECTURE PRESETS (-p <preset>):${C_RST}
 
 ${C_BOLD}CLI OPTIONS:${C_RST}
   ${C_THEME}-p <preset>  Select architecture preset (default in -n: svp-gateway)
-  -a <addr>    Site address / port (e.g. :8090, :3000, example.com)
+  -a <addr>    Site address / port (default: :3000; e.g. :3000, :8090, example.com)
   -b <ips>     Bind address(es) (e.g. "192.168.1.100 127.0.0.1" or "all")
   -r <path>    Root directory for media / file_server / templates / SPA / PHP
   -u <upstr>   Upstream address (for svp-gateway defaults to 192.168.1.211:80)
@@ -317,12 +317,14 @@ ${C_BOLD}CLI OPTIONS:${C_RST}
   -v / -V      Require (-v) or skip (-V) Caddy validation before committing
   -m           List modules in the selected CADDY_BIN, then exit
   -K           Keep existing Caddyfile variants (.1, .2); default replaces in place
-  -X           Deploy legacy custom svp-ui/index.html instead of proxying native SVPlayer WebUI
+  -X           Deploy custom svp-ui/index.html (default for svp-gateway)
+  -N           Proxy native Apple TV SVPlayer WebUI instead of custom svp-ui/index.html
+  -R           Start/reload Caddy after committing Caddyfile and run curl health-check
   -q           Suppress progress messages
   -h           Display this comprehensive help menu${C_RST}
 
 ${C_BOLD}SVP-GATEWAY TURNKEY EXAMPLE:${C_RST}
-  ${C_THEME}${prog} -n -p svp-gateway -a :8090 -r /Nas/Nas -u 192.168.1.211:80 -U andro -P 'YourSecretPassword' ./Caddyfile${C_RST}
+  ${C_THEME}${prog} -n -R -p svp-gateway -a :3000 -r /Nas/Nas -u 192.168.1.211:80 -U andro -W 'YourSecretPassword' ./Caddyfile${C_RST}
 EOF
 }
 
@@ -508,7 +510,20 @@ deploy_svp_webui() {
 	_ui_dir="$1"
 	mkdir -p -- "$_ui_dir" || die "Cannot create WebUI directory: $_ui_dir"
 	_tmp_ui="$WORK_DIR/index.html"
-	cat <<'SVP_HTML_EOF' > "$_tmp_ui"
+	_script_dir=$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P || printf '')
+	_canonical_ui=""
+	for _cand in \
+		"${SVP_DIR:-}/custom_web-ui.index.html" \
+		"${_script_dir}/../svp/tools/custom_web-ui.index.html"; do
+		if [ -n "$_cand" ] && [ -f "$_cand" ] && [ -r "$_cand" ]; then
+			_canonical_ui=$_cand
+			break
+		fi
+	done
+	if [ -n "$_canonical_ui" ]; then
+		cp -- "$_canonical_ui" "$_tmp_ui"
+	else
+		cat <<'SVP_HTML_EOF' > "$_tmp_ui"
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -675,13 +690,11 @@ deploy_svp_webui() {
   <div class="card">
     <h2><span>▶ Stream Cast (M3U8 / M3U / HTTP / Caddy)</span></h2>
     <div class="row">
-      <input type="text" id="play-url" placeholder="http://192.168.1.X:8090/playlist.m3u or .m3u8 URL" style="flex:1">
-      <button onclick="castUrl()">CAST</button>
+      <input type="text" id="play-url" placeholder="http://192.168.1.91:3000/playlist.m3u or .m3u8 URL" style="flex:1">
+      <button onclick="castUrl()">CAST NOW</button>
     </div>
-    <div class="row">
-      <button onclick="quickCast('/playlist.m3u')">Cast Local /playlist.m3u</button>
-      <button onclick="quickCastPort(3000, '/playlist.m3u')">Cast :3000/playlist.m3u</button>
-      <button onclick="quickCastPort(8080, '/playlist.m3u')">Cast :8080/playlist.m3u</button>
+    <div class="row" id="quick-presets">
+      <button onclick="quickCast('/playlist.m3u')">Cast /playlist.m3u</button>
     </div>
     <h2><span>⬆ Direct Media & Subtitle Upload (/r/upload)</span></h2>
     <div id="drop-zone" onclick="document.getElementById('file-input').click()">
@@ -748,8 +761,8 @@ cache-pause=yes
 cache-pause-initial=yes
 cache-pause-wait=3
 cache-secs=15
-demuxer-max-bytes=220MiB
-demuxer-max-back-bytes=40MiB
+demuxer-max-bytes=48MiB
+demuxer-max-back-bytes=16MiB
 demuxer-readahead-secs=12
 network-timeout=15
 stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=4
@@ -997,8 +1010,9 @@ async function pollLogs() {
     const res = await fetch(`/r/log?last=${lastLogId}`);
     const data = await res.json();
     const box = document.getElementById('log-box');
-    if (Array.isArray(data.log) && data.log.length > 0) {
-      data.log.forEach(entry => {
+    const entries = Array.isArray(data.list) ? data.list : (Array.isArray(data.log) ? data.log : []);
+    if (entries.length > 0) {
+      entries.forEach(entry => {
         const line = typeof entry === 'string' ? entry : `${entry.t || ''} [${entry.s || 'I'}]: ${entry.m || JSON.stringify(entry)}`;
         box.textContent = line + '\n' + box.textContent;
       });
@@ -1024,6 +1038,7 @@ setInterval(pollLogs, 2000);
 </body>
 </html>
 SVP_HTML_EOF
+	fi
 	chmod 0644 "$_tmp_ui"
 	_ui_dest="${_ui_dir}/index.html"
 	if [ ! -L "$_ui_dest" ] && [ -f "$_ui_dest" ] && cmp -s -- "$_tmp_ui" "$_ui_dest"; then
@@ -1207,20 +1222,20 @@ prompt_global_options() {
 
 # 2. Site Address, Bind & TLS
 prompt_site_header() {
-	_def_addr=${OPT_ADDR:-":8090"}
+	_def_addr=${OPT_ADDR:-":3000"}
 	if [ -n "${OPT_ADDR:-}" ]; then
 		SITE_ADDR=$OPT_ADDR
 	else
 		_addr_sel=$(tui_select "Site Listen Address / Hostname" \
-			":8090            - Port 8090 HTTP (SVPlayer Gateway default)" \
-			":3000            - Port 3000 HTTP (media / playlist server default)" \
+			":3000            - Port 3000 HTTP (Unified SVPlayer Gateway & Media default)" \
+			":8090            - Port 8090 HTTP (alternate gateway port)" \
 			":8080            - Port 8080 HTTP (alternate web port)" \
 			":80              - Standard HTTP port 80" \
 			"localhost:8443   - Localhost HTTPS on port 8443" \
 			"Custom domain or port...")
 		case $_addr_sel in
-			":8090"*)          SITE_ADDR=":8090" ;;
 			":3000"*)          SITE_ADDR=":3000" ;;
+			":8090"*)          SITE_ADDR=":8090" ;;
 			":8080"*)          SITE_ADDR=":8080" ;;
 			":80"*)            SITE_ADDR=":80" ;;
 			"localhost:8443"*) SITE_ADDR="localhost:8443" ;;
@@ -1994,9 +2009,10 @@ OPT_VALIDATE="auto"
 OPT_MODULES=0
 OPT_QUIET=0
 OPT_KEEP_VARIANTS=0
-OPT_CUSTOM_UI=0
+OPT_CUSTOM_UI=1
+OPT_RUN=0
 
-while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmqKX" opt; do
+while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmqKXNR" opt; do
 	case $opt in
 		p) OPT_PRESET=$OPTARG ;;
 		a) OPT_ADDR=$OPTARG ;;
@@ -2053,6 +2069,8 @@ while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmqKX"
 		q) OPT_QUIET=1 ;;
 		K) OPT_KEEP_VARIANTS=1 ;;
 		X) OPT_CUSTOM_UI=1 ;;
+		N) OPT_CUSTOM_UI=0 ;;
+		R) OPT_RUN=1 ;;
 		h) show_help; exit 0 ;;
 		:) die "Option -$OPTARG requires an argument" ;;
 		\?) die "Invalid option: -$OPTARG" ;;
@@ -2102,7 +2120,7 @@ if [ -z "$OPT_PRESET" ]; then
 		OPT_PRESET="svp-gateway"
 	else
 		_psel=$(tui_select "Select Caddy Setup Preset" \
-			"svp-gateway    - SVPlayer Apple TV Shield + Native WebUI Auth Proxy (:8090)" \
+			"svp-gateway    - Unified SVPlayer Gateway + Custom WebUI + Media (:3000)" \
 			"file-browser   - Static File Server & Interactive Directory Browser" \
 			"m3u-streamer   - Dynamic M3U Playlist & Media Streaming Server (:3000)" \
 			"reverse-proxy  - Reverse Proxy with Load Balancing & Health Checks" \
@@ -2121,4 +2139,96 @@ build_site_block "$OPT_PRESET"
 
 validate_config
 OUT_FILE=$(commit_file "$TMP_CADDY" "$TARGET_BASE" "")
+
+stop_managed_caddy_port() {
+	_port_num=$1
+	_svp_cache="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+	_pid_file="${_svp_cache}/caddy-${_port_num}.pid"
+	if [ -f "$_pid_file" ]; then
+		_old_pid=$(cat -- "$_pid_file" 2>/dev/null || true)
+		case $_old_pid in
+			''|*[!0-9]*) ;;
+			*)
+				if kill -0 "$_old_pid" 2>/dev/null && grep -q "caddy" "/proc/${_old_pid}/cmdline" 2>/dev/null; then
+					kill "$_old_pid" 2>/dev/null || true
+					_w=0
+					while [ "$_w" -lt 20 ] && kill -0 "$_old_pid" 2>/dev/null; do
+						sleep 0.1
+						_w=$((_w + 1))
+					done
+				fi
+				;;
+		esac
+		rm -f -- "$_pid_file"
+	fi
+	if have_cmd ss; then
+		_pids=$(ss -tlnp 2>/dev/null | awk -v p=":${_port_num}" '$4 ~ (p "$") && /caddy/ {
+			s = $0
+			while (match(s, /pid=[0-9]+/)) {
+				print substr(s, RSTART + 4, RLENGTH - 4)
+				s = substr(s, RSTART + RLENGTH)
+			}
+		}' | sort -u)
+		for _lp in $_pids; do
+			if kill -0 "$_lp" 2>/dev/null; then
+				kill "$_lp" 2>/dev/null || die "Port :${_port_num} is held by PID ${_lp} (not killable by current user; stop systemd caddy or run with sudo)"
+				_w=0
+				while [ "$_w" -lt 20 ] && kill -0 "$_lp" 2>/dev/null; do
+					sleep 0.1
+					_w=$((_w + 1))
+				done
+			fi
+		done
+	fi
+}
+
+dispatch_caddy() {
+	_cfg=$1
+	have_cmd "$CADDY_BIN" || die "Caddy binary not found: $CADDY_BIN"
+	"$CADDY_BIN" validate --config "$_cfg" --adapter caddyfile >/dev/null || die "caddy validate failed on $_cfg"
+	_port_num=${SITE_ADDR##*:}
+	case $_port_num in ''|*[!0-9]*) _port_num=3000 ;; esac
+	_svp_cache="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+	mkdir -p -- "$_svp_cache"
+	_pid_file="${_svp_cache}/caddy-${_port_num}.pid"
+	_log_file="${_svp_cache}/caddy-${_port_num}.log"
+	_cfg_file="${_svp_cache}/caddy-${_port_num}.cfg"
+	stop_managed_caddy_port "$_port_num"
+	nohup "$CADDY_BIN" run --config "$_cfg" --adapter caddyfile >"$_log_file" 2>&1 &
+	_cpid=$!
+	printf '%s\n' "$_cpid" > "$_pid_file"
+	printf '%s\n' "$_cfg" > "$_cfg_file"
+	_ok=0
+	_try=0
+	while [ "$_try" -lt 30 ]; do
+		if ! kill -0 "$_cpid" 2>/dev/null; then
+			cat -- "$_log_file" >&2 || true
+			die "Caddy exited prematurely on $_cfg"
+		fi
+		if have_cmd curl; then
+			_code=$(curl -sS --connect-timeout 1 --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${_port_num}/" 2>/dev/null || printf '000')
+			case $_code in
+				200|301|302|304|401) _ok=1; break ;;
+			esac
+		else
+			_ok=1
+			break
+		fi
+		sleep 0.1
+		_try=$((_try + 1))
+	done
+	if [ "$_ok" -ne 1 ]; then
+		cat -- "$_log_file" >&2 || true
+		die "Caddy health-check failed on http://127.0.0.1:${_port_num}/"
+	fi
+	bold_msg "[LIVE] Caddy PID ${_cpid} serving ${_cfg} on :${_port_num}"
+}
+
+if [ "$OPT_RUN" -eq 1 ]; then
+	dispatch_caddy "$OUT_FILE"
+elif [ "$OPT_NONINTERACTIVE" -eq 0 ] && have_cmd "$CADDY_BIN"; then
+	if tui_yesno "Start/reload Caddy on ${OUT_FILE} now?" "yes"; then
+		dispatch_caddy "$OUT_FILE"
+	fi
+fi
 printf '%s\n' "$OUT_FILE"

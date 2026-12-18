@@ -3,8 +3,16 @@
 # Uses sourced shell-function mocks so tests run deterministically even on noexec mounts.
 set -euo pipefail
 
-REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)}"
-UFW_SCRIPT="$REPO_ROOT/ufw.sh"
+SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+if [[ -n "${REPO_ROOT:-}" ]]; then
+	UFW_SCRIPT="$REPO_ROOT/ufw.sh"
+elif [[ -f "$SUITE_DIR/ufw.sh" ]]; then
+	REPO_ROOT="$SUITE_DIR"
+	UFW_SCRIPT="$SUITE_DIR/ufw.sh"
+else
+	REPO_ROOT="$(cd "$SUITE_DIR/.." && pwd)"
+	UFW_SCRIPT="$REPO_ROOT/ufw.sh"
+fi
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -480,6 +488,7 @@ run_unit_tests() {
 
 	# 18. configure_ufw rule ordering: DNS rules MUST precede `allow out on denver2`!
 	: >"$TEST_TMP/state/ufw.calls"
+	PRIMARY_IF="enp3s0"
 	VPN_FLAG=1
 	VPN_IFACES="denver2"
 	VPN_DNS_SERVERS=("10.0.0.1" "fc00::1")
@@ -492,6 +501,7 @@ run_unit_tests() {
 	else
 		fail "configure_ufw rule ordering invalid (deny=$deny_line, allow_all=$allow_all_line)"
 	fi
+	assert_contains "$(cat "$TEST_TMP/state/ufw.calls")" "port 3000 proto tcp comment SVP Caddy Gateway" "configure_ufw opens canonical SVP Caddy port 3000 for LAN subnet"
 
 	# 19. harden_wg_profiles (idempotency + persistent-keepalive=25 injection)
 	harden_wg_profiles

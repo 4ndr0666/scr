@@ -15,7 +15,7 @@ This script is engineered for hardened environments employing aggressive MAC add
 
 ## LAN Preservation Across `--vpn` and `--disconnect`
 
-Both `--vpn` (`configure_ufw`) and `--disconnect` (`tear_down`) detect `PRIMARY_IF` and preserve `allow in on $PRIMARY_IF from $local_subnet to any`. Disconnecting from WireGuard no longer drops local inbound TCP connections from LAN clients such as an Apple TV (`192.168.1.211`) streaming from Caddy (`:3000` / `:8090`).
+Both `--vpn` (`configure_ufw`) and `--disconnect` (`disconnect_vpn`) detect `PRIMARY_IF` and preserve both `allow in on $PRIMARY_IF from $local_subnet to any port ${UFW_SVP_PORT:-${SVP_CADDY_PORT:-3000}} proto tcp comment 'SVP Caddy Gateway'` and full LAN inbound/outbound (`Allow LAN IN` / `Allow LAN OUT`). Disconnecting from WireGuard no longer drops local inbound TCP connections from LAN clients such as AppleTV5,3 (`192.168.1.211`) streaming from the unified Caddy `:3000` gateway.
 
 ## Key Capabilities
 

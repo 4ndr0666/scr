@@ -123,5 +123,36 @@ else
     fail_case "md_viewer/Caddyfile missing one or more hardening invariants"
 fi
 
-printf 'mkcaddy v3.3.0 runtime proof: %d passed, %d failed\n' "$pass" "$fail"
+# 9. svp-gateway defaults to :3000, deploys custom WebUI by default, proxies /r/*, no :8090/:8080 drift
+t9="$TMP_ROOT/t9"
+mkdir -p "$t9"
+set +e
+sh "$MKCADDY" -n -V -p svp-gateway -W "GatewayPass123!" "$t9" >/dev/null 2>&1
+rc9=$?
+set -e
+if [[ "$rc9" -eq 0 ]] \
+   && grep -q '^:3000 {' "$t9/Caddyfile" \
+   && grep -q 'handle /r/\*' "$t9/Caddyfile" \
+   && [[ -f "$t9/svp-ui/index.html" ]] \
+   && ! grep -q 'quickCastPort(8080' "$t9/svp-ui/index.html" \
+   && ! grep -q ':8090/playlist.m3u' "$t9/svp-ui/index.html"; then
+    pass_case "svp-gateway defaults to :3000, serves custom WebUI, proxies /r/*, zero port drift"
+else
+    fail_case "svp-gateway :3000/WebUI contract check failed (rc=$rc9)"
+fi
+
+# 10. -N opts out of custom WebUI to proxy native Apple TV WebUI
+t10="$TMP_ROOT/t10"
+mkdir -p "$t10"
+set +e
+sh "$MKCADDY" -n -V -N -p svp-gateway -W "NativePass123!" "$t10" >/dev/null 2>&1
+rc10=$?
+set -e
+if [[ "$rc10" -eq 0 ]] && [[ ! -f "$t10/svp-ui/index.html" ]]; then
+    pass_case "-N skips custom WebUI deployment and proxies native SVPlayer WebUI"
+else
+    fail_case "-N did not skip custom WebUI deployment (rc=$rc10)"
+fi
+
+printf 'mkcaddy v3.4.0 runtime proof: %d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
