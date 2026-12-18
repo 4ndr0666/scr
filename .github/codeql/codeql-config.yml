@@ -1,0 +1,8 @@
+name: "scr CodeQL Config"
+
+paths-ignore:
+  - dist
+  - vendor
+  - kernel
+  - build
+  - target
