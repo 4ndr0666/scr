@@ -73,8 +73,8 @@ ensure_dir() {
 }
 
 cleanup() {
-	[[ -d "$TMP_DIR" ]] && rm -rf -- "$TMP_DIR" || true
-	[[ -n "${TMP_MPV_FILE:-}" && -f "$TMP_MPV_FILE" ]] && rm -f -- "$TMP_MPV_FILE" || true
+	if [[ -d "$TMP_DIR" ]]; then rm -rf -- "$TMP_DIR" || true; fi
+	if [[ -n "${TMP_MPV_FILE:-}" && -f "$TMP_MPV_FILE" ]]; then rm -f -- "$TMP_MPV_FILE" || true; fi
 }
 trap cleanup EXIT INT TERM
 
@@ -274,9 +274,17 @@ EOF
 
 	cat "$JS_SNIPPET_FILE"
 	if command -v wl-copy >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-		wl-copy < "$JS_SNIPPET_FILE" 2>/dev/null && ok "Copied JS snippet to Wayland clipboard (wl-copy) & saved to $JS_SNIPPET_FILE" || ok "Saved JS snippet to $JS_SNIPPET_FILE"
+		if wl-copy < "$JS_SNIPPET_FILE" 2>/dev/null; then
+			ok "Copied JS snippet to Wayland clipboard (wl-copy) & saved to $JS_SNIPPET_FILE"
+		else
+			ok "Saved JS snippet to $JS_SNIPPET_FILE"
+		fi
 	elif command -v xclip >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
-		xclip -selection clipboard < "$JS_SNIPPET_FILE" 2>/dev/null && ok "Copied JS snippet to X11 clipboard (xclip) & saved to $JS_SNIPPET_FILE" || ok "Saved JS snippet to $JS_SNIPPET_FILE"
+		if xclip -selection clipboard < "$JS_SNIPPET_FILE" 2>/dev/null; then
+			ok "Copied JS snippet to X11 clipboard (xclip) & saved to $JS_SNIPPET_FILE"
+		else
+			ok "Saved JS snippet to $JS_SNIPPET_FILE"
+		fi
 	else
 		ok "Saved JS snippet to $JS_SNIPPET_FILE"
 	fi

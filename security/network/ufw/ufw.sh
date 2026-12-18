@@ -10,7 +10,7 @@ set -euo pipefail
 # crash inspection for ip_options_build / tcp_v4_syn_recv_sock).
 
 # Use color variables for logging if the terminal supports it.
-if command -v tput >/dev/null 2>&1 && tput colors 2>/dev/null | grep -q '[0-9]'; then
+if command -v tput >/dev/null 2>&1 && grep -q '[0-9]' < <(tput colors 2>/dev/null); then
 	OK="$(tput setaf 6)[OK]$(tput sgr0)"
 	ERROR="$(tput setaf 1)[ERROR]$(tput sgr0)"
 	NOTE="$(tput setaf 3)[NOTE]$(tput sgr0)"
@@ -414,7 +414,7 @@ is_immutable() {
 		log WARN "'lsattr' not found. Cannot check immutable flag for $file."
 		return 2
 	fi
-	if lsattr "$file" 2>/dev/null | grep -q '^....i'; then
+	if grep -q '^....i' < <(lsattr "$file" 2>/dev/null); then
 		return 0
 	else
 		return 1
@@ -462,7 +462,7 @@ detect_primary_interface() {
 	while IFS= read -r candidate; do
 		[[ -z "$candidate" ]] && continue
 		[[ "$candidate" == "lo" || "$candidate" =~ ^(tun|tap|wg|ppp)[0-9]* ]] && continue
-		if [[ -n "$wg_ifaces" ]] && printf '%s\n' "$wg_ifaces" | grep -qxF "$candidate"; then
+		if [[ -n "$wg_ifaces" ]] && grep -qxF "$candidate" <<<"$wg_ifaces"; then
 			continue
 		fi
 		detected_if="$candidate"
@@ -472,7 +472,7 @@ detect_primary_interface() {
 	if [[ -z "$detected_if" ]]; then
 		candidate=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;++i) if ($i=="dev") {print $(i+1); exit}}' || true)
 		if [[ -n "$candidate" && "$candidate" != "lo" && ! "$candidate" =~ ^(tun|tap|wg|ppp)[0-9]* ]]; then
-			if [[ -z "$wg_ifaces" ]] || ! printf '%s\n' "$wg_ifaces" | grep -qxF "$candidate"; then
+			if [[ -z "$wg_ifaces" ]] || ! grep -qxF "$candidate" <<<"$wg_ifaces"; then
 				detected_if="$candidate"
 			fi
 		fi
@@ -482,7 +482,7 @@ detect_primary_interface() {
 	if [[ -z "$detected_if" ]]; then
 		while IFS= read -r candidate; do
 			[[ -z "$candidate" || "$candidate" == "lo" || "$candidate" =~ ^(tun|tap|wg|ppp|docker|br-|veth)[0-9]* ]] && continue
-			if [[ -n "$wg_ifaces" ]] && printf '%s\n' "$wg_ifaces" | grep -qxF "$candidate"; then
+			if [[ -n "$wg_ifaces" ]] && grep -qxF "$candidate" <<<"$wg_ifaces"; then
 				continue
 			fi
 			detected_if="$candidate"
@@ -867,7 +867,7 @@ harden_wg_profiles() {
 		fi
 		for conf_file in "${conf_files[@]}"; do
 			prof_name="$(basename "$conf_file" .conf)"
-			if nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="wireguard" {print $1}' | grep -qxF "$prof_name"; then
+			if grep -qxF "$prof_name" < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="wireguard" {print $1}'); then
 				log INFO "WireGuard profile '$prof_name' already imported in NetworkManager."
 			else
 				log INFO "Importing WireGuard profile '$prof_name' from $conf_file"
@@ -986,10 +986,10 @@ allow_bootstrap_handshake() {
 	fi
 	local ufw_status
 	ufw_status=$(ufw status verbose 2>/dev/null || true)
-	if ! printf '%s\n' "$ufw_status" | grep -q 'Status: active'; then
+	if ! grep -q 'Status: active' <<<"$ufw_status"; then
 		return 0
 	fi
-	if ! printf '%s\n' "$ufw_status" | grep -q 'deny (outgoing)'; then
+	if ! grep -q 'deny (outgoing)' <<<"$ufw_status"; then
 		return 0
 	fi
 
@@ -1045,10 +1045,9 @@ megavpn_connect() {
 	# interface inherits disable_ipv6=1 and NetworkManager's IPv6 address/route
 	# setup on the tunnel fails! Temporarily enable IPv6 for tunnel creation
 	# while keeping IPv6 disabled on PRIMARY_IF, then restore default.disable_ipv6.
-	local prev_all_ipv6="0" prev_def_ipv6="0" prev_prim_ipv6="0"
+	local prev_all_ipv6="0" prev_def_ipv6="0"
 	[[ -f "$PROC_NET_DIR/ipv6/conf/all/disable_ipv6" ]] && prev_all_ipv6=$(cat "$PROC_NET_DIR/ipv6/conf/all/disable_ipv6" 2>/dev/null || echo "0")
 	[[ -f "$PROC_NET_DIR/ipv6/conf/default/disable_ipv6" ]] && prev_def_ipv6=$(cat "$PROC_NET_DIR/ipv6/conf/default/disable_ipv6" 2>/dev/null || echo "0")
-	[[ -n "$PRIMARY_IF" && -f "$PROC_NET_DIR/ipv6/conf/${PRIMARY_IF}/disable_ipv6" ]] && prev_prim_ipv6=$(cat "$PROC_NET_DIR/ipv6/conf/${PRIMARY_IF}/disable_ipv6" 2>/dev/null || echo "0")
 
 	if [[ "$DRY_RUN" -eq 0 && ("$prev_all_ipv6" == "1" || "$prev_def_ipv6" == "1") ]]; then
 		sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
@@ -1083,7 +1082,7 @@ megavpn_connect() {
 	# Verify the connection actually reports active.
 	local tries=0 max_tries=10
 	while ((tries < max_tries)); do
-		if nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | awk -F: '$2=="wireguard" {print $1}' | grep -qxF "$WG_PROFILE"; then
+		if grep -qxF "$WG_PROFILE" < <(nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | awk -F: '$2=="wireguard" {print $1}'); then
 			log OK "MegaVPN reports Connected ($WG_PROFILE active)."
 			# Verify kernel WireGuard peer actually has a resolved endpoint (not "(none)")
 			if command -v wg >/dev/null 2>&1; then
@@ -1463,7 +1462,7 @@ EOF
 				[[ ! -e "$rpf_knob" ]] && continue
 				rpf_if="${rpf_knob#"$PROC_NET_DIR"/ipv4/conf/}"
 				rpf_if="${rpf_if%/rp_filter}"
-				if [[ -n "$wg_if_list" ]] && printf '%s\n' "$wg_if_list" | grep -qxF "$rpf_if"; then
+				if [[ -n "$wg_if_list" ]] && grep -qxF "$rpf_if" <<<"$wg_if_list"; then
 					printf '2' >"$rpf_knob" 2>/dev/null || true
 				else
 					printf '1' >"$rpf_knob" 2>/dev/null || true
@@ -1716,7 +1715,9 @@ main() {
 				sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
 				local v_if
 				for v_if in $VPN_IFACES; do
-					[[ -e "$PROC_NET_DIR/ipv4/conf/${v_if}/rp_filter" ]] && printf '2' >"$PROC_NET_DIR/ipv4/conf/${v_if}/rp_filter" 2>/dev/null || true
+					if [[ -e "$PROC_NET_DIR/ipv4/conf/${v_if}/rp_filter" ]]; then
+						printf '2' >"$PROC_NET_DIR/ipv4/conf/${v_if}/rp_filter" 2>/dev/null || true
+					fi
 				done
 			fi
 		fi

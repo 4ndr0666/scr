@@ -174,7 +174,7 @@ caddy_quote() {
 	_cq=$(printf '%s' "$1" | sed 's/{/\\{/g')
 	case $_cq in
 		*'\"'*|*\\)
-			printf '`%s`' "$_cq"
+			printf "\`%s\`" "$_cq"
 			;;
 		*)
 			printf '"'
@@ -188,7 +188,7 @@ absolute_file() (
 	require_literal "File path" "$1"
 	case $1 in /*) _af=$1 ;; *) _af=$PWD/$1 ;; esac
 	require_literal "Absolute file path" "$_af"
-	[ -f "$_af" ] && [ -r "$_af" ] || die "Cannot read regular file: $_af"
+	if ! [ -f "$_af" ] || ! [ -r "$_af" ]; then die "Cannot read regular file: $_af"; fi
 	_resolved="$(cd -- "$(dirname -- "$_af")" && pwd -P)/$(basename -- "$_af")"
 	require_literal "Resolved file path" "$_resolved"
 	printf '%s\n' "$_resolved"
@@ -205,8 +205,9 @@ require_port() {
 	case $2 in ''|*[!0-9]*) die "$1 must be a port from 1 to 65535" ;; esac
 	_port_number=$(printf '%s' "$2" | sed 's/^0*//')
 	_port_number=${_port_number:-0}
-	[ "${#_port_number}" -le 5 ] && [ "$_port_number" -ge 1 ] && [ "$_port_number" -le 65535 ] ||
+	if ! [ "${#_port_number}" -le 5 ] || ! [ "$_port_number" -ge 1 ] || ! [ "$_port_number" -le 65535 ]; then
 		die "$1 must be a port from 1 to 65535"
+	fi
 }
 
 hide_config_paths() {
@@ -1080,32 +1081,32 @@ resolve_bcrypt_hash() {
 		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | htpasswd -niB -C 12 "u" 2>/dev/null | cut -d: -f2 || true)
 	fi
 	if [ -z "$_h" ] && have_cmd "$PYTHON_BIN"; then
-		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | "$PYTHON_BIN" -I - <<'PY_BCRYPT' 2>/dev/null || true
+		# shellcheck disable=SC2016
+		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | "$PYTHON_BIN" -I -c '
 import ctypes, ctypes.util, os, sys
-pw = sys.stdin.readline().rstrip('\r\n').encode('utf-8')
+pw = sys.stdin.readline().rstrip("\r\n").encode("utf-8")
 try:
     import bcrypt
-    print(bcrypt.hashpw(pw, bcrypt.gensalt(rounds=12)).decode('ascii'))
+    print(bcrypt.hashpw(pw, bcrypt.gensalt(rounds=12)).decode("ascii"))
     sys.exit(0)
 except Exception:
     pass
-libname = ctypes.util.find_library('crypt') or 'libcrypt.so.2'
+libname = ctypes.util.find_library("crypt") or "libcrypt.so.2"
 try:
     lib = ctypes.CDLL(libname)
     lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
     lib.crypt.restype = ctypes.c_char_p
-    alphabet = b'./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    alphabet = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     raw = os.urandom(22)
     salt_chars = bytes(alphabet[b % 64] for b in raw)
-    setting = b'$2b$12$' + salt_chars
+    setting = b"$2b$12$" + salt_chars
     res = lib.crypt(pw, setting)
-    if res and res.startswith(b'$2'):
-        print(res.decode('ascii'))
+    if res and res.startswith(b"$2"):
+        print(res.decode("ascii"))
         sys.exit(0)
 except Exception:
     pass
-PY_BCRYPT
-)
+' 2>/dev/null || true)
 	fi
 	if [ -z "$_h" ] && have_cmd "$CADDY_BIN"; then
 		_h=$(printf '%s\n' "$OPT_PLAIN_PASS" | "$CADDY_BIN" hash-password 2>/dev/null | tail -n 1 || true)
@@ -1263,7 +1264,7 @@ prompt_site_header() {
 	[ -n "$SITE_BIND" ] && emit_line "	bind ${SITE_BIND}"
 
 	if [ "$OPT_TLS" = "internal" ]; then
-		case $SITE_ADDR in http://*|*:80|:80) die "tls internal conflicts with an explicit HTTP site" ;; esac
+		case $SITE_ADDR in http://*|*:80) die "tls internal conflicts with an explicit HTTP site" ;; esac
 		emit_line "	tls internal"
 		return 0
 	fi
@@ -1517,7 +1518,7 @@ mod_m3u_streamer() {
 	fi
 	_m3u_route="/playlist.m3u"
 	_m3u_root=$(absolute_path "$_m3u_root")
-	[ -d "$_m3u_root" ] && [ -r "$_m3u_root" ] && [ -x "$_m3u_root" ] || die "Cannot read media root: $_m3u_root"
+	if ! [ -d "$_m3u_root" ] || ! [ -r "$_m3u_root" ] || ! [ -x "$_m3u_root" ]; then die "Cannot read media root: $_m3u_root"; fi
 	_q_m3u_root=$(caddy_quote "$_m3u_root")
 	{
 		printf '\troot * %s\n\n' "$_q_m3u_root"
@@ -1965,7 +1966,7 @@ OPT_BIND=""
 OPT_ROOT=""
 OPT_UPSTREAM=""
 OPT_MEDIA_TYPE=""
-OPT_MEDIA_SORT=date
+OPT_MEDIA_SORT="date"
 OPT_MEDIA_ORDER=desc
 OPT_MEDIA_DEPTH=0
 OPT_BROWSE=""
