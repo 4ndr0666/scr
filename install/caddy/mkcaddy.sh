@@ -14,7 +14,7 @@ set -f
 umask 077
 LC_ALL=C
 export LC_ALL
-VERSION="3.3.0"
+VERSION="3.4.0"
 CADDY_BIN=${CADDY_BIN:-caddy}
 PYTHON_BIN=${PYTHON_BIN:-python3}
 
@@ -315,6 +315,8 @@ ${C_BOLD}CLI OPTIONS:${C_RST}
   -J <file>    Validate and commit a native Caddy JSON configuration file
   -v / -V      Require (-v) or skip (-V) Caddy validation before committing
   -m           List modules in the selected CADDY_BIN, then exit
+  -K           Keep existing Caddyfile variants (.1, .2); default replaces in place
+  -X           Deploy legacy custom svp-ui/index.html instead of proxying native SVPlayer WebUI
   -q           Suppress progress messages
   -h           Display this comprehensive help menu${C_RST}
 
@@ -422,9 +424,25 @@ commit_file() (
 	_commit_tmp=$1
 	_commit_base=$2
 	_commit_ext=$3
-	if [ ! -L "${_commit_base}${_commit_ext}" ] && [ -f "${_commit_base}${_commit_ext}" ] && cmp -s -- "$_commit_tmp" "${_commit_base}${_commit_ext}"; then
-		msg "[IDEMPOTENT] Unchanged: ${_commit_base}${_commit_ext}"
-		printf '%s\n' "${_commit_base}${_commit_ext}"
+	_commit_primary="${_commit_base}${_commit_ext}"
+	if [ ! -L "$_commit_primary" ] && [ -f "$_commit_primary" ] && cmp -s -- "$_commit_tmp" "$_commit_primary"; then
+		msg "[IDEMPOTENT] Unchanged: $_commit_primary"
+		printf '%s\n' "$_commit_primary"
+		return 0
+	fi
+	if [ "${OPT_KEEP_VARIANTS:-0}" -eq 0 ]; then
+		if [ -L "$_commit_primary" ] || { [ -e "$_commit_primary" ] && [ ! -f "$_commit_primary" ]; }; then
+			die "Refusing to replace non-regular output: $_commit_primary"
+		fi
+		_had_existing=0
+		[ -f "$_commit_primary" ] && _had_existing=1
+		mv -f -- "$_commit_tmp" "$_commit_primary"
+		if [ "$_had_existing" -eq 1 ]; then
+			msg "[UPDATED] $_commit_primary"
+		else
+			msg "[CREATED] $_commit_primary"
+		fi
+		printf '%s\n' "$_commit_primary"
 		return 0
 	fi
 	set +f
@@ -1275,8 +1293,11 @@ mod_svp_gateway() {
 	_q_media_root=$(caddy_quote "$_media_root")
 
 	_ui_dir="${TARGET_DIR}/svp-ui"
-	deploy_svp_webui "$_ui_dir"
-	_q_ui_dir=$(caddy_quote "$_ui_dir")
+	_q_ui_dir=""
+	if [ "${OPT_CUSTOM_UI:-0}" -eq 1 ]; then
+		deploy_svp_webui "$_ui_dir"
+		_q_ui_dir=$(caddy_quote "$_ui_dir")
+	fi
 
 	_user=${OPT_AUTH_USER:-"andro"}
 	if [ -z "${OPT_AUTH_USER:-}" ] && [ "${OPT_NONINTERACTIVE:-0}" -eq 0 ]; then
@@ -1321,6 +1342,9 @@ mod_svp_gateway() {
 			}
 		}
 
+EOF
+	if [ "${OPT_CUSTOM_UI:-0}" -eq 1 ]; then
+		cat >> "$TMP_SITE" <<EOF
 		handle {
 			root * $_q_ui_dir
 			try_files {path} /index.html
@@ -1328,6 +1352,18 @@ mod_svp_gateway() {
 		}
 	}
 EOF
+	else
+		cat >> "$TMP_SITE" <<EOF
+		handle {
+			reverse_proxy ${_atv_up} {
+				flush_interval -1
+				header_up Host ${_atv_ip}
+				header_up -Authorization
+			}
+		}
+	}
+EOF
+	fi
 }
 
 # 3. File Server Module
@@ -1956,8 +1992,10 @@ OPT_PRECOMP=""
 OPT_VALIDATE="auto"
 OPT_MODULES=0
 OPT_QUIET=0
+OPT_KEEP_VARIANTS=0
+OPT_CUSTOM_UI=0
 
-while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmq" opt; do
+while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmqKX" opt; do
 	case $opt in
 		p) OPT_PRESET=$OPTARG ;;
 		a) OPT_ADDR=$OPTARG ;;
@@ -2012,6 +2050,8 @@ while getopts ":p:a:b:r:u:t:s:o:d:BESnhc:g:J:P:W:T:e:A:H:U:L:k:D:C:i:w:z:vVmq" o
 		V) OPT_VALIDATE="skip" ;;
 		m) OPT_MODULES=1 ;;
 		q) OPT_QUIET=1 ;;
+		K) OPT_KEEP_VARIANTS=1 ;;
+		X) OPT_CUSTOM_UI=1 ;;
 		h) show_help; exit 0 ;;
 		:) die "Option -$OPTARG requires an argument" ;;
 		\?) die "Invalid option: -$OPTARG" ;;
@@ -2061,7 +2101,7 @@ if [ -z "$OPT_PRESET" ]; then
 		OPT_PRESET="svp-gateway"
 	else
 		_psel=$(tui_select "Select Caddy Setup Preset" \
-			"svp-gateway    - SVPlayer Apple TV Shield + Auto-Deployed Custom WebUI (:8090)" \
+			"svp-gateway    - SVPlayer Apple TV Shield + Native WebUI Auth Proxy (:8090)" \
 			"file-browser   - Static File Server & Interactive Directory Browser" \
 			"m3u-streamer   - Dynamic M3U Playlist & Media Streaming Server (:3000)" \
 			"reverse-proxy  - Reverse Proxy with Load Balancing & Health Checks" \

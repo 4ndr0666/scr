@@ -1581,8 +1581,19 @@ tear_down() {
 	run_cmd_dry ufw default deny routed
 	run_cmd_dry ufw logging off
 	run_cmd_dry ufw limit "$SSH_PORT"/tcp
+	if detect_primary_interface >/dev/null 2>&1 && [[ -n "$PRIMARY_IF" ]]; then
+		local primary_ip_cidr local_subnet
+		primary_ip_cidr=$(ip -4 addr show dev "$PRIMARY_IF" 2>/dev/null | awk '$1=="inet" {print $2; exit}' || true)
+		if [[ -n "$primary_ip_cidr" ]]; then
+			local_subnet=$(cidr_to_network "$primary_ip_cidr" || true)
+			if [[ -n "$local_subnet" ]]; then
+				apply_ufw_rule "allow in on $PRIMARY_IF from $local_subnet to any comment 'Allow LAN IN'"
+				log OK "Preserved local LAN inbound access for subnet $local_subnet on $PRIMARY_IF"
+			fi
+		fi
+	fi
 	run_cmd_dry ufw --force enable
-	log OK "Teardown complete. System is back to default network state."
+	log OK "Teardown complete. System is back to default network state (LAN inbound preserved)."
 	return 0
 }
 

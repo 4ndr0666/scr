@@ -1,4 +1,4 @@
-# Ψ `mkplaylist` (`v3.2.0`) — Standalone Lossless M3U Playlist, LAN URL & Caddy Stream Generator
+# Ψ `mkplaylist` (`v3.4.0`) — Standalone Lossless M3U Playlist, LAN URL & Caddy Stream Generator
 
 `mkplaylist` is a standalone POSIX `/bin/sh` TUI and CLI utility backed by an embedded Python 3 engine for lossless, symlink-loop-safe filesystem traversal, deterministic sorting (`date`, `size`, `name`, `shuffle`), automatic physical LAN URL injection, and atomic publication of `playlist.m3u` and its coinciding `Caddyfile`. In `v3.2.0`, `mkplaylist` eliminates manual `export MKPLAYLIST_BASE_URL` steps, resolves the `UnboundLocalError` variable scoping bug, automatically fixes transposed LAN IP octets (`192.1.168.x` → `192.168.1.x`), enforces `admin off` in generated Caddyfiles, and supports 1-command Apple TV [SVPlayer](https://www.svp-team.com/wiki/Manual:SVPcast) casting (`-S`).
 
@@ -16,6 +16,12 @@
 10. Direct Apple TV SVPlayer Casting (`-S` & `-I <ip>`)
 11. Idempotence & Non-Destructive Backup Variants (`-K`)
 12. Common Workflows & Troubleshooting Matrix
+
+## 0. What's New in `v3.4.0`
+
+- **True Single-File In-Place Idempotence by Default:** Both `playlist.m3u` and `Caddyfile` now atomically replace in place (`os.replace`) when content changes—eliminating `Caddyfile.1`, `playlist.1.m3u`, and `[BACKUP]` spam. Pass `-K` explicitly if you want numbered variants preserved.
+- **Global Per-Port Caddy PID & Log State:** `-S` stores Caddy's PID and log under `${XDG_CACHE_HOME:-$HOME/.cache}/svp/caddy-<port>.{pid,log}` instead of per-directory `.mkcaddy.pid` files, cleanly stopping any prior Caddy on the same port when switching media folders.
+- **Interactive Scan Depth Selector:** When run interactively without `-d` or `-n`, prompts for scan depth (`0` unlimited, `1` root only, or custom) alongside media kind and sort order.
 
 ## 1. Architectural Audit & Bug Mitigations Applied in `v3.2.0`
 

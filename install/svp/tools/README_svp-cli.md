@@ -1,4 +1,4 @@
-# Ψ `svp-cli` (`v3.2.0`) — Standalone Apple TV SVPlayer Controller, Recovery Engine & JS Injector
+# Ψ `svp-cli` (`v3.3.0`) — Standalone Apple TV SVPlayer Controller, Recovery Engine & JS Injector
 
 `svp-cli` (typically installed as `svp-cli` and symlinked to `svp`) is a standalone CLI and interactive TUI controller for the embedded HTTP REST API (`/r/*`) exposed by [SVPlayer TV](https://www.svp-team.com/wiki/Manual:SVPcast) on an **Apple TV HD (4th Generation, `AppleTV5,3`)**. It handles direct URL casting, multipart media/subtitle uploads with progress bars, zero-copy LAN streaming via `mkplaylist` + Caddy, hardware-tuned `mpv.conf` deployment, 1-second restoration of [SVPlayer for Nerds](https://www.svp-team.com/wiki/SVPlayer_for_Nerds) settings after tvOS `cache_delete` purges, Browser DevTools Console JS snippet generation, systemd auto-heal watchdog timers, network share management, and port `62078/tcp` (`lockdownd`) security auditing.
 
@@ -16,6 +16,13 @@
 10. Security Audit Subcommand (`svp-cli audit` & Port `62078/tcp`)
 11. Interactive TUI Command Deck
 12. Troubleshooting & Operational Edge Cases
+
+## 0. What's New in `v3.3.0`
+
+- **Interactive Option 4 & Dynamic `cast-local`:** `svp-cli cast-local <dir> [mkplaylist flags...]` no longer forces `-n -t videos -s date -o desc`. From an interactive terminal (including TUI Option 4), it opens `mkplaylist`'s media-kind, sort-order, and scan-depth selectors—or accepts any existing `.m3u` file directly.
+- **Global Per-Port Caddy PID Management:** Tracks Caddy via `${XDG_CACHE_HOME:-$HOME/.cache}/svp/caddy-<port>.pid` (shared with `mkplaylist v3.4.0`), preventing `:3000` port collisions when switching directories.
+- **Static `mpv.conf` Slideshow Timing:** Includes `image-display-duration=20` in `write_optimal_mpv_conf`.
+- **Native WebUI & Static IP:** Recommends the native SVPlayer WebUI at `http://192.168.1.211/` (with DHCP reservation) for share management and `/r/settings`, reserving `svp-cli` for `heal`, `conf`, `nerd`, and `cast-local`.
 
 ## 1. Architectural Audit & Stepwise Gap Mitigations Applied in `v3.2.0`
 
@@ -201,6 +208,7 @@ framedrop=vo
 vd-lavc-threads=2
 ad-lavc-threads=2
 sub-auto=fuzzy
+image-display-duration=20
 ```
 
 ## 7. Browser DevTools Console JS Injector (`svp-cli js`)

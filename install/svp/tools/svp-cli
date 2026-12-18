@@ -5,7 +5,7 @@
 # snippet generator, systemd auto-heal watchdog, and seamless delegation to standalone M3 & mkplaylist.
 set -euo pipefail
 
-VERSION="3.2.0"
+VERSION="3.3.0"
 
 # -----------------------------------------------------------------------------
 # Global State & XDG Base Directories
@@ -184,6 +184,7 @@ framedrop=vo
 vd-lavc-threads=2
 ad-lavc-threads=2
 sub-auto=fuzzy
+image-display-duration=20
 EOF
 }
 
@@ -370,17 +371,39 @@ svp_upload() {
 	done
 }
 
+svp_stop_caddy_port() {
+	local port_num="${1#:}"
+	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+	local pid_file="${cache_dir}/caddy-${port_num}.pid"
+	if [[ -f "$pid_file" ]]; then
+		local old_pid
+		old_pid="$(cat -- "$pid_file" 2>/dev/null || true)"
+		if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null && grep -q "caddy" "/proc/${old_pid}/cmdline" 2>/dev/null; then
+			kill "$old_pid" 2>/dev/null || true
+			local i=0
+			while [[ "$i" -lt 20 ]] && kill -0 "$old_pid" 2>/dev/null; do
+				sleep 0.1
+				i=$((i + 1))
+			done
+		fi
+		rm -f -- "$pid_file"
+	fi
+	pkill -f "caddy.*:${port_num}" 2>/dev/null || true
+}
+
 svp_cast_local() {
-	[[ $# -ge 1 ]] || die "Usage: svp-cli cast-local <file_or_dir>"
+	[[ $# -ge 1 ]] || die "Usage: svp-cli cast-local <file_or_dir> [mkplaylist flags...]"
 	local target
 	target="$(realpath "$1")"
+	shift
+	local -a extra_flags=("$@")
 	local lan_ip
 	lan_ip="$(detect_lan_ip)"
 	[[ -n "$lan_ip" ]] || lan_ip="127.0.0.1"
 	local self_dir
 	self_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 	local mkp_bin=""
-	for cand in "${self_dir}/mkplaylist" "${self_dir}/mkplaylist.sh"; do
+	for cand in "${self_dir}/mkplaylist" "${self_dir}/mkplaylist.sh" "/media/mkplaylist.sh"; do
 		if [[ -x "$cand" ]]; then mkp_bin="$cand"; break; fi
 	done
 	if [[ -z "$mkp_bin" ]]; then
@@ -391,7 +414,13 @@ svp_cast_local() {
 
 	if [[ -d "$target" ]]; then
 		if [[ -n "$mkp_bin" ]]; then
-			"$mkp_bin" -n -t videos -s date -o desc -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+			if [[ ${#extra_flags[@]} -gt 0 ]]; then
+				"$mkp_bin" "${extra_flags[@]}" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+			elif [[ -t 0 && -t 2 ]]; then
+				"$mkp_bin" -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+			else
+				"$mkp_bin" -n -t videos -s date -o desc -a ":${CADDY_PORT}" -b "${lan_ip} 127.0.0.1" -I "$SVP_HOST" -S "$target"
+			fi
 			return 0
 		fi
 		local serve_dir="$target"
@@ -404,8 +433,11 @@ svp_cast_local() {
 	fi
 
 	if command -v caddy >/dev/null 2>&1; then
-		pkill -f "caddy.*:${CADDY_PORT}" 2>/dev/null || true
-		nohup caddy file-server --root "$serve_dir" --listen "${lan_ip}:${CADDY_PORT}" >/dev/null 2>&1 &
+		local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+		mkdir -p "$cache_dir"
+		svp_stop_caddy_port "$CADDY_PORT"
+		nohup caddy file-server --root "$serve_dir" --listen "${lan_ip}:${CADDY_PORT}" >"${cache_dir}/caddy-${CADDY_PORT}.log" 2>&1 &
+		printf '%s\n' "$!" > "${cache_dir}/caddy-${CADDY_PORT}.pid"
 		sleep 1
 	else
 		warn "caddy not found in PATH; assuming port ${CADDY_PORT} is already served"
@@ -488,7 +520,7 @@ interactive_menu() {
 				[[ -n "$TARGET_URL" ]] && m3_extract "upload"
 				;;
 			4)
-				printf 'Local File or Directory Path: '
+				printf 'Local File, Playlist (.m3u), or Directory Path: '
 				IFS= read -r p || continue
 				[[ -n "$p" ]] && svp_cast_local "$p"
 				;;

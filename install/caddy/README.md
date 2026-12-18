@@ -1,4 +1,4 @@
-# Ψ `mkcaddy.sh` (`v3.2.0`) — Standalone POSIX Caddyfile Builder, `admin off` Hardener & SVPlayer Gateway Generator
+# Ψ `mkcaddy.sh` (`v3.4.0`) — Standalone POSIX Caddyfile Builder, `admin off` Hardener & SVPlayer Gateway Generator
 
 `mkcaddy.sh` is a standalone, zero-daemon POSIX `/bin/sh` configuration builder and security gateway generator for Caddy 2.8+. In `v3.2.0`, it enforces `admin off` globally by default (permanently closing Caddy's `:2019` local administration socket unless explicitly overridden), provides ten complete architecture presets (`svp-gateway`, `file-browser`, `m3u-streamer`, `reverse-proxy`, `spa-api`, `php-webapp`, `secure-gateway`, `multi-service`, `redirect-canon`, and `custom`), and introduces the turnkey **`svp-gateway`** preset—which automatically generates and deploys the custom `#15FFFF` Dark-Mode [SVPlayer](https://www.svp-team.com/wiki/Manual:SVPcast) WebUI (`svp-ui/index.html`), hashes your Basic Auth password via bcrypt into `.svp_auth.hash` (mode `0600`), and constructs a dual-plane Caddyfile that protects `/r/*` and `/` behind authentication while allowing your Apple TV (`192.168.1.211`) unauthenticated LAN streaming access to `/media/*` and `/playlist.m3u`.
 
@@ -16,6 +16,11 @@
 10. Atomic Non-Overwriting File Commits (`commit_file` & `ln -T`)
 11. Interactive `fzf` / Numbered TUI Builder (`custom` Preset)
 12. Operational Recipes & Troubleshooting Matrix
+
+## 0. What's New in `v3.4.0`
+
+- **True In-Place Idempotence by Default (`commit_file`):** Atomically replaces `Caddyfile` in place (`[UPDATED]`) when content changes and logs `[IDEMPOTENT]` when unchanged—zero `Caddyfile.1` / `Caddyfile.2` clutter. Pass `-K` to opt back into numbered variant archiving.
+- **Native SVPlayer WebUI Proxy by Default in `svp-gateway`:** Proxies both `/` and `/r/*` directly to `192.168.1.211:80` behind Basic Auth (`header_up -Authorization`), preserving SVPlayer's native share forms, upload queue, and `/r/settings` widgets. Pass `-X` if you explicitly want the legacy custom `svp-ui/index.html` deployed.
 
 ## 1. Architectural Audit & Bug Mitigations Applied in `v3.2.0`
 

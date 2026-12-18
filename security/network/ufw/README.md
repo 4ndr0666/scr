@@ -13,6 +13,10 @@ This script is engineered for hardened environments employing aggressive MAC add
 
 > **CRITICAL:** Do not disable `systemd-networkd`. Because this script dynamically queries interface states and locks down default routes via UFW, stopping `systemd-networkd` strips the default gateway from the spoofed interface and causes a loss of external routing. Both managers must run concurrently.
 
+## LAN Preservation Across `--vpn` and `--disconnect`
+
+Both `--vpn` (`configure_ufw`) and `--disconnect` (`tear_down`) detect `PRIMARY_IF` and preserve `allow in on $PRIMARY_IF from $local_subnet to any`. Disconnecting from WireGuard no longer drops local inbound TCP connections from LAN clients such as an Apple TV (`192.168.1.211`) streaming from Caddy (`:3000` / `:8090`).
+
 ## Key Capabilities
 
 * **Fail-Closed WireGuard Kill Switch (`--vpn`):** Sets UFW default policies to `deny incoming`, `deny routed`, and `deny outgoing`. Even if the WireGuard handshake times out or fails to come up, the script proceeds fail-closed so no traffic leaks in plaintext.

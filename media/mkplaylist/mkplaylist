@@ -6,7 +6,7 @@ set -f
 umask 077
 LC_ALL=C
 export LC_ALL
-VERSION=3.3.0
+VERSION=3.4.0
 PYTHON_BIN=${PYTHON_BIN:-python3}
 HEX_FG="#15ffff"
 HEX_BG="#000000"
@@ -50,7 +50,7 @@ when -u is specified, eliminating manual MKPLAYLIST_BASE_URL exports.
   -d <depth>  Maximum file depth; 0 = unlimited (default), 1 = root files only
   -u <url>    Base URL prefix: 'auto' (http://LAN_IP:PORT), 'rel' (./), or custom http://...
   -M          Include #EXTINF:-1,<filename> metadata lines for extended M3U players
-  -K          Keep all existing files; reuse matching numbered variants
+  -K          Keep existing files as numbered variants (.1, .2); default replaces in place
   -e          Explicitly allow an empty playlist
   -c          Generate a Caddyfile (with admin off) serving this playlist and root
   -a <port>   Caddy listen port (default: :3000; implies -c and -u auto)
@@ -220,6 +220,7 @@ OPT_VALIDATE=auto
 SET_TYPE=0
 SET_SORT=0
 SET_ORDER=0
+SET_DEPTH=0
 SET_PORT=0
 SET_BIND=0
 SET_URL=0
@@ -230,7 +231,7 @@ while getopts ":t:s:o:rd:u:McnheKa:b:SI:vV" opt; do
 		s) OPT_SORT=$(normalize_sort "$OPTARG"); SET_SORT=1 ;;
 		o) OPT_ORDER=$(normalize_order "$OPTARG"); SET_ORDER=1 ;;
 		r) OPT_SORT=shuffle; SET_SORT=1 ;;
-		d) OPT_DEPTH=$OPTARG ;;
+		d) OPT_DEPTH=$OPTARG; SET_DEPTH=1 ;;
 		u) OPT_BASE_URL=$OPTARG; SET_URL=1 ;;
 		M) OPT_EXTM3U_META=yes ;;
 		c) OPT_CADDY=yes ;;
@@ -288,6 +289,15 @@ if [ "$SET_SORT" -eq 0 ] && [ "$SET_ORDER" -eq 0 ]; then
 else
 	[ -n "$OPT_SORT" ] || OPT_SORT="date"
 	if [ "$OPT_SORT" = "shuffle" ]; then OPT_ORDER="random"; else [ -n "$OPT_ORDER" ] || OPT_ORDER="desc"; fi
+fi
+
+if [ "$SET_DEPTH" -eq 0 ] && [ "$IS_INTERACTIVE" -eq 1 ]; then
+	_sel_depth=$(tui_select "Scan Depth" "0 - Unlimited (all subdirectories) [DEFAULT]" "1 - Root directory only" "Custom depth...")
+	case $_sel_depth in
+		0*) OPT_DEPTH=0 ;;
+		1*) OPT_DEPTH=1 ;;
+		*)  OPT_DEPTH=$(tui_input "Enter max depth (0=unlimited, 1=root only)" "0") ;;
+	esac
 fi
 
 if [ -z "$OPT_CADDY" ]; then
@@ -506,24 +516,11 @@ def publish(primary, content, refresh, mode, prefix='.mkplaylist.'):
         if refresh:
             if regular_bytes(primary) != existing:
                 raise ValueError(f'Output changed concurrently: {primary}; rerun the command')
-            created_archive = None
-            if existing is not None:
-                archive = matching_or_free(primary, existing, include_primary=False)
-                if not os.path.lexists(archive):
-                    os.link(primary, archive, follow_symlinks=False)
-                    created_archive = archive
-            try:
-                os.replace(temporary, destination)
-            except BaseException:
-                if created_archive is not None:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(created_archive)
-                raise
-            if created_archive is not None:
-                log(f'[BACKUP] {created_archive}')
+            os.replace(temporary, destination)
+            log(f'[UPDATED] {destination}' if existing is not None else f'[CREATED] {destination}')
         else:
             os.link(temporary, destination, follow_symlinks=False)
-        log(f'[CREATED] {destination}')
+            log(f'[CREATED] {destination}')
     finally:
         temporary.unlink(missing_ok=True)
     return destination
@@ -618,7 +615,7 @@ def main():
         output = publish(primary, content, refresh=keep != 'yes', mode=0o644, prefix='.mkplaylist.')
         outputs = [output]
         if config is not None:
-            outputs.append(publish(root / 'Caddyfile', config, refresh=False, mode=0o600, prefix='.mkcaddy.'))
+            outputs.append(publish(root / 'Caddyfile', config, refresh=keep != 'yes', mode=0o600, prefix='.mkcaddy.'))
         os.fsync(descriptor)
         url_mode = f"base_url={base_url}" if base_url else "relative=./"
         log(f'[MEDIA] {len(records)} unique file(s); {kind}; {field}:{direction}; depth={depth}; {url_mode}')
@@ -646,9 +643,11 @@ if [ "$OPT_CAST" = "yes" ]; then
 	_m3u_file=$(printf '%s\n' "$OUT_PATHS" | head -n 1)
 	_caddy_file=$(printf '%s\n' "$OUT_PATHS" | tail -n 1)
 	if have_cmd "$_caddy_bin" && [ -f "$_caddy_file" ]; then
-		_caddy_dir=$(dirname -- "$_caddy_file")
-		_pid_file="${_caddy_dir}/.mkcaddy.pid"
-		_log_file="${_caddy_dir}/.mkcaddy.log"
+		_svp_cache="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+		mkdir -p -- "$_svp_cache"
+		_port_num=${OPT_PORT#:}
+		_pid_file="${_svp_cache}/caddy-${_port_num}.pid"
+		_log_file="${_svp_cache}/caddy-${_port_num}.log"
 		if [ -f "$_pid_file" ]; then
 			_old_pid=$(cat -- "$_pid_file" 2>/dev/null || true)
 			case $_old_pid in
@@ -656,10 +655,15 @@ if [ "$OPT_CAST" = "yes" ]; then
 				*)
 					if kill -0 "$_old_pid" 2>/dev/null && grep -q "caddy" "/proc/${_old_pid}/cmdline" 2>/dev/null; then
 						kill "$_old_pid" 2>/dev/null || true
-						sleep 0.5
+						_wait=0
+						while [ "$_wait" -lt 20 ] && kill -0 "$_old_pid" 2>/dev/null; do
+							sleep 0.1
+							_wait=$((_wait + 1))
+						done
 					fi
 					;;
 			esac
+			rm -f -- "$_pid_file"
 		fi
 		nohup "$_caddy_bin" run --config "$_caddy_file" --adapter caddyfile >"$_log_file" 2>&1 &
 		_caddy_pid=$!
