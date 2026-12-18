@@ -1757,6 +1757,48 @@
     .md-preview details summary { cursor: pointer; font-weight: 600; }
     .md-preview img { max-width: 100%; height: auto; border: 1px solid var(--md-border); }
 
+
+    /* === MODULE 09: XML EDITOR & VALIDATOR === */
+    .xml-query-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .xml-query-bar .field-input {
+      flex: 1 1 240px;
+      min-width: 180px;
+    }
+    .xml-tree-node {
+      margin-left: 14px;
+      border-left: 1px solid var(--border-subtle);
+      padding-left: 8px;
+    }
+    .xml-tree-root {
+      margin-left: 0;
+      border-left: none;
+      padding-left: 0;
+    }
+    .xml-tree-summary {
+      cursor: pointer;
+      list-style: none;
+      padding: 2px 4px;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--text-primary);
+    }
+    .xml-tree-summary:focus-visible {
+      outline: 2px solid var(--accent-cyan);
+      outline-offset: 2px;
+    }
+    .xml-tag { color: var(--accent-cyan); font-weight: 600; }
+    .xml-attr-name { color: var(--accent-bright); }
+    .xml-attr-val { color: var(--text-primary); }
+    .xml-text { color: var(--text-primary); font-family: var(--font-mono); font-size: 0.82rem; padding: 2px 4px; }
+    .xml-comment { color: var(--text-secondary); font-style: italic; font-family: var(--font-mono); font-size: 0.8rem; padding: 2px 4px; }
+    .xml-cdata { color: var(--accent-bright); font-family: var(--font-mono); font-size: 0.8rem; padding: 2px 4px; }
+
   </style>
 </head>
 <body>
@@ -1806,7 +1848,7 @@
         <div id="status-active-tool" class="header-active-tool">Custom Search</div>
 
         <div class="header-actions" aria-label="Suite telemetry">
-          <span class="telemetry-chip chamfer-box">MODULES <strong id="status-module-count">8</strong></span>
+          <span class="telemetry-chip chamfer-box">MODULES <strong id="status-module-count">9</strong></span>
           <span class="telemetry-chip chamfer-box">STORAGE <strong id="status-storage-mode">LOCAL</strong></span>
         </div>
       </header>
@@ -1829,7 +1871,7 @@
           <div id="tool-category-bar" class="cat-bar" role="group" aria-label="Filter by category"></div>
           <ul id="tool-registry-list" class="tool-list"></ul>
           <div class="rail-footer">
-            <span id="rail-count-label">8 / 8 LOADED</span>
+            <span id="rail-count-label">9 / 9 LOADED</span>
             <span>OFFLINE</span>
           </div>
         </aside>
@@ -1911,7 +1953,7 @@
                       type="text"
                       id="site-input"
                       class="field-input"
-                      placeholder="Add domain or URL (e.g., bunkr.ws)"
+                      placeholder="Add domain or URL (e.g., pinterest.com)"
                       autocomplete="off"
                       role="combobox"
                       aria-autocomplete="list"
@@ -2605,6 +2647,72 @@
             </div>
           </section>
 
+          <!-- MODULE 9: XML EDITOR & VALIDATOR -->
+          <section id="view-xml" class="module-view inspector-plate chamfer-box" aria-labelledby="xml-module-title" hidden>
+            <div class="module-head">
+              <div>
+                <h2 id="xml-module-title" class="panel-label" style="margin: 0;">
+                  <span>09 <span class="panel-slash">//</span> XML EDITOR &amp; VALIDATOR</span>
+                </h2>
+                <p class="module-desc">Validate well-formedness with line/column diagnostics, beautify, minify, browse XML tree, query paths, escape entities, or convert to JSON/CSV/YAML.</p>
+              </div>
+              <div class="toolbar-wrap" style="margin: 0;">
+                <input id="xml-file-input" type="file" accept=".xml,.svg,.xhtml,.rss,.atom,.xsl,.xsd,.wsdl,.plist,text/xml,application/xml,text/plain" hidden>
+                <button id="xml-load-btn" type="button" class="btn-chamfer btn-sm">Load File</button>
+                <button id="xml-sample-btn" type="button" class="btn-chamfer btn-sm">Sample</button>
+                <button id="xml-clear-btn" type="button" class="btn-chamfer btn-destructive btn-sm">Clear</button>
+              </div>
+            </div>
+
+            <div class="toolbar-wrap">
+              <label for="xml-indent-select" class="sr-only">Indentation</label>
+              <select id="xml-indent-select" class="field-select">
+                <option value="2">Indent: 2 Spaces</option>
+                <option value="4">Indent: 4 Spaces</option>
+                <option value="tab">Indent: Tab</option>
+              </select>
+              <button id="xml-format-btn" type="button" class="btn-chamfer btn-primary btn-sm">Format / Beautify</button>
+              <button id="xml-minify-btn" type="button" class="btn-chamfer btn-sm">Minify</button>
+              <button id="xml-validate-btn" type="button" class="btn-chamfer btn-sm">Validate</button>
+              <button id="xml-tree-toggle-btn" type="button" class="btn-chamfer btn-sm">XML Tree</button>
+              <button id="xml-tree-expand-btn" type="button" class="btn-chamfer btn-sm" hidden>Expand All</button>
+              <button id="xml-tree-collapse-btn" type="button" class="btn-chamfer btn-sm" hidden>Collapse All</button>
+              <button id="xml-to-json-btn" type="button" class="btn-chamfer btn-sm">To JSON</button>
+              <button id="xml-to-csv-btn" type="button" class="btn-chamfer btn-sm">To CSV</button>
+              <button id="xml-to-yaml-btn" type="button" class="btn-chamfer btn-sm">To YAML</button>
+              <button id="xml-escape-btn" type="button" class="btn-chamfer btn-sm">Escape</button>
+              <button id="xml-unescape-btn" type="button" class="btn-chamfer btn-sm">Unescape</button>
+            </div>
+
+            <div class="xml-query-bar">
+              <label for="xml-query-input" class="sr-only">XML Path Query</label>
+              <input id="xml-query-input" type="text" class="field-input" spellcheck="false" placeholder='Path query (e.g. //tool/name or //tool[@id="09"]/category)'>
+              <button id="xml-query-btn" type="button" class="btn-chamfer btn-sm">Run Query</button>
+            </div>
+
+            <div id="xml-status" class="json-status" role="status" aria-live="polite">Ready — paste XML or load an .xml file.</div>
+
+            <div class="dual-pane">
+              <div>
+                <div class="pane-head"><span>INPUT XML</span><span id="xml-in-meta">0 B &middot; 0 lines</span></div>
+                <label for="xml-input" class="sr-only">XML Input</label>
+                <textarea id="xml-input" class="code-area" spellcheck="false" placeholder='<?xml version="1.0" encoding="UTF-8"?>&#10;<suite version="1.1"><tool id="09">XML Editor</tool></suite>'></textarea>
+              </div>
+              <div>
+                <div class="pane-head">
+                  <span id="xml-out-label">OUTPUT (XML)</span>
+                  <div class="toolbar-wrap" style="margin: 0;">
+                    <button id="xml-copy-btn" type="button" class="btn-ghost">Copy</button>
+                    <button id="xml-download-btn" type="button" class="btn-ghost">Download</button>
+                  </div>
+                </div>
+                <label for="xml-output" class="sr-only">XML Output</label>
+                <textarea id="xml-output" class="code-area" spellcheck="false" readonly placeholder="Formatted XML or converted output appears here..."></textarea>
+                <div id="xml-tree" class="json-tree-box" hidden></div>
+              </div>
+            </div>
+          </section>
+
         </main>
       </div>
     </div>
@@ -2619,7 +2727,7 @@
       <h2 id="import-modal-title" class="modal-title">IMPORT WEBSITES</h2>
       <p class="modal-desc">Paste domains or full URLs separated by newlines, commas, or spaces. Duplicates and invalid entries are skipped automatically.</p>
       <label for="import-textarea" class="sr-only">Websites to import</label>
-      <textarea id="import-textarea" class="field-textarea" placeholder="https://www.example.com/page&#10;news.bbc.co.uk&#10;bunkr.ws"></textarea>
+      <textarea id="import-textarea" class="field-textarea" placeholder="https://www.example.com/page&#10;news.bbc.co.uk&#10;pinterest.com"></textarea>
       <label class="check-inline">
         <input type="checkbox" id="import-collapse-subdomains" checked>
         <span>Collapse subdomains to root domain (news.bbc.co.uk &rarr; bbc.co.uk)</span>
@@ -2735,6 +2843,14 @@
           shortcut: 'Alt+8',
           tags: ['markdown', 'gfm', 'github', 'preview', 'editor', 'readme', 'table', 'mermaid', 'docs'],
           description: 'Offline GFM editor & previewer with GitHub themes, alerts, Mermaid SVG, math, and templates.'
+        }),
+        Object.freeze({
+          id: 'xml',
+          name: 'XML Editor',
+          category: 'Data',
+          shortcut: 'Alt+9',
+          tags: ['xml', 'editor', 'format', 'beautify', 'validate', 'minify', 'tree', 'xpath', 'json', 'csv', 'yaml', 'escape'],
+          description: 'Validate, beautify, minify, inspect XML tree, query paths, escape, and convert to JSON/CSV/YAML.'
         })
       ]);
 
@@ -2801,12 +2917,42 @@
       const ALLOWED_SEARCH_TYPES = new Set(['', 'isch', 'nws', 'vid', 'shop']);
 
       const POPULAR_WEBSITES = [
-        'filester.me', 'cyberdrop.me', 'fileditchfiles.st', 'turbo.cr', 'bunkr.ws',
-        'wetransfer.com', 'gofile.io', 'mega.nz', 'pixeldrain.com', 'rapidshare.io',
-        'k2s.cc', '9xbuddy.com', 'web.archive.org', 'kemono.cr', 'coomer.st',
-	'erothots.co', 'erome.com', 'turbovid.cr', 'thothub.to', 'siterips.org',
-	'hqporner.com', 'noodlemagazine.com', 'ukdevilz.com', 'eqporner.com',
-	'cse.google.com/cse?cx=6c02fb377e50d493c', 'xvideos.com', 'spankbang'
+        'google.com', 'youtube.com', 'facebook.com', 'amazon.com', 'wikipedia.org',
+        'reddit.com', 'yahoo.com', 'x.com', 'twitter.com', 'instagram.com',
+        'linkedin.com', 'bing.com', 'ebay.com', 'netflix.com', 'microsoft.com',
+        'apple.com', 'walmart.com', 'pinterest.com', 'quora.com', 'cnn.com',
+        'nytimes.com', 'bbc.com', 'bbc.co.uk', 'theguardian.com', 'forbes.com',
+        'imdb.com', 'twitch.tv', 'fandom.com', 'github.com', 'stackoverflow.com',
+        'medium.com', 'tiktok.com', 'espn.com', 'weather.com', 'craigslist.org',
+        'etsy.com', 'target.com', 'homedepot.com', 'lowes.com', 'bestbuy.com',
+        'costco.com', 'zillow.com', 'realtor.com', 'redfin.com', 'trulia.com',
+        'indeed.com', 'glassdoor.com', 'yelp.com', 'tripadvisor.com', 'booking.com',
+        'expedia.com', 'airbnb.com', 'uber.com', 'doordash.com', 'spotify.com',
+        'soundcloud.com', 'vimeo.com', 'dailymotion.com', 'flickr.com', 'imgur.com',
+        'giphy.com', 'tumblr.com', 'wordpress.com', 'blogger.com', 'wix.com',
+        'squarespace.com', 'shopify.com', 'paypal.com', 'stripe.com', 'chase.com',
+        'bankofamerica.com', 'wellsfargo.com', 'capitalone.com', 'irs.gov', 'usps.com',
+        'ups.com', 'fedex.com', 'nih.gov', 'cdc.gov', 'mayoclinic.org',
+        'webmd.com', 'healthline.com', 'clevelandclinic.org', 'merriam-webster.com', 'dictionary.com',
+        'thesaurus.com', 'britannica.com', 'archive.org', 'goodreads.com', 'rottentomatoes.com',
+        'metacritic.com', 'ign.com', 'gamespot.com', 'polygon.com', 'kotaku.com',
+        'steampowered.com', 'epicgames.com', 'roblox.com', 'minecraft.net', 'chess.com',
+        'npr.org', 'pbs.org', 'apnews.com', 'reuters.com', 'bloomberg.com',
+        'wsj.com', 'washingtonpost.com', 'usatoday.com', 'latimes.com', 'chicagotribune.com',
+        'foxnews.com', 'nbcnews.com', 'cbsnews.com', 'abcnews.go.com', 'cnbc.com',
+        'theverge.com', 'techcrunch.com', 'wired.com', 'arstechnica.com', 'cnet.com',
+        'engadget.com', 'gizmodo.com', 'mashable.com', 'lifehacker.com', 'tomshardware.com',
+        'pcmag.com', 'zdnet.com', 'digitaltrends.com', 'howtogeek.com', 'makeuseof.com',
+        'docs.python.org', 'developer.mozilla.org', 'w3schools.com', 'geeksforgeeks.org', 'npmjs.com',
+        'pypi.org', 'crates.io', 'docs.rs', 'rust-lang.org', 'archlinux.org',
+        'debian.org', 'ubuntu.com', 'kernel.org', 'gnu.org', 'stackexchange.com',
+        'superuser.com', 'serverfault.com', 'askubuntu.com', 'news.ycombinator.com', 'lobste.rs',
+        'huggingface.co', 'arxiv.org', 'scholar.google.com', 'ieee.org', 'acm.org',
+        'nature.com', 'science.org', 'sciencedirect.com', 'springer.com', 'wiley.com',
+        'coursera.org', 'edx.org', 'udemy.com', 'khanacademy.org', 'duolingo.com',
+        'allrecipes.com', 'foodnetwork.com', 'seriouseats.com', 'bonappetit.com',
+        'canva.com', 'figma.com', 'notion.so', 'trello.com', 'slack.com',
+        'discord.com', 'zoom.us', 'dropbox.com', 'drive.google.com', 'icloud.com'
       ].filter((v, i, arr) => arr.indexOf(v) === i);
 
       const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -3196,7 +3342,8 @@
           vtrim: document.getElementById('view-vtrim'),
           vmerge: document.getElementById('view-vmerge'),
           vcrop: document.getElementById('view-vcrop'),
-          md: document.getElementById('view-md')
+          md: document.getElementById('view-md'),
+          xml: document.getElementById('view-xml')
         }
       };
 
@@ -3336,7 +3483,7 @@
           e.preventDefault();
           shellEls.filterInput.focus();
           shellEls.filterInput.select();
-        } else if (e.altKey && /^[1-8]$/.test(e.key)) {
+        } else if (e.altKey && /^[1-9]$/.test(e.key)) {
           const target = TOOL_REGISTRY[Number(e.key) - 1];
           if (target) {
             e.preventDefault();
@@ -3423,7 +3570,7 @@
       function loadSearchState() {
         const storedEx = safeParseSiteArray(storage.getItem(STORAGE_KEYS.exclude));
         const storedIn = safeParseSiteArray(storage.getItem(STORAGE_KEYS.include));
-        searchState.excludeSites = storedEx !== null ? storedEx : [{ url: 'celebrityjihad.com', enabled: true }];
+        searchState.excludeSites = storedEx !== null ? storedEx : [{ url: 'pinterest.com', enabled: true }];
         searchState.includeSites = storedIn !== null ? storedIn : [];
         searchState.activeTab = storage.getItem(STORAGE_KEYS.searchTab) === 'include' ? 'include' : 'exclude';
         const savedType = storage.getItem(STORAGE_KEYS.searchType);
@@ -3783,7 +3930,7 @@
         e.preventDefault();
         hideSuggestions();
         const domain = normalizeDomain(searchEls.siteInput.value);
-        if (!domain) { showToast('Enter a valid domain or URL (e.g., bunkr.ws).', 'error'); searchEls.siteInput.focus(); return; }
+        if (!domain) { showToast('Enter a valid domain or URL (e.g., pinterest.com).', 'error'); searchEls.siteInput.focus(); return; }
         const list = getCurrentSearchList();
         if (list.some((s) => s.url === domain)) { showToast(`"${domain}" is already in this list.`, 'error'); return; }
         list.push({ url: domain, enabled: true });
@@ -6793,6 +6940,834 @@
         mdEls.editor.value = '';
         renderMdWorkspace();
         showToast('Cleared Markdown Studio.', 'success');
+      });
+
+
+      /* =====================================================================
+       * 15B. XML CORE — PURE PARSER, VALIDATOR, FORMATTER, CONVERTER & QUERY
+       * ===================================================================== */
+      function escapeXml(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
+      }
+
+      function unescapeXml(str) {
+        return String(str).replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_m, ent) => {
+          if (ent === 'amp') return '&';
+          if (ent === 'lt') return '<';
+          if (ent === 'gt') return '>';
+          if (ent === 'quot') return '"';
+          if (ent === 'apos') return "'";
+          if (ent.startsWith('#x')) {
+            const cp = parseInt(ent.slice(2), 16);
+            return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
+          }
+          if (ent.startsWith('#')) {
+            const cp = parseInt(ent.slice(1), 10);
+            return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
+          }
+          return _m;
+        });
+      }
+
+      function xmlLineColAt(src, offset) {
+        const clamped = Math.max(0, Math.min(offset, src.length));
+        const slice = src.slice(0, clamped);
+        const lines = slice.split('\n');
+        return { line: lines.length, column: lines[lines.length - 1].length + 1 };
+      }
+
+      function parseXmlDiagnostic(rawInput) {
+        const src = String(rawInput ?? '').replace(/^\uFEFF/, '');
+        if (!src.trim()) {
+          return { ok: false, message: 'Input is empty.', line: 1, column: 1 };
+        }
+
+        const NAME_START = /^[A-Za-z_:]/;
+        const NAME_CHAR = /^[A-Za-z0-9_.:-]/;
+        let i = 0;
+        const len = src.length;
+        const prolog = [];
+        const epilog = [];
+        let root = null;
+        const stack = [];
+        const stats = { elements: 0, attributes: 0, textNodes: 0, comments: 0, cdata: 0, maxDepth: 0 };
+
+        function fail(msg, pos) {
+          const lc = xmlLineColAt(src, pos === undefined ? i : pos);
+          return { ok: false, message: msg, line: lc.line, column: lc.column };
+        }
+
+        function skipWs() {
+          while (i < len && /\s/.test(src[i])) i += 1;
+        }
+
+        function readName() {
+          const start = i;
+          if (i >= len || !NAME_START.test(src[i])) return '';
+          i += 1;
+          while (i < len && NAME_CHAR.test(src[i])) i += 1;
+          return src.slice(start, i);
+        }
+
+        function currentBucket() {
+          if (stack.length > 0) return stack[stack.length - 1].children;
+          return root ? epilog : prolog;
+        }
+
+        while (i < len) {
+          if (src[i] === '<') {
+            if (src.startsWith('<!--', i)) {
+              const start = i;
+              const end = src.indexOf('-->', i + 4);
+              if (end === -1) return fail('Unterminated XML comment (missing -->).', start);
+              const body = src.slice(i + 4, end);
+              if (body.includes('--')) return fail('Invalid "--" sequence inside XML comment.', start + 4);
+              currentBucket().push({ type: 'comment', value: body });
+              stats.comments += 1;
+              i = end + 3;
+            } else if (src.startsWith('<![CDATA[', i)) {
+              const start = i;
+              if (stack.length === 0) return fail('CDATA section is not allowed outside the root element.', start);
+              const end = src.indexOf(']]>', i + 9);
+              if (end === -1) return fail('Unterminated CDATA section (missing ]]>).', start);
+              currentBucket().push({ type: 'cdata', value: src.slice(i + 9, end) });
+              stats.cdata += 1;
+              i = end + 3;
+            } else if (src.startsWith('<?', i)) {
+              const start = i;
+              const end = src.indexOf('?>', i + 2);
+              if (end === -1) return fail('Unterminated processing instruction (missing ?>).', start);
+              const rawPi = src.slice(i + 2, end).trim();
+              const sp = rawPi.search(/\s/);
+              const target = sp === -1 ? rawPi : rawPi.slice(0, sp);
+              const data = sp === -1 ? '' : rawPi.slice(sp).trim();
+              if (!target) return fail('Processing instruction missing target name.', start);
+              currentBucket().push({ type: 'pi', target, data });
+              i = end + 2;
+            } else if (src.startsWith('<!DOCTYPE', i)) {
+              const start = i;
+              if (root) return fail('DOCTYPE declaration must appear before root element.', start);
+              let depth = 0;
+              let j = i + 9;
+              let inQuote = '';
+              while (j < len) {
+                const ch = src[j];
+                if (inQuote) {
+                  if (ch === inQuote) inQuote = '';
+                } else if (ch === '"' || ch === "'") {
+                  inQuote = ch;
+                } else if (ch === '[') {
+                  depth += 1;
+                } else if (ch === ']') {
+                  depth = Math.max(0, depth - 1);
+                } else if (ch === '>' && depth === 0) {
+                  break;
+                }
+                j += 1;
+              }
+              if (j >= len) return fail('Unterminated DOCTYPE declaration.', start);
+              prolog.push({ type: 'doctype', value: src.slice(i + 2, j).trim() });
+              i = j + 1;
+            } else if (src.startsWith('</', i)) {
+              const start = i;
+              i += 2;
+              const closeName = readName();
+              if (!closeName) return fail('Expected closing tag name after "</".', start);
+              skipWs();
+              if (i >= len || src[i] !== '>') return fail(`Expected ">" to close </${closeName}>.`, i);
+              i += 1;
+              if (stack.length === 0) return fail(`Unexpected closing tag </${closeName}> with no matching open tag.`, start);
+              const top = stack.pop();
+              if (top.name !== closeName) {
+                return fail(`Mismatched closing tag </${closeName}>; expected </${top.name}> (opened at line ${top.openLine}).`, start);
+              }
+            } else {
+              const start = i;
+              i += 1;
+              const tagName = readName();
+              if (!tagName) return fail('Invalid or missing element tag name after "<".', start);
+
+              const attrs = [];
+              const attrSeen = new Set();
+              let selfClosing = false;
+
+              while (i < len) {
+                const beforeWs = i;
+                skipWs();
+                if (src.startsWith('/>', i)) {
+                  selfClosing = true;
+                  i += 2;
+                  break;
+                }
+                if (src[i] === '>') {
+                  i += 1;
+                  break;
+                }
+                if (i === beforeWs && attrs.length > 0) {
+                  return fail(`Expected whitespace before attribute in <${tagName}>.`, i);
+                }
+                const attrStart = i;
+                const attrName = readName();
+                if (!attrName) return fail(`Invalid attribute name inside <${tagName}>.`, attrStart);
+                if (attrSeen.has(attrName)) return fail(`Duplicate attribute "${attrName}" on <${tagName}>.`, attrStart);
+                attrSeen.add(attrName);
+                skipWs();
+                if (src[i] !== '=') return fail(`Expected "=" after attribute "${attrName}" on <${tagName}>.`, i);
+                i += 1;
+                skipWs();
+                const quote = src[i];
+                if (quote !== '"' && quote !== "'") return fail(`Attribute "${attrName}" value must be quoted.`, i);
+                i += 1;
+                const valStart = i;
+                while (i < len && src[i] !== quote) {
+                  if (src[i] === '<') return fail(`Unescaped "<" inside attribute "${attrName}" value.`, i);
+                  i += 1;
+                }
+                if (i >= len) return fail(`Unterminated attribute "${attrName}" value on <${tagName}>.`, valStart);
+                const rawVal = src.slice(valStart, i);
+                i += 1;
+                attrs.push({ name: attrName, value: unescapeXml(rawVal) });
+                stats.attributes += 1;
+              }
+
+              if (i > len) return fail(`Unterminated start tag <${tagName}>.`, start);
+              const lc = xmlLineColAt(src, start);
+              const el = { type: 'element', name: tagName, attrs, children: [], openLine: lc.line };
+              stats.elements += 1;
+
+              if (stack.length === 0) {
+                if (root) return fail(`Multiple root elements found (<${root.name}> and <${tagName}>).`, start);
+                root = el;
+              } else {
+                stack[stack.length - 1].children.push(el);
+              }
+
+              const depth = stack.length + 1;
+              if (depth > stats.maxDepth) stats.maxDepth = depth;
+              if (!selfClosing) stack.push(el);
+            }
+          } else {
+            const textStart = i;
+            const nextLt = src.indexOf('<', i);
+            const end = nextLt === -1 ? len : nextLt;
+            const rawText = src.slice(textStart, end);
+            i = end;
+            if (stack.length === 0) {
+              if (rawText.trim().length > 0) {
+                return fail(root ? 'Unexpected text content after root element.' : 'Unexpected text content before root element.', textStart);
+              }
+            } else {
+              if (rawText.includes(']]>')) return fail('Sequence "]]>" is not allowed in element text.', textStart);
+              const decoded = unescapeXml(rawText);
+              if (decoded.trim().length > 0) {
+                stack[stack.length - 1].children.push({ type: 'text', value: decoded });
+                stats.textNodes += 1;
+              }
+            }
+          }
+        }
+
+        if (stack.length > 0) {
+          const unclosed = stack[stack.length - 1];
+          return fail(`Unclosed tag <${unclosed.name}> (opened at line ${unclosed.openLine}).`, len);
+        }
+        if (!root) return fail('No root XML element found.', 0);
+
+        return { ok: true, ast: { type: 'document', prolog, root, epilog }, root, stats };
+      }
+
+      function serializeXmlAttrs(attrs) {
+        if (!attrs || attrs.length === 0) return '';
+        return attrs.map((a) => ` ${a.name}="${escapeXml(a.value)}"`).join('');
+      }
+
+      function formatXml(ast, indentSetting) {
+        const unit = indentSetting === 'tab' ? '\t' : ' '.repeat(Math.max(1, Number(indentSetting) || 2));
+        const lines = [];
+
+        function renderMisc(node, pad) {
+          if (node.type === 'pi') {
+            lines.push(`${pad}<?${node.target}${node.data ? ' ' + node.data : ''}?>`);
+          } else if (node.type === 'comment') {
+            lines.push(`${pad}<!--${node.value}-->`);
+          } else if (node.type === 'doctype') {
+            lines.push(`${pad}<!${node.value}>`);
+          } else if (node.type === 'cdata') {
+            lines.push(`${pad}<![CDATA[${node.value}]]>`);
+          }
+        }
+
+        function renderEl(el, depth) {
+          const pad = unit.repeat(depth);
+          const attrStr = serializeXmlAttrs(el.attrs);
+          if (!el.children || el.children.length === 0) {
+            lines.push(`${pad}<${el.name}${attrStr}/>`);
+            return;
+          }
+          if (el.children.length === 1 && el.children[0].type === 'text') {
+            const val = el.children[0].value.trim();
+            lines.push(`${pad}<${el.name}${attrStr}>${escapeXml(val)}</${el.name}>`);
+            return;
+          }
+          if (el.children.length === 1 && el.children[0].type === 'cdata') {
+            lines.push(`${pad}<${el.name}${attrStr}><![CDATA[${el.children[0].value}]]></${el.name}>`);
+            return;
+          }
+          lines.push(`${pad}<${el.name}${attrStr}>`);
+          el.children.forEach((child) => {
+            if (child.type === 'element') renderEl(child, depth + 1);
+            else if (child.type === 'text') lines.push(`${unit.repeat(depth + 1)}${escapeXml(child.value.trim())}`);
+            else renderMisc(child, unit.repeat(depth + 1));
+          });
+          lines.push(`${pad}</${el.name}>`);
+        }
+
+        (ast.prolog || []).forEach((n) => renderMisc(n, ''));
+        renderEl(ast.root, 0);
+        (ast.epilog || []).forEach((n) => renderMisc(n, ''));
+        return lines.join('\n');
+      }
+
+      function minifyXml(ast) {
+        const parts = [];
+        function emitMisc(node) {
+          if (node.type === 'pi') parts.push(`<?${node.target}${node.data ? ' ' + node.data : ''}?>`);
+          else if (node.type === 'doctype') parts.push(`<!${node.value}>`);
+          else if (node.type === 'cdata') parts.push(`<![CDATA[${node.value}]]>`);
+        }
+        function emitEl(el) {
+          const attrStr = serializeXmlAttrs(el.attrs);
+          if (!el.children || el.children.length === 0) {
+            parts.push(`<${el.name}${attrStr}/>`);
+            return;
+          }
+          parts.push(`<${el.name}${attrStr}>`);
+          el.children.forEach((child) => {
+            if (child.type === 'element') emitEl(child);
+            else if (child.type === 'text') parts.push(escapeXml(child.value.trim()));
+            else if (child.type === 'cdata') parts.push(`<![CDATA[${child.value}]]>`);
+          });
+          parts.push(`</${el.name}>`);
+        }
+        (ast.prolog || []).forEach(emitMisc);
+        emitEl(ast.root);
+        return parts.join('');
+      }
+
+      function xmlElementToObj(el) {
+        const hasAttrs = el.attrs && el.attrs.length > 0;
+        const childEls = (el.children || []).filter((c) => c.type === 'element');
+        const textParts = (el.children || [])
+          .filter((c) => c.type === 'text' || c.type === 'cdata')
+          .map((c) => (c.type === 'text' ? c.value.trim() : c.value))
+          .filter((s) => s.length > 0);
+        const joinedText = textParts.join(' ');
+
+        if (!hasAttrs && childEls.length === 0) {
+          return joinedText;
+        }
+        const obj = {};
+        if (hasAttrs) {
+          obj['@attributes'] = {};
+          el.attrs.forEach((a) => { obj['@attributes'][a.name] = a.value; });
+        }
+        childEls.forEach((child) => {
+          const val = xmlElementToObj(child);
+          if (Object.prototype.hasOwnProperty.call(obj, child.name)) {
+            if (!Array.isArray(obj[child.name])) obj[child.name] = [obj[child.name]];
+            obj[child.name].push(val);
+          } else {
+            obj[child.name] = val;
+          }
+        });
+        if (joinedText) obj['#text'] = joinedText;
+        return obj;
+      }
+
+      function xmlToJson(ast) {
+        const out = {};
+        out[ast.root.name] = xmlElementToObj(ast.root);
+        return out;
+      }
+
+      function xmlToCsv(ast) {
+        const childEls = (ast.root.children || []).filter((c) => c.type === 'element');
+        if (childEls.length === 0) {
+          return { ok: false, error: 'XML -> CSV requires repeating child elements under the root node.' };
+        }
+        const rows = childEls.map((el) => {
+          const row = {};
+          (el.attrs || []).forEach((a) => { row[`@${a.name}`] = a.value; });
+          const subEls = (el.children || []).filter((c) => c.type === 'element');
+          if (subEls.length === 0) {
+            const txt = (el.children || [])
+              .filter((c) => c.type === 'text' || c.type === 'cdata')
+              .map((c) => (c.type === 'text' ? c.value.trim() : c.value))
+              .join(' ');
+            if (txt) row[el.name] = txt;
+          } else {
+            subEls.forEach((sub) => {
+              const val = xmlElementToObj(sub);
+              row[sub.name] = typeof val === 'string' ? val : JSON.stringify(val);
+            });
+          }
+          return row;
+        });
+        return jsonToCsv(rows);
+      }
+
+      function xmlToYaml(ast) {
+        return jsonToYaml(xmlToJson(ast));
+      }
+
+      function queryXmlPath(ast, rawExpr) {
+        const expr = String(rawExpr || '').trim();
+        if (!expr) return { ok: false, error: 'Enter a path query (e.g. //tool/name or /catalog/tool[@id="09"]).', matches: [] };
+
+        const tokens = [];
+        let cursor = 0;
+        while (cursor < expr.length) {
+          let deep = false;
+          if (expr.startsWith('//', cursor)) {
+            deep = true;
+            cursor += 2;
+          } else if (expr[cursor] === '/') {
+            cursor += 1;
+          }
+          let segEnd = cursor;
+          let inBracket = false;
+          let inQuote = '';
+          while (segEnd < expr.length) {
+            const ch = expr[segEnd];
+            if (inQuote) {
+              if (ch === inQuote) inQuote = '';
+            } else if (ch === '"' || ch === "'") {
+              inQuote = ch;
+            } else if (ch === '[') {
+              inBracket = true;
+            } else if (ch === ']') {
+              inBracket = false;
+            } else if (ch === '/' && !inBracket) {
+              break;
+            }
+            segEnd += 1;
+          }
+          const rawSeg = expr.slice(cursor, segEnd).trim();
+          if (rawSeg) tokens.push({ deep, rawSeg });
+          cursor = segEnd;
+        }
+
+        if (tokens.length === 0) return { ok: false, error: 'Invalid path query syntax.', matches: [] };
+
+        function collectDescendants(el, out) {
+          out.push(el);
+          (el.children || []).forEach((c) => { if (c.type === 'element') collectDescendants(c, out); });
+        }
+
+        function matchSegment(el, rawSeg) {
+          const m = rawSeg.match(/^([A-Za-z0-9_.:*-]+)(?:\[@([A-Za-z0-9_.:-]+)(?:=(?:"([^"]*)"|'([^']*)'))?\])?$/);
+          if (!m) return false;
+          const tag = m[1];
+          const attrName = m[2];
+          const attrVal = m[3] !== undefined ? m[3] : m[4];
+          if (tag !== '*' && el.name !== tag) return false;
+          if (!attrName) return true;
+          const found = (el.attrs || []).find((a) => a.name === attrName);
+          if (!found) return false;
+          return attrVal === undefined ? true : found.value === attrVal;
+        }
+
+        let current = [{ type: 'document', children: [ast.root] }];
+        let attrExtract = null;
+
+        for (let tIdx = 0; tIdx < tokens.length; tIdx += 1) {
+          const { deep, rawSeg } = tokens[tIdx];
+          if (rawSeg.startsWith('@')) {
+            attrExtract = rawSeg.slice(1);
+            if (deep) {
+              const all = [];
+              current.forEach((n) => {
+                if (n.type === 'document') collectDescendants(ast.root, all);
+                else collectDescendants(n, all);
+              });
+              current = all;
+            }
+            break;
+          }
+          const next = [];
+          current.forEach((node) => {
+            if (deep) {
+              const pool = [];
+              if (node.type === 'document') collectDescendants(ast.root, pool);
+              else (node.children || []).forEach((c) => { if (c.type === 'element') collectDescendants(c, pool); });
+              pool.forEach((cand) => { if (matchSegment(cand, rawSeg)) next.push(cand); });
+            } else {
+              (node.children || []).forEach((c) => {
+                if (c.type === 'element' && matchSegment(c, rawSeg)) next.push(c);
+              });
+            }
+          });
+          current = next;
+        }
+
+        const matches = [];
+        if (attrExtract) {
+          current.forEach((el) => {
+            const found = (el.attrs || []).find((a) => a.name === attrExtract);
+            if (found) matches.push({ node: `${el.name}/@${found.name}`, value: found.value });
+          });
+        } else {
+          current.forEach((el) => {
+            const text = (el.children || [])
+              .filter((c) => c.type === 'text' || c.type === 'cdata')
+              .map((c) => (c.type === 'text' ? c.value.trim() : c.value))
+              .filter(Boolean)
+              .join(' ');
+            matches.push({ node: `<${el.name}>`, value: text || formatXml({ prolog: [], root: el, epilog: [] }, '2') });
+          });
+        }
+
+        return { ok: true, matches };
+      }
+
+      const XmlCore = Object.freeze({
+        escapeXml,
+        unescapeXml,
+        parseXmlDiagnostic,
+        formatXml,
+        minifyXml,
+        xmlToJson,
+        xmlToCsv,
+        xmlToYaml,
+        queryXmlPath
+      });
+      window.XmlCore = XmlCore;
+
+      /* =====================================================================
+       * 15C. MODULE 9 WIRING — XML EDITOR & VALIDATOR
+       * ===================================================================== */
+      const xmlEls = {
+        fileInput: document.getElementById('xml-file-input'),
+        loadBtn: document.getElementById('xml-load-btn'),
+        sampleBtn: document.getElementById('xml-sample-btn'),
+        clearBtn: document.getElementById('xml-clear-btn'),
+        indentSelect: document.getElementById('xml-indent-select'),
+        formatBtn: document.getElementById('xml-format-btn'),
+        minifyBtn: document.getElementById('xml-minify-btn'),
+        validateBtn: document.getElementById('xml-validate-btn'),
+        treeToggleBtn: document.getElementById('xml-tree-toggle-btn'),
+        treeExpandBtn: document.getElementById('xml-tree-expand-btn'),
+        treeCollapseBtn: document.getElementById('xml-tree-collapse-btn'),
+        toJsonBtn: document.getElementById('xml-to-json-btn'),
+        toCsvBtn: document.getElementById('xml-to-csv-btn'),
+        toYamlBtn: document.getElementById('xml-to-yaml-btn'),
+        escapeBtn: document.getElementById('xml-escape-btn'),
+        unescapeBtn: document.getElementById('xml-unescape-btn'),
+        queryInput: document.getElementById('xml-query-input'),
+        queryBtn: document.getElementById('xml-query-btn'),
+        status: document.getElementById('xml-status'),
+        inMeta: document.getElementById('xml-in-meta'),
+        input: document.getElementById('xml-input'),
+        outLabel: document.getElementById('xml-out-label'),
+        output: document.getElementById('xml-output'),
+        tree: document.getElementById('xml-tree'),
+        copyBtn: document.getElementById('xml-copy-btn'),
+        downloadBtn: document.getElementById('xml-download-btn')
+      };
+
+      const xmlState = { outMode: 'xml', treeVisible: false };
+
+      function setXmlStatus(msg, kind) {
+        xmlEls.status.textContent = msg;
+        xmlEls.status.dataset.state = kind || '';
+      }
+
+      function buildXmlTreeNode(el, isRoot) {
+        const hasChildren = (el.children || []).length > 0;
+        const details = document.createElement('details');
+        details.open = isRoot;
+        details.className = isRoot ? 'xml-tree-root' : 'xml-tree-node';
+
+        const summary = document.createElement('summary');
+        summary.className = 'xml-tree-summary';
+
+        const openSpan = document.createElement('span');
+        openSpan.className = 'xml-tag';
+        openSpan.textContent = `<${el.name}`;
+        summary.appendChild(openSpan);
+
+        (el.attrs || []).forEach((a) => {
+          const sp = document.createTextNode(' ');
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'xml-attr-name';
+          nameSpan.textContent = a.name;
+          const eq = document.createTextNode('=');
+          const valSpan = document.createElement('span');
+          valSpan.className = 'xml-attr-val';
+          valSpan.textContent = `"${a.value}"`;
+          summary.appendChild(sp);
+          summary.appendChild(nameSpan);
+          summary.appendChild(eq);
+          summary.appendChild(valSpan);
+        });
+
+        const closeSpan = document.createElement('span');
+        closeSpan.className = 'xml-tag';
+        closeSpan.textContent = hasChildren ? '>' : '/>';
+        summary.appendChild(closeSpan);
+
+        if (hasChildren && el.children.length === 1 && el.children[0].type === 'text') {
+          const inlineText = document.createElement('span');
+          inlineText.className = 'xml-text';
+          inlineText.textContent = ` ${el.children[0].value.trim()} `;
+          const endTag = document.createElement('span');
+          endTag.className = 'xml-tag';
+          endTag.textContent = `</${el.name}>`;
+          summary.appendChild(inlineText);
+          summary.appendChild(endTag);
+          details.appendChild(summary);
+          return details;
+        }
+
+        details.appendChild(summary);
+        (el.children || []).forEach((child) => {
+          if (child.type === 'element') {
+            details.appendChild(buildXmlTreeNode(child, false));
+          } else if (child.type === 'text') {
+            const div = document.createElement('div');
+            div.className = 'xml-tree-node xml-text';
+            div.textContent = child.value.trim();
+            details.appendChild(div);
+          } else if (child.type === 'comment') {
+            const div = document.createElement('div');
+            div.className = 'xml-tree-node xml-comment';
+            div.textContent = `<!--${child.value}-->`;
+            details.appendChild(div);
+          } else if (child.type === 'cdata') {
+            const div = document.createElement('div');
+            div.className = 'xml-tree-node xml-cdata';
+            div.textContent = `<![CDATA[${child.value}]]>`;
+            details.appendChild(div);
+          }
+        });
+        return details;
+      }
+
+      function renderXmlTree(ast) {
+        xmlEls.tree.innerHTML = '';
+        if (!ast || !ast.root) return;
+        xmlEls.tree.appendChild(buildXmlTreeNode(ast.root, true));
+      }
+
+      function syncXmlTreeVisibility() {
+        xmlEls.output.hidden = xmlState.treeVisible;
+        xmlEls.tree.hidden = !xmlState.treeVisible;
+        xmlEls.treeExpandBtn.hidden = !xmlState.treeVisible;
+        xmlEls.treeCollapseBtn.hidden = !xmlState.treeVisible;
+        xmlEls.treeToggleBtn.textContent = xmlState.treeVisible ? 'Text View' : 'XML Tree';
+      }
+
+      function parseCurrentXml() {
+        const res = parseXmlDiagnostic(xmlEls.input.value);
+        if (!res.ok) {
+          setXmlStatus(`Invalid XML at line ${res.line}, col ${res.column}: ${res.message}`, 'err');
+          return null;
+        }
+        return res;
+      }
+
+      function setXmlOutput(text, mode, astForTree) {
+        xmlState.outMode = mode;
+        xmlEls.output.value = text;
+        xmlEls.outLabel.textContent = `OUTPUT (${mode.toUpperCase()})`;
+        if (astForTree) renderXmlTree(astForTree);
+        syncXmlTreeVisibility();
+      }
+
+      xmlEls.input.addEventListener('input', () => {
+        const val = xmlEls.input.value;
+        const bytes = new TextEncoder().encode(val).length;
+        const lineCount = val ? val.split('\n').length : 0;
+        xmlEls.inMeta.textContent = `${bytes} B \u00B7 ${lineCount} lines`;
+      });
+
+      xmlEls.loadBtn.addEventListener('click', () => xmlEls.fileInput.click());
+      xmlEls.fileInput.addEventListener('change', () => {
+        const file = xmlEls.fileInput.files && xmlEls.fileInput.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          xmlEls.input.value = String(reader.result || '');
+          xmlEls.input.dispatchEvent(new Event('input'));
+          xmlEls.formatBtn.click();
+        };
+        reader.readAsText(file);
+        xmlEls.fileInput.value = '';
+      });
+
+      xmlEls.sampleBtn.addEventListener('click', () => {
+        const sample = [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<!-- 4ndr0suite 3lectric6lass module catalog -->',
+          '<suite name="4NDR0SUITE" spec="3lectric6lass-v1.1" offline="true">',
+          '  <tool id="01" category="Search">',
+          '    <name>Custom Search</name>',
+          '    <shortcut>Alt+1</shortcut>',
+          '  </tool>',
+          '  <tool id="04" category="Data">',
+          '    <name>JSON Formatter</name>',
+          '    <shortcut>Alt+4</shortcut>',
+          '  </tool>',
+          '  <tool id="09" category="Data">',
+          '    <name>XML Editor &amp; Validator</name>',
+          '    <shortcut>Alt+9</shortcut>',
+          '    <notes><![CDATA[Supports <tags>, &entities;, XPath queries, and JSON/CSV/YAML export.]]></notes>',
+          '  </tool>',
+          '</suite>'
+        ].join('\n');
+        xmlEls.input.value = sample;
+        xmlEls.input.dispatchEvent(new Event('input'));
+        xmlEls.formatBtn.click();
+      });
+
+      xmlEls.clearBtn.addEventListener('click', () => {
+        xmlEls.input.value = '';
+        xmlEls.output.value = '';
+        xmlEls.tree.innerHTML = '';
+        xmlEls.queryInput.value = '';
+        xmlEls.inMeta.textContent = '0 B \u00B7 0 lines';
+        setXmlStatus('Cleared XML workspace.', '');
+      });
+
+      xmlEls.formatBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        const out = formatXml(parsed.ast, xmlEls.indentSelect.value);
+        setXmlOutput(out, 'xml', parsed.ast);
+        setXmlStatus(`Valid XML \u2014 formatted (${parsed.stats.elements} elements, depth ${parsed.stats.maxDepth}).`, 'ok');
+      });
+
+      xmlEls.minifyBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        const out = minifyXml(parsed.ast);
+        setXmlOutput(out, 'xml', parsed.ast);
+        setXmlStatus(`Valid XML \u2014 minified (${out.length} chars).`, 'ok');
+      });
+
+      xmlEls.validateBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        renderXmlTree(parsed.ast);
+        setXmlStatus(`Valid XML \u2014 root <${parsed.root.name}>, ${parsed.stats.elements} elements, ${parsed.stats.attributes} attrs, depth ${parsed.stats.maxDepth}.`, 'ok');
+      });
+
+      xmlEls.treeToggleBtn.addEventListener('click', () => {
+        xmlState.treeVisible = !xmlState.treeVisible;
+        if (xmlState.treeVisible) {
+          const parsed = parseCurrentXml();
+          if (parsed) renderXmlTree(parsed.ast);
+        }
+        syncXmlTreeVisibility();
+      });
+
+      xmlEls.treeExpandBtn.addEventListener('click', () => {
+        xmlEls.tree.querySelectorAll('details').forEach((d) => { d.open = true; });
+      });
+
+      xmlEls.treeCollapseBtn.addEventListener('click', () => {
+        xmlEls.tree.querySelectorAll('details').forEach((d, idx) => { d.open = idx === 0; });
+      });
+
+      xmlEls.toJsonBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        xmlState.treeVisible = false;
+        const out = formatJson(xmlToJson(parsed.ast), xmlEls.indentSelect.value);
+        setXmlOutput(out, 'json', parsed.ast);
+        setXmlStatus('Converted XML to JSON.', 'ok');
+      });
+
+      xmlEls.toCsvBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        const res = xmlToCsv(parsed.ast);
+        if (!res.ok) {
+          setXmlStatus(res.error, 'err');
+          return;
+        }
+        xmlState.treeVisible = false;
+        setXmlOutput(res.output, 'csv', parsed.ast);
+        setXmlStatus('Converted XML child records to RFC 4180 CSV.', 'ok');
+      });
+
+      xmlEls.toYamlBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        xmlState.treeVisible = false;
+        setXmlOutput(xmlToYaml(parsed.ast), 'yaml', parsed.ast);
+        setXmlStatus('Converted XML to YAML.', 'ok');
+      });
+
+      xmlEls.escapeBtn.addEventListener('click', () => {
+        const raw = xmlEls.input.value;
+        if (!raw) return setXmlStatus('Input is empty.', 'err');
+        xmlState.treeVisible = false;
+        setXmlOutput(escapeXml(raw), 'txt');
+        setXmlStatus('Escaped XML special characters.', 'ok');
+      });
+
+      xmlEls.unescapeBtn.addEventListener('click', () => {
+        const raw = xmlEls.input.value;
+        if (!raw) return setXmlStatus('Input is empty.', 'err');
+        xmlState.treeVisible = false;
+        setXmlOutput(unescapeXml(raw), 'txt');
+        setXmlStatus('Unescaped XML entities.', 'ok');
+      });
+
+      xmlEls.queryBtn.addEventListener('click', () => {
+        const parsed = parseCurrentXml();
+        if (!parsed) return;
+        const res = queryXmlPath(parsed.ast, xmlEls.queryInput.value);
+        if (!res.ok) {
+          setXmlStatus(res.error, 'err');
+          return;
+        }
+        xmlState.treeVisible = false;
+        const out = res.matches.length
+          ? res.matches.map((m, idx) => `[${idx + 1}] ${m.node}: ${m.value}`).join('\n')
+          : '(no matches)';
+        setXmlOutput(out, 'txt', parsed.ast);
+        setXmlStatus(`Path query matched ${res.matches.length} node(s).`, 'ok');
+      });
+
+      xmlEls.queryInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          xmlEls.queryBtn.click();
+        }
+      });
+
+      xmlEls.copyBtn.addEventListener('click', async () => {
+        if (!xmlEls.output.value) return showToast('No output to copy.', 'error');
+        try {
+          await navigator.clipboard.writeText(xmlEls.output.value);
+          showToast('Copied XML output to clipboard.', 'success');
+        } catch (_err) {
+          showToast('Clipboard write blocked.', 'error');
+        }
+      });
+
+      xmlEls.downloadBtn.addEventListener('click', () => {
+        if (!xmlEls.output.value) return showToast('No output to download.', 'error');
+        const ext = xmlState.outMode === 'json' ? 'json' : (xmlState.outMode === 'csv' ? 'csv' : (xmlState.outMode === 'yaml' ? 'yaml' : (xmlState.outMode === 'txt' ? 'txt' : 'xml')));
+        triggerBlobDownload(new Blob([xmlEls.output.value], { type: 'text/plain;charset=utf-8' }), `document.${ext}`);
+        showToast(`Downloaded document.${ext}.`, 'success');
       });
 
       /* =====================================================================
