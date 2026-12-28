@@ -184,5 +184,36 @@ else
     fail_case "NVM stale default alias warning missing"
 fi
 
+# Case 4: When config.json pins .node_version matching default alias, do not emit stale-default warning.
+c4="$tmp_root/c4"
+nvm4="$c4/home/.local/share/nvm"
+command mkdir -p "$c4/pkg" "$c4/bin" "$c4/work" "$c4/home/.config/4ndr0service" "$nvm4/alias" \
+    "$nvm4/versions/node/v22.11.0/bin" \
+    "$nvm4/versions/node/v26.15.0/bin"
+printf '22.11.0\n' >"$nvm4/alias/default"
+printf '{"node_version":"22.11.0"}\n' >"$c4/home/.config/4ndr0service/config.json"
+cat >"$c4/pkg/common.sh" <<'COMMON4'
+#!/usr/bin/env bash
+# 4ndr0service suite sentinel (canonical resolver contract, v1.5.1)
+export CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/4ndr0service/config.json"
+run_bounded() { shift 2; "$@"; }
+COMMON4
+command cp "$source_file" "$c4/pkg/prunesys"
+command chmod +x "$c4/pkg/prunesys"
+
+set +e
+out4="$(cd "$c4/work" && HOME="$c4/home" XDG_CONFIG_HOME="$c4/home/.config" \
+    XDG_CACHE_HOME="$c4/home/.cache" XDG_DATA_HOME="$c4/home/.local/share" \
+    NVM_DIR="$nvm4" PRUNESYS_NVM_KEEP_MAJORS=2 PATH="$c4/bin:/usr/bin:/bin" \
+    command bash "$c4/pkg/prunesys" 2>&1)"
+rc4=$?
+set -e
+
+if [[ "$rc4" -eq 0 && -d "$nvm4/versions/node/v22.11.0" && "$out4" != *"is behind latest installed"* ]]; then
+    pass_case "NVM default matching config.json .node_version suppresses false stale-default warning"
+else
+    fail_case "NVM default matching config.json .node_version still warned or failed (rc=$rc4)"
+fi
+
 printf 'GUPv5.3.1 prunesys runtime proof: %d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -192,12 +192,21 @@ prune_nvm_versions() {
     done
 
     # 3. Protect default alias and warn if behind latest installed stable
+    #    (unless default_ver intentionally matches config.json .node_version pin)
+    local cfg_pin=""
+    if [[ -n "${CONFIG_FILE:-}" && -f "${CONFIG_FILE}" ]] && command -v jq >/dev/null 2>&1; then
+        cfg_pin="$(jq -r '.node_version // empty' "${CONFIG_FILE}" 2>/dev/null || true)"
+    fi
     local default_ver=""
     if [[ -f "${nvm_root}/alias/default" ]]; then
         default_ver="$(resolve_nvm_target "$nvm_root" "default" "${installed[@]}")"
         if [[ -n "$default_ver" ]]; then
             keep["$default_ver"]=1
-            if [[ -n "$latest_stable" && "$default_ver" != "$latest_stable" ]]; then
+            local pinned_ver=""
+            if [[ -n "$cfg_pin" && "$cfg_pin" != "lts/*" && "$cfg_pin" != "node" && "$cfg_pin" != "stable" ]]; then
+                pinned_ver="$(resolve_nvm_target "$nvm_root" "$cfg_pin" "${installed[@]}")"
+            fi
+            if [[ -n "$latest_stable" && "$default_ver" != "$latest_stable" && "$default_ver" != "$pinned_ver" ]]; then
                 echo "[WARN] NVM default alias (${default_ver}) is behind latest installed (${latest_stable}); run 'nvm alias default ${latest_stable}' to advance."
             fi
         fi
