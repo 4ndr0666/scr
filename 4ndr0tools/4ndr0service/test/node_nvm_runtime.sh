@@ -199,6 +199,42 @@ c4_rc="${c4_rc:-0}"
 assert_ok "keyid error triggers single-shot corepack@latest upgrade, enable, and retry" \
     bash -c '[[ "$1" -eq 0 && "$3" == *"keyid"* ]] && [[ "$(cat "$2/prepare_count")" -eq 2 ]] && grep -q "npm install -g corepack@latest" "$2/calls" && grep -q "corepack enable" "$2/calls"' _ "$c4_rc" "$TMP/c4/log" "$c4_out"
 
+# ── Case 4b: keyid error printed to STDOUT (clipanion/corepack real behavior)
+mkdir -p "$TMP/c4b/bin" "$TMP/c4b/log"
+: >"$TMP/c4b/log/calls"
+cat >"$TMP/c4b/bin/npm" <<EOF
+#!/usr/bin/env bash
+printf 'npm %s\n' "\$*" >>"$TMP/c4b/log/calls"
+exit 0
+EOF
+cat >"$TMP/c4b/bin/corepack" <<EOF
+#!/usr/bin/env bash
+printf 'corepack %s\n' "\$*" >>"$TMP/c4b/log/calls"
+if [[ "\$1" == "prepare" ]]; then
+    count_file="$TMP/c4b/log/prepare_count"
+    n=0
+    [[ -f "\$count_file" ]] && n=\$(cat "\$count_file")
+    n=\$((n + 1))
+    echo "\$n" >"\$count_file"
+    if [[ "\$n" -eq 1 ]]; then
+        echo "Internal Error: Cannot find matching keyid: {\"signatures\":[{\"keyid\":\"SHA256:stdout\"}]}"
+        exit 1
+    fi
+fi
+exit 0
+EOF
+chmod +x "$TMP/c4b/bin/npm" "$TMP/c4b/bin/corepack"
+c4b_out="$(
+    export PKG_PATH="$TMP/c3/service"
+    export PATH="$TMP/c4b/bin:/usr/bin:/bin"
+    # shellcheck source=/dev/null
+    source "$TMP/c3/service/service/optimize_node.sh"
+    _activate_corepack_tool "pnpm@latest" 2>&1
+)" || c4b_rc=$?
+c4b_rc="${c4b_rc:-0}"
+assert_ok "stdout keyid error triggers single-shot corepack@latest upgrade, enable, and retry" \
+    bash -c '[[ "$1" -eq 0 && "$3" == *"keyid"* ]] && [[ "$(cat "$2/prepare_count")" -eq 2 ]] && grep -q "npm install -g corepack@latest" "$2/calls" && grep -q "corepack enable" "$2/calls"' _ "$c4b_rc" "$TMP/c4b/log" "$c4b_out"
+
 # ── Case 5 (Ticket 02): non-keyid error surfaces stderr <=240 chars, no retry
 mkdir -p "$TMP/c5/bin" "$TMP/c5/log"
 : >"$TMP/c5/log/calls"
