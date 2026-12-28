@@ -233,7 +233,7 @@ c4b_out="$(
 )" || c4b_rc=$?
 c4b_rc="${c4b_rc:-0}"
 assert_ok "stdout keyid error triggers single-shot corepack@latest upgrade, enable, and retry" \
-    bash -c '[[ "$1" -eq 0 && "$3" == *"keyid"* ]] && [[ "$(cat "$2/prepare_count")" -eq 2 ]] && grep -q "npm install -g corepack@latest" "$2/calls" && grep -q "corepack enable" "$2/calls"' _ "$c4b_rc" "$TMP/c4b/log" "$c4b_out"
+    bash -c '[[ "$1" -eq 0 && "$3" == *"keyid"* && "$3" == *"Corepack recovered and activated: pnpm@latest"* ]] && [[ "$(cat "$2/prepare_count")" -eq 2 ]] && grep -q "npm install -g corepack@latest" "$2/calls" && grep -q "corepack enable" "$2/calls"' _ "$c4b_rc" "$TMP/c4b/log" "$c4b_out"
 
 # ── Case 5 (Ticket 02): non-keyid error surfaces stderr <=240 chars, no retry
 mkdir -p "$TMP/c5/bin" "$TMP/c5/log"

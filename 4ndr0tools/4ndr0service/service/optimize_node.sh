@@ -110,6 +110,11 @@ _activate_corepack_tool() {
         : >"$err_file"
         if run_bounded 300 "corepack prepare ${spec}" bash -c 'corepack prepare "$1" --activate >"$2" 2>&1' _ "$spec" "$err_file"; then
             rm -f -- "$err_file"
+            if (( attempt > 1 )); then
+                log_success "Corepack recovered and activated: ${spec}"
+            else
+                log_success "Corepack activated: ${spec}"
+            fi
             return 0
         else
             rc=$?
