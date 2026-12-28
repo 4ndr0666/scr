@@ -97,7 +97,7 @@ _run_canonical_ghost_clean() {
         # shellcheck source=/dev/null
         source "$PKG_PATH/ascension.sh"
     fi
-    _run_canonical_ghost_clean "$target_ver"
+    clean_pip_ghosts "$target_ver"
 }
 
 optimize_python_service() {
@@ -180,7 +180,7 @@ optimize_python_service() {
     fi
 
     # Integrated Ghost Exorcism (after pyenv baseline is ready)
-    clean_pip_ghosts "$target_ver"
+    _run_canonical_ghost_clean "$target_ver"
 
     # 4. Global Hive Initialization — MUST precede tool injection (D-06 FIX).
     #    pipx resolves its python executable through the Ghost Link path;
@@ -194,7 +194,12 @@ optimize_python_service() {
         log_info "Main Hive venv present: $hive_main"
     fi
 
-    # 5. Pipx Isolation & Tool Sync
+    # 5. Dead Python Shim Exorcism & Pipx Isolation
+    # Sweep both $BIN_DIR ($HOME/.local/bin) and $PIPX_BIN_DIR unconditionally so
+    # sibling stale-pyenv wrappers (e.g. register-python-argcomplete, userpath,
+    # pipx) cannot shadow /usr/bin/* even when /usr/bin/pipx itself is healthy.
+    sweep_dead_python_shims repair
+
     if ! command -v pipx &>/dev/null; then
         log_warn "Pipx absent. Executing PEP-668 compliant bootstrap..."
         if command -v pacman &>/dev/null; then
@@ -212,9 +217,11 @@ optimize_python_service() {
     # Detect and repair before attempting any tool work.
     if ! pipx --version &>/dev/null 2>&1; then
         log_warn "pipx interpreter broken (stale pyenv path in shebang). Reinstalling..."
-        rm -f "${PIPX_BIN_DIR:-$HOME/.local/bin}/pipx" 2>/dev/null || true
+        rm -f "${PIPX_BIN_DIR:-$HOME/.local/bin}/pipx" "${BIN_DIR:-$HOME/.local/bin}/pipx" 2>/dev/null || true
+        hash -r 2>/dev/null || true
         if command -v pacman &>/dev/null; then
             if run_bounded 600 "pacman python-pipx reinstall" sudo pacman -S --needed --noconfirm python-pipx; then
+                hash -r 2>/dev/null || true
                 log_success "pipx reinstalled via pacman."
             else
                 log_error "pacman reinstall of pipx failed — reinstall manually."

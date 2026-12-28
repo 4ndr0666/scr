@@ -67,7 +67,8 @@ clean_pip_ghosts() {
     log_psi "Initiating Ghost Exorcism Protocol on Python ${1:-3.14.6}"
 
     local py_version="${1:-3.14.6}"
-    local site_pkgs="${USER_HOME}/.local/share/pyenv/versions/${py_version}/lib/python${py_version%.*}/site-packages"
+    local pyenv_base="${PYENV_ROOT:-${USER_HOME}/.local/share/pyenv}"
+    local site_pkgs="${pyenv_base}/versions/${py_version}/lib/python${py_version%.*}/site-packages"
 
     if [[ ! -d "$site_pkgs" ]]; then
         log_warn "Site-packages not found at $site_pkgs — skipping ghost clean"
@@ -104,7 +105,7 @@ clean_pip_ghosts() {
 
         if [[ ! -w "$site_pkgs" ]]; then
             "${_chown_cmd[@]}" "${REAL_USER}:${REAL_USER}" \
-                "${USER_HOME}/.local/share/pyenv/versions/${py_version}" 2>/dev/null || { local rc=$?; log_error "Failed reclaiming Python ownership"; return "$rc"; }
+                "${pyenv_base}/versions/${py_version}" 2>/dev/null || { local rc=$?; log_error "Failed reclaiming Python ownership"; return "$rc"; }
         fi
 
         log_info "Corruption detected — purging pip cache and reinstalling build tools..."

@@ -224,7 +224,12 @@ run_verification() {
         fi
     done
 
-    # ── 3. Toolchain Presence ────────────────────────────────────────────────
+    # ── 3. Toolchain Presence & Dead-Shebang Shim Audit ──────────────────────
+    if [[ "$fix_mode" == "true" ]]; then
+        sweep_dead_python_shims repair
+    else
+        sweep_dead_python_shims audit
+    fi
     for tool in "${req_tools[@]}"; do
         if ! command -v "$tool" &>/dev/null; then
             log_warn "Missing toolchain vector: $tool"

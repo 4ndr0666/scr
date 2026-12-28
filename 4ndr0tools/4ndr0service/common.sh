@@ -204,6 +204,65 @@ pipx_package_is_installed() {
     awk -v package="$package" '$1 == package { found=1 } END { exit !found }' <<< "$inventory"
 }
 
+# Sweep executable files in $BIN_DIR and $PIPX_BIN_DIR for dead shebangs
+# (e.g. stale #!/.../pyenv/versions/<removed>/bin/python3 wrappers that shadow
+# /usr/bin/* after a pyenv upgrade).
+#   mode=audit  : report every dead shebang without modifying disk.
+#   mode=repair : delete dead Python/pyenv/pipx/venv shims and run `hash -r`;
+#                 non-Python dead shebangs are logged for manual review.
+sweep_dead_python_shims() {
+    local mode="${1:-audit}"
+    local -a scan_dirs=()
+    local d
+    for d in "${BIN_DIR:-$HOME/.local/bin}" "${PIPX_BIN_DIR:-$HOME/.local/bin}"; do
+        [[ -n "$d" && -d "$d" ]] || continue
+        local seen=0 existing
+        for existing in "${scan_dirs[@]:-}"; do
+            if [[ "$existing" == "$d" ]]; then
+                seen=1
+                break
+            fi
+        done
+        (( seen == 0 )) && scan_dirs+=("$d")
+    done
+
+    local removed=0 found=0 f first interp
+    for d in "${scan_dirs[@]:-}"; do
+        [[ -n "$d" ]] || continue
+        while IFS= read -r -d '' f; do
+            [[ -f "$f" && -x "$f" ]] || continue
+            IFS= read -r first < "$f" 2>/dev/null || continue
+            [[ "$first" == '#!'* ]] || continue
+            interp="${first#\#!}"
+            interp="${interp#"${interp%%[![:space:]]*}"}"
+            interp="${interp%%[[:space:]]*}"
+            [[ -n "$interp" ]] || continue
+            if [[ ! -x "$interp" ]]; then
+                ((found++)) || true
+                if [[ "$mode" == "repair" ]]; then
+                    case "$interp" in
+                        *pyenv*|*virtualenv*|*pipx*|*python*)
+                            rm -f -- "$f"
+                            ((removed++)) || true
+                            log_warn "Removed dead Python shim: $f (stale interpreter: $interp)"
+                            ;;
+                        *)
+                            log_warn "Dead non-Python shebang left untouched: $f -> $first"
+                            ;;
+                    esac
+                else
+                    log_warn "Dead interpreter shebang: $f -> $first"
+                fi
+            fi
+        done < <(find "$d" -maxdepth 1 \( -type f -o -type l \) -print0 2>/dev/null)
+    done
+
+    if (( removed > 0 )); then
+        hash -r 2>/dev/null || true
+    fi
+    return 0
+}
+
 handle_error() {
     local exit_code="${3:-$?}"
     local line_no="$1"

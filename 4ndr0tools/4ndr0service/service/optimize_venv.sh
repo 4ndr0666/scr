@@ -74,7 +74,11 @@ optimize_venv_service() {
         fi
     fi
 
-    # 1. Global Hive Maintenance
+    # 1. Global Hive Maintenance (recreate if absent or backing interpreter was removed)
+    if [[ -d "$VENV_PATH" ]] && ! "$VENV_PATH/bin/python" --version >/dev/null 2>&1; then
+        log_warn "Main Hive venv interpreter broken at $VENV_PATH — recreating on active Python..."
+        rm -rf -- "$VENV_PATH"
+    fi
     if [[ ! -d "$VENV_PATH" ]]; then
         log_info "Initializing Main Hive Venv: $VENV_PATH"
         ensure_dir "$VENV_HOME"
@@ -92,7 +96,7 @@ optimize_venv_service() {
         run_bounded 300 "Hive pip upgrade" pip install --upgrade pip || log_warn "Hive Pip upgrade suppressed (Check network/build)."
         deactivate
     else
-        log_warn "Could not activate venv at $VENV_PATH — skipping pip upgrade. Venv may be corrupted; run with --fix to recreate."
+        log_warn "Could not activate venv at $VENV_PATH — skipping pip upgrade. Remove $VENV_PATH and re-run optimize_venv.sh to recreate."
     fi
 
     # Rehash runtimes to acknowledge new Hive binaries
