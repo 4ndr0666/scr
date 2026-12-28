@@ -13,3 +13,6 @@ Root `AGENTS.md` remains active and untouched. This file records `4ndr0neering-v
 - **Dynamic-Build Guard:** No generated root `README.md`; preserve leaf Makefiles under `install/scrapy/` and `suckless/`
 - **Shell Test Matrix:** Run `4ndr0service` runtime proofs under both clean env and host-exported `PYENV_ROOT`, `PIPX_HOME`, `PIPX_BIN_DIR`, and `XDG_*`
 - **Repo Hygiene Delegation:** Delegate GitHub community-health, CodeQL, Dependabot, rulesets, and live audits to `gh 4ndr0repo` (`scaffold` / `harden` / `audit`)
+- **Shellcheck & Bash Patching:** Use raw strings (`r'''...'''`) or quoted heredocs when emitting Bash from Python, assert on every captured test output variable (zero unused `*_out`), and treat host `shellcheck -S warning` as a mandatory pre-push gate when the sandbox lacks `shellcheck`
+- **4ndr0service Test Fixtures:** `common.sh:90` unconditionally sets `CONFIG_FILE="${XDG_CONFIG_HOME}/4ndr0service/config.json"` on source; stage test configs at that XDG path instead of exporting `CONFIG_FILE`
+- **Handoff Base Hygiene:** Push local `main` commits (including `GLOSSARY.md` and `docs/adr/*`) before opening a fresh execution window so patches base cleanly on `origin/main`
