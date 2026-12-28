@@ -447,6 +447,61 @@ load_config() {
     fi
 }
 
+
+# Read-only audit comparing configured config.json .node_version pin against
+# the active node runtime and NVM default alias. Never mutates config.json or
+# nvm aliases; emits a warning when drift is detected and returns 0.
+check_node_version_drift() {
+    local cfg="${CONFIG_FILE:-}"
+    local pin="lts/*"
+    if [[ -n "$cfg" && -f "$cfg" ]] && command -v jq &>/dev/null; then
+        pin=$(jq -r '.node_version // "lts/*"' "$cfg" 2>/dev/null || echo "lts/*")
+    fi
+
+    local active=""
+    if command -v node &>/dev/null; then
+        active=$(node --version 2>/dev/null || true)
+    fi
+
+    local nvm_dir="${NVM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/nvm}"
+    local alias_default=""
+    if [[ -f "${nvm_dir}/alias/default" ]]; then
+        alias_default=$(head -n1 -- "${nvm_dir}/alias/default" 2>/dev/null || true)
+    fi
+
+    if [[ -z "$active" ]]; then
+        log_warn "Node runtime drift audit: configured pin=${pin}, active=missing (read-only; no change applied)."
+        return 0
+    fi
+
+    local active_clean="${active#v}"
+    local pin_clean="${pin#v}"
+    local active_major="${active_clean%%.*}"
+    local pin_major="${pin_clean%%.*}"
+
+    if [[ "$pin" != "lts/*" && "$pin" != "node" && "$pin" != "stable" ]]; then
+        if [[ "$pin_clean" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            if [[ "$pin_clean" == *.* ]]; then
+                if [[ "$active_clean" != "$pin_clean" && "$active_clean" != "${pin_clean}."* ]]; then
+                    log_warn "Node version drift detected: config.json pin=${pin}, active=${active}${alias_default:+, nvm_default=${alias_default}} (read-only; run nvm install or update config.json manually)."
+                    return 0
+                fi
+            elif [[ "$active_major" != "$pin_major" ]]; then
+                log_warn "Node version drift detected: config.json pin=${pin}, active=${active}${alias_default:+, nvm_default=${alias_default}} (read-only; run nvm install or update config.json manually)."
+                return 0
+            fi
+        fi
+    fi
+
+    if [[ -n "$alias_default" && "$alias_default" != "$pin" && "$alias_default" != "$active" ]]; then
+        local def_clean="${alias_default#v}"
+        if [[ "$def_clean" =~ ^[0-9]+(\.[0-9]+){0,2}$ && "${def_clean%%.*}" != "$active_major" ]]; then
+            log_warn "Node alias drift detected: nvm_default=${alias_default}, active=${active}, pin=${pin} (read-only; no change applied)."
+        fi
+    fi
+    return 0
+}
+
 # =============================================================================
 # 8. SHELL CONFIG UTILS
 # =============================================================================

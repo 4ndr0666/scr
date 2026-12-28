@@ -239,6 +239,9 @@ run_verification() {
         fi
     done
 
+    if declare -f check_node_version_drift >/dev/null 2>&1; then
+        check_node_version_drift
+    fi
     log_success "Environment Audit Complete."
 }
 

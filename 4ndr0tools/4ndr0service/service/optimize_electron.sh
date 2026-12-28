@@ -66,6 +66,18 @@ optimize_electron_service() {
     # 1. Dependency Validation (Hive Logic)
     # Always source NVM first when present so global npm installs target the user-owned
     # NVM prefix rather than root-owned /usr/bin/npm (EACCES).
+    local -a conflicting_vars=(PREFIX NPM_CONFIG_PREFIX npm_config_prefix NPM_CONFIG_GLOBALCONFIG)
+    local _var _unset_any=false
+    for _var in "${conflicting_vars[@]}"; do
+        if [[ -n "${!_var:-}" ]]; then
+            log_warn "Detected ${_var}="${!_var}" in environment — unsetting for NVM compatibility."
+            unset "$_var"
+            _unset_any=true
+        fi
+    done
+    if [[ "$_unset_any" == "true" ]]; then
+        log_info "Electron NVM prefix environment sanitized."
+    fi
     _load_nvm_context || true
     if ! command -v npm &>/dev/null; then
         log_error "NPM not found. Hive Node.js must be optimized first."

@@ -139,6 +139,7 @@ optimize_nvm_service() {
         log_warn "nvm alias default failed for $node_ver — the runtime itself is installed."
     fi
 
+    check_node_version_drift
     log_success "NVM Synchronization Complete."
 }
 

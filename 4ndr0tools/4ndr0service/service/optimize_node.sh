@@ -63,6 +63,81 @@ _load_nvm_context() {
     return 1
 }
 
+
+_ensure_corepack_ready() {
+    local node_major=0
+    if command -v node &>/dev/null; then
+        local nver
+        nver=$(node --version 2>/dev/null || true)
+        nver="${nver#v}"
+        if [[ "${nver%%.*}" =~ ^[0-9]+$ ]]; then
+            node_major="${nver%%.*}"
+        fi
+    fi
+
+    if ! command -v corepack &>/dev/null; then
+        if (( node_major >= 25 )) && command -v npm &>/dev/null; then
+            log_info "Node ${node_major} detected without bundled corepack; bootstrapping corepack@latest..."
+            if ! run_bounded 180 "npm install -g corepack@latest" npm install -g corepack@latest; then
+                log_warn "Failed to bootstrap corepack@latest on Node ${node_major}."
+                return 1
+            fi
+            hash -r 2>/dev/null || true
+        else
+            return 1
+        fi
+    fi
+
+    if command -v corepack &>/dev/null; then
+        run_bounded 120 "corepack enable" corepack enable || {
+            log_warn "corepack enable failed."
+            return 1
+        }
+        hash -r 2>/dev/null || true
+        log_info "Corepack shims refreshed."
+        return 0
+    fi
+    return 1
+}
+
+_activate_corepack_tool() {
+    local spec="$1"
+    local err_file rc=0 attempt=0
+    err_file=$(mktemp) || return 1
+
+    while (( attempt < 2 )); do
+        attempt=$((attempt + 1))
+        : >"$err_file"
+        if run_bounded 300 "corepack prepare ${spec}" corepack prepare "$spec" --activate 2>"$err_file"; then
+            rm -f -- "$err_file"
+            return 0
+        else
+            rc=$?
+        fi
+
+        local err_raw err_snip
+        err_raw=$(tr '\r\n' '  ' <"$err_file" 2>/dev/null || true)
+        err_snip="${err_raw:0:240}"
+
+        if (( attempt == 1 )) && [[ "$err_raw" == *"Cannot find matching keyid"* ]]; then
+            log_warn "Corepack keyid mismatch for ${spec}; attempting single-shot corepack@latest recovery..."
+            if command -v npm &>/dev/null && run_bounded 180 "npm install -g corepack@latest" npm install -g corepack@latest; then
+                hash -r 2>/dev/null || true
+                run_bounded 120 "corepack enable" corepack enable || log_warn "corepack enable failed during keyid recovery."
+                hash -r 2>/dev/null || true
+                continue
+            fi
+        fi
+
+        log_warn "corepack prepare ${spec} failed (rc=${rc}): ${err_snip:-<no stderr>}"
+        rm -f -- "$err_file"
+        return "$rc"
+    done
+
+    rm -f -- "$err_file"
+    return "$rc"
+}
+
 optimize_node_service() {
     log_info "Synchronizing Node.js Matrix..."
 
@@ -94,11 +169,8 @@ optimize_node_service() {
     rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/node/corepack" 2>/dev/null || true
     rm -rf "$HOME/.npm/_npx" 2>/dev/null || true
 
-    # Enable corepack shims BEFORE syncing global tools
-    if command -v corepack &>/dev/null; then
-        run_bounded 120 "corepack enable" corepack enable
-        log_info "Corepack shims refreshed."
-    fi
+    # Enable/bootstrap corepack shims BEFORE syncing global tools
+    _ensure_corepack_ready || log_warn "Corepack unavailable; skipping shim refresh."
 
     # 4. Global Tool Synchronization
     # D-12 FIX: Explicitly skip corepack-managed packages (yarn, pnpm) from npm
@@ -134,8 +206,8 @@ optimize_node_service() {
     # 5. Corepack-managed tool activation (D-12 FIX)
     if command -v corepack &>/dev/null; then
         log_info "Activating corepack-managed tools (yarn, pnpm)..."
-        run_bounded 300 "corepack yarn activation" corepack prepare yarn@stable --activate 2>/dev/null || log_warn "corepack yarn activation suppressed"
-        run_bounded 300 "corepack pnpm activation" corepack prepare pnpm@latest --activate 2>/dev/null || log_warn "corepack pnpm activation suppressed"
+        _activate_corepack_tool "yarn@stable" || true
+        _activate_corepack_tool "pnpm@latest" || true
     fi
 
     # 6. Specialized Store Maintenance
