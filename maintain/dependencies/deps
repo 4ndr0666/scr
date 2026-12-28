@@ -1,6 +1,44 @@
 #!/usr/bin/env bash
 # File: dependency-checker.sh
-# Version: 2.4.3 (GUP v7 stepwise gap mitigation on the v2.4.2 golden unit)
+# Version: 2.4.4 (Upgrade-feasibility audit & foreign/soname blocker mitigation on v2.4.3)
+#
+# Changelog (v2.4.4 — field evidence, 2026-12-22: 'libdisplay-info 0.4.0-1'
+# bumped 'libdisplay-info.so=3-64' -> '4-64', blocking 'yay -Syu' on foreign
+# AUR libraries 'wlroots0.18' (explicit, Required By: None) and 'wlroots0.19'
+# (asdep, Required By: scenefx0.4 wl-gammactl). v2.4.3 missed the conflict
+# entirely because pacman -Qk and pacman -Dk were clean, so sync_system_preflight
+# never ran; and even under recovery rung 2 it would have attempted -Rdd + AUR
+# reinstall on dropped libraries while missing soname-based reverse dependants.
+# Six defects fixed, each reproduced RED on v2.4.3 before the fix; no baseline
+# capability removed):
+#   - Added: audit_upgrade_feasibility() (read-only 'pacman -Su --print') and
+#     resolve_upgrade_blockers(), wired into main() after ignore lists are
+#     finalized (respecting -p/-k/-g and pacman.conf) and re-verified after
+#     sync_system_preflight(). Clean-integrity runs now detect blocked upgrades
+#     instead of printing 'no further action needed' + 'run pacman -Syu'.
+#   - Fixed: cache_package_groups() captures 'Required By' and 'Install Reason'
+#     in its single-pass pacman -Qi awk parse (zero extra pacman calls), and
+#     reverse_dependants_of() now consults libalpm 'Required By' plus a
+#     Provides-aware Depends On fallback so soname/virtual dependencies (e.g.
+#     libwlroots-0.19.so=19-64) are never missed.
+#   - Added: transitive_reverse_dependants_of() (cycle-safe BFS) and
+#     classify_blocker_pkg() (official | foreign-asdep-leaf |
+#     foreign-explicit-leaf | foreign-chain). Foreign blockers are never forced
+#     through -Rdd + reinstall: -I only auto-cleans unprotected foreign asdep
+#     leaves via 'pacman -Rns' (never deleting explicit AUR apps/compositors or
+#     multi-package chains unattended), while -i prompts for clean '-Rns'
+#     removal of leaves or full transitive chains.
+#   - Fixed (G6 completion): _heal_package_batch() now delegates to
+#     is_protected_base_pkg() instead of its own 'pacman -Qgq base base-devel'
+#     loop, protecting modern Arch meta-package members during heals too.
+#   - Fixed: report_recovery_applied() now reports clean -Rns removals and no
+#     longer suggests 'sudo pacman -R <pkg>' for blockers already removed by
+#     -Rdd; report_recovery_declined() explains foreign/chain guards explicitly;
+#     report_upgrade_blocker_findings() prints exact blocker chains and clean
+#     remediation on both main() exits.
+#   - Fixed: main()'s 'no further action needed' headline now requires
+#     UPGRADE_TX_BLOCKED=false and zero declined/failed recoveries, and -r
+#     (STRICT_EXIT) exits 2 when an upgrade transaction remains blocked.
 #
 # Changelog (v2.4.3 — first end-to-end execution of main() on a stateful fake
 # pacman/yay toolchain (tests/sim) plus a large-radius pass. Seven defects,
@@ -389,7 +427,7 @@ set -E
 
 # ── Global variables ──────────────────────────────────────────────────────────
 declare -r APP_NAME="dependency-checker"
-declare -r APP_VERSION="2.4.3"
+declare -r APP_VERSION="2.4.4"
 declare -r SYSTEM_LOG_DIR="/var/log/${APP_NAME}"
 declare DEFAULT_LOGFILE="${SYSTEM_LOG_DIR}/${APP_NAME}.log"
 declare LOGFILE="${DEFAULT_LOGFILE}"
@@ -528,9 +566,18 @@ declare -a HOOK_DIRS=(/usr/share/libalpm/hooks /etc/pacman.d/hooks)
 declare -ri RECOVERY_RDD_MAX_PKGS=5
 declare -i RECOVERY_RDD_PKGS_USED=0
 declare -a RECOVERY_OVERWRITE_APPLIED=()
+declare -a RECOVERY_RNS_REMOVED_PKGS=()
 declare -a RECOVERY_RDD_REMOVED_PKGS=()
 declare -a RECOVERY_RDD_REINSTALLED_PKGS=()
 declare -a RECOVERY_RDD_FAILED_PKGS=()
+# v2.4.4: read-only upgrade transaction feasibility audit (pacman -Su --print).
+declare UPGRADE_TX_BLOCKED=false
+declare -a UPGRADE_TX_ERROR_LINES=()
+declare -a UPGRADE_TX_BLOCKERS=()
+declare -a UPGRADE_TX_BLOCKER_CLASSES=()
+declare -a UPGRADE_TX_BLOCKER_CHAINS=()
+declare -a UPGRADE_TX_BLOCKER_PROTECTED=()
+declare -a UPGRADE_TX_CONFLICT_PAIRS=()
 # v2.4.3 — recoveries that were NOT applied, recorded so the final report can
 # say exactly why and what would authorize them (previously the log promised
 # "remains for the final report" while nothing was recorded). Rows:
@@ -561,6 +608,8 @@ declare BASE_GROUP_PROTECTED_LOADED=false
 declare -A PACKAGE_PROVIDES=()
 declare -A PROVIDES_INDEX=()
 declare -A PACKAGE_DEPENDS=()
+declare -A PACKAGE_REQUIRED_BY=()
+declare -A PACKAGE_INSTALL_REASON=()
 
 declare TMP_DIR=""
 declare -a last_missing=()
@@ -1173,11 +1222,13 @@ cache_package_lists() {
 }
 
 cache_package_groups() {
-	log_message "INFO" "Caching package group, provides, and depends information..."
+	log_message "INFO" "Caching package group, provides, depends, required-by, and install-reason information..."
 	PACKAGE_GROUPS=()
 	PACKAGE_PROVIDES=()
 	PROVIDES_INDEX=()
 	PACKAGE_DEPENDS=()
+	PACKAGE_REQUIRED_BY=()
+	PACKAGE_INSTALL_REASON=()
 
 	if ! LC_ALL=C run_command pacman -Qi; then
 		log_message "WARN" "pacman -Qi failed — group-based ignore, provides resolution, and depends metadata disabled."
@@ -1188,12 +1239,22 @@ cache_package_groups() {
 		return 0
 	fi
 
-	local pkg groups provides depends provide_name
-	while IFS=$'\t' read -r pkg groups provides depends; do
+	local pkg groups provides depends req_by reason provide_name
+	while IFS=$'\t' read -r pkg groups provides depends req_by reason; do
 		[[ -z "$pkg" ]] && continue
 		PACKAGE_GROUPS["$pkg"]="$groups"
 		if [[ -n "$depends" && "$depends" != "None" ]]; then
 			PACKAGE_DEPENDS["$pkg"]="$depends"
+		fi
+		if [[ -n "$req_by" && "$req_by" != "None" ]]; then
+			PACKAGE_REQUIRED_BY["$pkg"]="$req_by"
+		fi
+		if [[ "$reason" == *"Explicitly installed"* ]]; then
+			PACKAGE_INSTALL_REASON["$pkg"]="explicit"
+		elif [[ "$reason" == *"Installed as a dependency"* ]]; then
+			PACKAGE_INSTALL_REASON["$pkg"]="asdep"
+		else
+			PACKAGE_INSTALL_REASON["$pkg"]="unknown"
 		fi
 		if [[ -n "$provides" && "$provides" != "None" ]]; then
 			PACKAGE_PROVIDES["$pkg"]="$provides"
@@ -1214,7 +1275,7 @@ cache_package_groups() {
 		printf '%s\n' "$CMD_OUTPUT" | bounded_exec "${SHORT_EXTERNAL_TIMEOUT_SECONDS}" awk '
             function flush() {
                 if (current_pkg != "") {
-                    print current_pkg "\t" current_groups "\t" current_provides "\t" current_depends
+                    print current_pkg "\t" current_groups "\t" current_provides "\t" current_depends "\t" current_reqby "\t" current_reason
                 }
             }
             /^Name[[:space:]]*:/ {
@@ -1225,6 +1286,8 @@ cache_package_groups() {
                 current_groups = ""
                 current_provides = ""
                 current_depends = ""
+                current_reqby = ""
+                current_reason = ""
             }
             /^Groups[[:space:]]*:/ {
                 current_groups = $0
@@ -1241,6 +1304,16 @@ cache_package_groups() {
                 sub(/^Depends On[[:space:]]*:[[:space:]]*/, "", current_depends)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", current_depends)
             }
+            /^Required By[[:space:]]*:/ {
+                current_reqby = $0
+                sub(/^Required By[[:space:]]*:[[:space:]]*/, "", current_reqby)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", current_reqby)
+            }
+            /^Install Reason[[:space:]]*:/ {
+                current_reason = $0
+                sub(/^Install Reason[[:space:]]*:[[:space:]]*/, "", current_reason)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", current_reason)
+            }
             END { flush() }
         '
 	)
@@ -1251,7 +1324,7 @@ cache_package_groups() {
 		log_message "INFO" "Cached group info for ${#PACKAGE_GROUPS[@]} packages."
 	fi
 	log_message "INFO" "Cached provides index for ${#PROVIDES_INDEX[@]} provided names across ${#PACKAGE_PROVIDES[@]} packages."
-	log_message "INFO" "Cached depends metadata for ${#PACKAGE_DEPENDS[@]} packages."
+	log_message "INFO" "Cached depends metadata for ${#PACKAGE_DEPENDS[@]} packages (required-by: ${#PACKAGE_REQUIRED_BY[@]})."
 }
 
 resolve_installed_provider() {
@@ -1372,6 +1445,9 @@ sync_system_preflight() {
 		cache_package_lists
 		cache_package_groups
 		detect_pending_upgrades
+		# v2.4.4: reconcile upgrade-feasibility state after a successful sync so
+		# a previously blocked upgrade flag cannot remain stale in the summary.
+		audit_upgrade_feasibility
 		# v2.3.2: postcondition check — a 'successful' preflight can still
 		# leave upgrades pending when they are held back by IgnorePkg/
 		# IgnoreGroup or repository usage policy (field evidence: 'nothing
@@ -1729,25 +1805,44 @@ is_protected_base_pkg() {
 	[[ -n "${BASE_GROUP_PROTECTED[$pkg]:-}" ]]
 }
 
-# Installed packages whose dependency metadata references the given name
-# (constraint-stripped, per-alternative — the same normalization is_ignored()
-# applies). Used to show the operator exactly what breaks when a blocker is
-# removed with -Rdd (field evidence: python-thefuzz was required by newm —
-# the fact that decided the operator's manual removal).
+# Installed packages that depend on the given package (directly or via any
+# virtual/soname entry in its Provides). v2.4.4 combines libalpm's exact
+# 'Required By' field with a Provides-aware fallback over PACKAGE_DEPENDS so
+# soname dependants (e.g. libwlroots-0.19.so=19-64) are never missed.
 reverse_dependants_of() {
 	local target="$1"
-	local owner dep_alt dep_name
-	local -a alt_names=()
+	local owner dep_alt dep_name prov req
+	local -a alt_names=() req_names=() prov_names=()
+	local -A emitted=() match_names=()
+
+	# 1. Exact libalpm Required By metadata (handles bare names + .so/virtual provides).
+	if [[ -n "${PACKAGE_REQUIRED_BY[$target]:-}" ]]; then
+		read -r -a req_names <<<"${PACKAGE_REQUIRED_BY[$target]}"
+		for req in "${req_names[@]:-}"; do
+			[[ -n "$req" && "$req" != "None" && -n "${INSTALLED_PKGS[$req]:-}" ]] || continue
+			[[ -n "${emitted[$req]:-}" ]] && continue
+			emitted["$req"]=1
+			printf '%s\n' "$req"
+		done
+	fi
+
+	# 2. Union/fallback against Depends On + target's Provides (handles sparse -Qi/mocks).
+	match_names["$target"]=1
+	if [[ -n "${PACKAGE_PROVIDES[$target]:-}" ]]; then
+		read -r -a prov_names <<<"${PACKAGE_PROVIDES[$target]}"
+		for prov in "${prov_names[@]:-}"; do
+			prov="$(dependency_package_name "$prov")"
+			[[ -n "$prov" ]] && match_names["$prov"]=1
+		done
+	fi
+
 	for owner in "${!PACKAGE_DEPENDS[@]}"; do
-		# v2.4.3: PACKAGE_DEPENDS holds the whitespace-separated 'Depends On'
-		# list from pacman -Qi (plus any '|' alternates). Splitting on '|'
-		# alone matched only owners with exactly ONE dependency, so the -Rdd
-		# confirmation prompt claimed "no installed package depends on it"
-		# for nearly every real dependant.
+		[[ -n "${emitted[$owner]:-}" ]] && continue
 		IFS=$' \t|' read -r -a alt_names <<<"${PACKAGE_DEPENDS[$owner]}"
 		for dep_alt in "${alt_names[@]:-}"; do
 			dep_name="$(dependency_package_name "$(trim_whitespace "$dep_alt")")"
-			if [[ "$dep_name" == "$target" ]]; then
+			if [[ -n "${match_names[$dep_name]:-}" ]]; then
+				emitted["$owner"]=1
 				printf '%s\n' "$owner"
 				break
 			fi
@@ -1756,20 +1851,40 @@ reverse_dependants_of() {
 	return 0
 }
 
-# Extract candidate blocker package names from a LOGFILE segment: the
-# '... required by <pkg>' tail of breaks-dependency / unsatisfiable lines
+# v2.4.4 — Cycle-safe BFS closure of all installed packages that transitively
+# depend on the given package.
+transitive_reverse_dependants_of() {
+	local start="$1"
+	local -a queue=("$start")
+	local -A visited=()
+	visited["$start"]=1
+	local -i head=0
+	local cur dep
+	while ((head < ${#queue[@]})); do
+		cur="${queue[$head]}"
+		head=$((head + 1))
+		while IFS= read -r dep; do
+			[[ -n "$dep" ]] || continue
+			[[ -n "${visited[$dep]:-}" ]] && continue
+			visited["$dep"]=1
+			queue+=("$dep")
+			printf '%s\n' "$dep"
+		done < <(reverse_dependants_of "$cur")
+	done
+	return 0
+}
+
+# Extract candidate blocker package names from captured pacman output text:
+# the '... required by <pkg>' tail of breaks-dependency / unsatisfiable lines
 # (single, unambiguous) and both sides of ':: A and B are in conflict'
 # lines (emitted as 'A<TAB>B' pairs so the consumer can disambiguate).
-# Version parentheticals and reason suffixes are tolerated; every emitted
-# name matches the package-name charset used throughout this script.
-extract_transaction_blockers() {
-	local start_line="$1"
-	local seg line tail l r name
-	seg="$(bounded_exec "${SHORT_EXTERNAL_TIMEOUT_SECONDS}" sed -n "$((start_line + 1)),\$p" "${LOGFILE}" 2>/dev/null || true)"
+extract_transaction_blockers_from_text() {
+	local seg="$1"
 	[[ -n "$seg" ]] || return 0
-
+	local line tail l r name
 	local -A emitted=()
 	while IFS= read -r line; do
+		line="${line%$'\r'}"
 		[[ -z "$line" ]] && continue
 		# Form 1: ':: installing X breaks dependency 'D' required by B',
 		#          ':: removing X breaks dependency 'D' required by B',
@@ -1778,6 +1893,7 @@ extract_transaction_blockers() {
 		if [[ "$line" == *" required by "* && ( "$line" == *"breaks dependency"* || "$line" == *"unable to satisfy dependency"* ) ]]; then
 			tail="${line##* required by }"
 			name="${tail%% *}"
+			name="${name%.}"
 			[[ "$name" =~ ^[a-z0-9@._+-]+$ ]] || continue
 			[[ -n "${emitted[$name]:-}" ]] && continue
 			emitted["$name"]=1
@@ -1799,6 +1915,202 @@ extract_transaction_blockers() {
 			fi
 		fi
 	done <<<"$seg"
+	return 0
+}
+
+# Extract candidate blocker package names from a LOGFILE segment.
+extract_transaction_blockers() {
+	local start_line="$1"
+	local seg
+	seg="$(bounded_exec "${SHORT_EXTERNAL_TIMEOUT_SECONDS}" sed -n "$((start_line + 1)),\$p" "${LOGFILE}" 2>/dev/null || true)"
+	extract_transaction_blockers_from_text "$seg"
+}
+
+# v2.4.4 — Classify an installed blocker so recovery never forces dropped
+# foreign libraries through -Rdd + reinstall or silently deletes explicit AUR
+# applications/compositors unattended.
+# Emits: '<class><TAB><space-separated transitive reverse dependants>'
+#   official              — present in synced repositories
+#   foreign-asdep-leaf    — not in synced repos, installed asdep, Required By: None
+#   foreign-explicit-leaf — not in synced repos, explicit, Required By: None
+#   foreign-chain         — not in synced repos, has installed reverse dependants
+classify_blocker_pkg() {
+	local pkg="$1"
+	local is_foreign=false
+	[[ -z "${OFFICIAL_PKGS[$pkg]:-}" ]] && is_foreign=true
+	local -a rdeps=()
+	local dep
+	while IFS= read -r dep; do
+		[[ -n "$dep" ]] && rdeps+=("$dep")
+	done < <(transitive_reverse_dependants_of "$pkg")
+
+	if [[ "$is_foreign" = false ]]; then
+		printf 'official\t%s\n' "${rdeps[*]:-}"
+	elif [[ ${#rdeps[@]} -eq 0 ]]; then
+		if [[ "${PACKAGE_INSTALL_REASON[$pkg]:-unknown}" == "asdep" ]]; then
+			printf 'foreign-asdep-leaf\t\n'
+		else
+			printf 'foreign-explicit-leaf\t\n'
+		fi
+	else
+		printf 'foreign-chain\t%s\n' "${rdeps[*]}"
+	fi
+}
+
+# v2.4.4 — Read-only upgrade transaction feasibility audit via 'pacman -Su
+# --print'. Runs whenever upgrades are pending, even when pacman -Qk and
+# pacman -Dk are clean, so soname/dependency blockers (e.g. libdisplay-info
+# 0.4.0 vs dropped wlroots0.18/wlroots0.19) are surfaced and classified before
+# the summary falsely advises 'run pacman -Syu'.
+audit_upgrade_feasibility() {
+	UPGRADE_TX_BLOCKED=false
+	UPGRADE_TX_ERROR_LINES=()
+	UPGRADE_TX_BLOCKERS=()
+	UPGRADE_TX_BLOCKER_CLASSES=()
+	UPGRADE_TX_BLOCKER_CHAINS=()
+	UPGRADE_TX_BLOCKER_PROTECTED=()
+	UPGRADE_TX_CONFLICT_PAIRS=()
+
+	((PENDING_UPGRADES_COUNT > 0)) || return 0
+	log_message "INFO" "Checking upgrade transaction feasibility (pacman -Su --print)..."
+	if LC_ALL=C run_command pacman -Su --print --print-format '%n' --noconfirm; then
+		log_message "INFO" "Upgrade transaction preflight passed cleanly."
+		return 0
+	fi
+
+	UPGRADE_TX_BLOCKED=true
+	log_message "WARN" "Upgrade transaction preflight FAILED — pending upgrades are blocked by dependency/soname conflicts."
+
+	local line b cls chain_str member prot_flag
+	local -a chain_arr=()
+	local -A seen=()
+
+	while IFS= read -r line; do
+		line="${line%$'\r'}"
+		if [[ "$line" == *":: "* || "$line" == *"error:"* ]]; then
+			UPGRADE_TX_ERROR_LINES+=("$line")
+		fi
+	done <<<"$CMD_OUTPUT"
+
+	while IFS= read -r line; do
+		[[ -n "$line" ]] || continue
+		if [[ "$line" == *$'\t'* ]]; then
+			UPGRADE_TX_CONFLICT_PAIRS+=("$line")
+			continue
+		fi
+		b="$line"
+		[[ -n "${INSTALLED_PKGS[$b]:-}" ]] || continue
+		[[ -n "${seen[$b]:-}" ]] && continue
+		seen["$b"]=1
+
+		IFS=$'\t' read -r cls chain_str < <(classify_blocker_pkg "$b")
+		prot_flag=""
+		if is_protected_base_pkg "$b"; then
+			prot_flag="protected:${b}"
+		elif is_ignored "$b"; then
+			prot_flag="ignored:${b}"
+		fi
+		if [[ -n "$chain_str" ]]; then
+			read -r -a chain_arr <<<"$chain_str"
+			for member in "${chain_arr[@]}"; do
+				if is_protected_base_pkg "$member"; then
+					prot_flag="${prot_flag:+${prot_flag},}protected:${member}"
+				elif is_ignored "$member"; then
+					prot_flag="${prot_flag:+${prot_flag},}ignored:${member}"
+				fi
+			done
+		fi
+		UPGRADE_TX_BLOCKERS+=("$b")
+		UPGRADE_TX_BLOCKER_CLASSES+=("$cls")
+		UPGRADE_TX_BLOCKER_CHAINS+=("$chain_str")
+		UPGRADE_TX_BLOCKER_PROTECTED+=("$prot_flag")
+	done < <(extract_transaction_blockers_from_text "$CMD_OUTPUT")
+	return 0
+}
+
+# v2.4.4 — Safe pre-upgrade resolution for foreign blockers identified by
+# audit_upgrade_feasibility():
+#   - foreign-asdep-leaf: auto-cleaned via 'pacman -Rns' under -I (within
+#     RECOVERY_RDD_MAX_PKGS), or interactively confirmed under -i.
+#   - foreign-explicit-leaf & foreign-chain: NEVER auto-removed unattended
+#     under -I (could be an active AUR compositor/app); interactively offered
+#     clean 'pacman -Rns' under -i.
+#   - protected/ignored chains: hard-blocked across all modes.
+resolve_upgrade_blockers() {
+	[[ "$UPGRADE_TX_BLOCKED" = true && ${#UPGRADE_TX_BLOCKERS[@]} -gt 0 ]] || return 0
+	local -i i
+	local pkg cls chain_str prot_flag m
+	local -a rns_targets=() chain_arr=()
+	local -A rns_seen=()
+	local any_changed=false
+
+	for ((i = 0; i < ${#UPGRADE_TX_BLOCKERS[@]}; i++)); do
+		pkg="${UPGRADE_TX_BLOCKERS[$i]}"
+		cls="${UPGRADE_TX_BLOCKER_CLASSES[$i]}"
+		chain_str="${UPGRADE_TX_BLOCKER_CHAINS[$i]}"
+		prot_flag="${UPGRADE_TX_BLOCKER_PROTECTED[$i]}"
+		[[ -n "$prot_flag" ]] && continue
+
+		if [[ "$cls" == "foreign-asdep-leaf" ]]; then
+			if [[ "$FORCE_HEAL_ALL" = true ]]; then
+				if ((RECOVERY_RDD_PKGS_USED + ${#rns_targets[@]} >= RECOVERY_RDD_MAX_PKGS)); then
+					log_message "WARN" "Recovery removal budget (${RECOVERY_RDD_MAX_PKGS}) reached — leaving orphaned foreign blocker '${pkg}' for the report."
+					continue
+				fi
+				if [[ -z "${rns_seen[$pkg]:-}" ]]; then
+					rns_seen["$pkg"]=1
+					rns_targets+=("$pkg")
+					log_message "WARN" "-I/--force-heal-all authorizes clean removal of orphaned foreign blocker: ${pkg}"
+				fi
+			elif [[ "$INTERACTIVE_MODE" = true ]]; then
+				printf '%sRemove orphaned foreign blocker "%s" (asdep, Required By: None) via pacman -Rns? (y/N): %s' "$YELLOW" "$pkg" "$RESET" >&2
+				if read_reply && [[ "$REPLY" =~ ^[Yy]$ ]]; then
+					if [[ -z "${rns_seen[$pkg]:-}" ]]; then
+						rns_seen["$pkg"]=1
+						rns_targets+=("$pkg")
+					fi
+				fi
+			fi
+		elif [[ "$cls" == "foreign-explicit-leaf" && "$INTERACTIVE_MODE" = true ]]; then
+			printf '%sForeign blocker "%s" is explicitly installed (not in synced repos, Required By: None). Cleanly remove via pacman -Rns? (y/N): %s' "$YELLOW" "$pkg" "$RESET" >&2
+			if read_reply && [[ "$REPLY" =~ ^[Yy]$ ]]; then
+				if [[ -z "${rns_seen[$pkg]:-}" ]]; then
+					rns_seen["$pkg"]=1
+					rns_targets+=("$pkg")
+				fi
+			fi
+		elif [[ "$cls" == "foreign-chain" && "$INTERACTIVE_MODE" = true ]]; then
+			read -r -a chain_arr <<<"$chain_str"
+			printf '%sForeign blocker "%s" is required by: %s.%s\n' "$WARNING" "$pkg" "$chain_str" "$RESET" >&2
+			printf '%sCleanly remove the full chain (pacman -Rns %s %s)? (y/N): %s' "$YELLOW" "${chain_arr[*]}" "$pkg" "$RESET" >&2
+			if read_reply && [[ "$REPLY" =~ ^[Yy]$ ]]; then
+				for m in "${chain_arr[@]}" "$pkg"; do
+					[[ -n "${rns_seen[$m]:-}" ]] && continue
+					rns_seen["$m"]=1
+					rns_targets+=("$m")
+				done
+			fi
+		fi
+	done
+
+	if [[ ${#rns_targets[@]} -gt 0 ]]; then
+		wait_for_pacman_lock
+		if run_logged_command pacman -Rns --noconfirm "${rns_targets[@]}"; then
+			RECOVERY_RNS_REMOVED_PKGS+=("${rns_targets[@]}")
+			RECOVERY_RDD_PKGS_USED=$((RECOVERY_RDD_PKGS_USED + ${#rns_targets[@]}))
+			log_message "OK" "Cleanly removed foreign upgrade blocker(s): ${rns_targets[*]}"
+			any_changed=true
+		else
+			log_message "ERROR" "Failed to cleanly remove foreign upgrade blocker(s): ${rns_targets[*]}"
+		fi
+	fi
+
+	if [[ "$any_changed" = true ]]; then
+		cache_package_lists
+		cache_package_groups
+		detect_pending_upgrades
+		audit_upgrade_feasibility
+	fi
 	return 0
 }
 
@@ -1967,97 +2279,232 @@ attempt_blocker_removal_chain() {
 	[[ ${#blockers[@]} -eq 0 ]] && return 1
 
 	# Hard protections, applied before anything is offered or executed.
-	local -a actionable=() protected=() ignored_list=()
+	local -a candidates_after_guards=() protected=() ignored_list=()
+	local any_unresolved_blocker=false
 	for cand in "${blockers[@]}"; do
 		if is_protected_base_pkg "$cand"; then
 			protected+=("$cand")
 			RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}protected")
+			any_unresolved_blocker=true
 			continue
 		fi
 		if is_ignored "$cand"; then
 			ignored_list+=("$cand")
 			RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}ignored")
+			any_unresolved_blocker=true
 			continue
 		fi
-		actionable+=("$cand")
+		candidates_after_guards+=("$cand")
 	done
 	[[ ${#protected[@]} -gt 0 ]] && log_message "WARN" "Recovery blockers protected as base/base-devel members (never auto-removed): ${protected[*]}"
 	[[ ${#ignored_list[@]} -gt 0 ]] && log_message "INFO" "Recovery blockers on the ignore list (never auto-removed): ${ignored_list[*]}"
-	[[ ${#actionable[@]} -eq 0 ]] && return 1
+	[[ ${#candidates_after_guards[@]} -eq 0 ]] && return 1
 
-	# Budget clamp.
+	# v2.4.4: classify blockers before deciding between clean -Rns (dropped
+	# foreign libraries) and -Rdd -> retry -> reinstall (official runtime
+	# blockers). Foreign explicit leaves and multi-package foreign chains are
+	# never auto-removed or -Rdd-orphaned unattended under -I.
+	local cls chain_str member chain_guard
+	local -a chain_arr=() rns_approved=() rdd_candidates=()
+	local -A rns_seen=()
+
+	for cand in "${candidates_after_guards[@]}"; do
+		IFS=$'\t' read -r cls chain_str < <(classify_blocker_pkg "$cand")
+		case "$cls" in
+		foreign-asdep-leaf)
+			if [[ "$INTERACTIVE_MODE" = true ]]; then
+				printf '%sForeign orphan blocker "%s" (asdep, Required By: None). Cleanly remove via pacman -Rns (no reinstall)? (y/N): %s' "$YELLOW" "$cand" "$RESET" >&2
+				if read_reply && [[ "$REPLY" =~ ^[Yy]$ ]]; then
+					if [[ -z "${rns_seen[$cand]:-}" ]]; then
+						rns_seen["$cand"]=1
+						rns_approved+=("$cand")
+					fi
+				else
+					RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}declined")
+					any_unresolved_blocker=true
+				fi
+			elif [[ "$FORCE_HEAL_ALL" = true ]]; then
+				log_message "WARN" "-I/--force-heal-all authorizes clean removal of orphaned foreign blocker: pacman -Rns ${cand}"
+				if [[ -z "${rns_seen[$cand]:-}" ]]; then
+					rns_seen["$cand"]=1
+					rns_approved+=("$cand")
+				fi
+			else
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}unattended")
+				any_unresolved_blocker=true
+			fi
+			;;
+		foreign-explicit-leaf)
+			if [[ "$INTERACTIVE_MODE" = true ]]; then
+				printf '%sForeign blocker "%s" is explicitly installed (not in synced repos, Required By: None). Cleanly remove via pacman -Rns? (y/N): %s' "$YELLOW" "$cand" "$RESET" >&2
+				if read_reply && [[ "$REPLY" =~ ^[Yy]$ ]]; then
+					if [[ -z "${rns_seen[$cand]:-}" ]]; then
+						rns_seen["$cand"]=1
+						rns_approved+=("$cand")
+					fi
+				else
+					RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}declined")
+					any_unresolved_blocker=true
+				fi
+			else
+				log_message "WARN" "Foreign explicit leaf blocker '${cand}' declined unattended (never auto-removed without -i review)."
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}foreign-explicit-leaf")
+				any_unresolved_blocker=true
+			fi
+			;;
+		foreign-chain)
+			chain_guard=""
+			read -r -a chain_arr <<<"$chain_str"
+			for member in "${chain_arr[@]}"; do
+				if is_protected_base_pkg "$member"; then
+					chain_guard="protected-chain"
+					break
+				elif is_ignored "$member"; then
+					chain_guard="ignored-chain"
+					break
+				fi
+			done
+			if [[ -n "$chain_guard" ]]; then
+				log_message "WARN" "Foreign blocker '${cand}' chain (${chain_str}) contains a protected/ignored member — declining removal."
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}${chain_guard}")
+				any_unresolved_blocker=true
+			elif [[ "$INTERACTIVE_MODE" = true ]]; then
+				printf '%sForeign blocker "%s" is required by: %s.%s\n' "$WARNING" "$cand" "$chain_str" "$RESET" >&2
+				printf '%sCleanly remove the full chain (pacman -Rns %s %s)? (y/N): %s' "$YELLOW" "${chain_arr[*]}" "$cand" "$RESET" >&2
+				if read_reply && [[ "$REPLY" =~ ^[Yy]$ ]]; then
+					for member in "${chain_arr[@]}" "$cand"; do
+						[[ -n "${rns_seen[$member]:-}" ]] && continue
+						rns_seen["$member"]=1
+						rns_approved+=("$member")
+					done
+				else
+					RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}declined")
+					any_unresolved_blocker=true
+				fi
+			else
+				log_message "WARN" "Foreign blocker '${cand}' (required by: ${chain_str}) declined unattended — refusing -Rdd that would leave pacman -Dk broken."
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}foreign-chain")
+				any_unresolved_blocker=true
+			fi
+			;;
+		*)
+			rdd_candidates+=("$cand")
+			;;
+		esac
+	done
+
+	# Budget clamp across clean -Rns and -Rdd removals.
 	local -i remaining=$((RECOVERY_RDD_MAX_PKGS - RECOVERY_RDD_PKGS_USED))
-	if (( ${#actionable[@]} > remaining )); then
-		log_message "WARN" "Recovery blocker list (${#actionable[@]}) exceeds the remaining per-run budget (${remaining}) — clamping."
-		actionable=("${actionable[@]:0:remaining}")
+	if (( ${#rns_approved[@]} > remaining )); then
+		log_message "WARN" "Foreign cleanup list (${#rns_approved[@]}) exceeds the remaining per-run budget (${remaining}) — clamping."
+		rns_approved=("${rns_approved[@]:0:remaining}")
+		any_unresolved_blocker=true
+	fi
+	remaining=$((remaining - ${#rns_approved[@]}))
+	if (( ${#rdd_candidates[@]} > remaining )); then
+		log_message "WARN" "Recovery blocker list (${#rdd_candidates[@]}) exceeds the remaining per-run budget (${remaining}) — clamping."
+		rdd_candidates=("${rdd_candidates[@]:0:remaining}")
+		any_unresolved_blocker=true
 	fi
 
-	# Authorization.
-	if [[ "$INTERACTIVE_MODE" = true ]]; then
-		printf '\n%sInstalled package(s) blocking the transaction:%s\n' "$WARNING" "$RESET" >&2
-		for cand in "${actionable[@]}"; do
-			parents=()
-			while IFS= read -r parent; do
-				[[ -n "$parent" ]] && parents+=("$parent")
-			done < <(reverse_dependants_of "$cand")
-			if [[ ${#parents[@]} -gt 0 ]]; then
-				printf '  %s — required by: %s%s\n' "$cand" "${parents[*]}" "$RESET" >&2
-			else
-				printf '  %s — no installed package depends on it%s\n' "$cand" "$RESET" >&2
-			fi
-		done
-		printf '%sChain: pacman -Rdd %s -> retry the transaction -> reinstall %s. Proceed? (y/N): %s' "$YELLOW" "${actionable[*]}" "${actionable[*]}" "$RESET" >&2
-		if read_reply; then
-			confirm="$REPLY"
+	# Step 1a: execute approved clean -Rns removals for dropped foreign blockers.
+	if [[ ${#rns_approved[@]} -gt 0 ]]; then
+		wait_for_pacman_lock
+		if run_logged_command pacman -Rns --noconfirm "${rns_approved[@]}"; then
+			RECOVERY_RNS_REMOVED_PKGS+=("${rns_approved[@]}")
+			RECOVERY_RDD_PKGS_USED=$((RECOVERY_RDD_PKGS_USED + ${#rns_approved[@]}))
+			log_message "OK" "Cleanly removed foreign blocker(s): ${rns_approved[*]}"
 		else
-			confirm=""
+			log_message "ERROR" "Clean removal failed: pacman -Rns ${rns_approved[*]}"
+			for cand in "${rns_approved[@]}"; do
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}removal-failed")
+			done
+			any_unresolved_blocker=true
 		fi
-		if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-			log_message "INFO" "Operator declined the removal chain — leaving the transaction failed."
-			for cand in "${actionable[@]}"; do
-				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}declined")
+	fi
+
+	# Avoid pointless -Rdd remove/restore churn if another blocker in this
+	# transaction was declined or failed to clear.
+	if [[ "$any_unresolved_blocker" = true ]]; then
+		for cand in "${rdd_candidates[@]:-}"; do
+			[[ -n "$cand" ]] && RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}blocked-by-other")
+		done
+		return 1
+	fi
+
+	# Step 1b: official runtime blockers — existing -Rdd -> retry -> reinstall chain.
+	local -a rdd_executed=()
+	if [[ ${#rdd_candidates[@]} -gt 0 ]]; then
+		if [[ "$INTERACTIVE_MODE" = true ]]; then
+			printf '\n%sInstalled official package(s) blocking the transaction:%s\n' "$WARNING" "$RESET" >&2
+			for cand in "${rdd_candidates[@]}"; do
+				parents=()
+				while IFS= read -r parent; do
+					[[ -n "$parent" ]] && parents+=("$parent")
+				done < <(reverse_dependants_of "$cand")
+				if [[ ${#parents[@]} -gt 0 ]]; then
+					printf '  %s — required by: %s%s\n' "$cand" "${parents[*]}" "$RESET" >&2
+				else
+					printf '  %s — no installed package depends on it%s\n' "$cand" "$RESET" >&2
+				fi
+			done
+			printf '%sChain: pacman -Rdd %s -> retry the transaction -> reinstall %s. Proceed? (y/N): %s' "$YELLOW" "${rdd_candidates[*]}" "${rdd_candidates[*]}" "$RESET" >&2
+			if read_reply; then
+				confirm="$REPLY"
+			else
+				confirm=""
+			fi
+			if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+				log_message "INFO" "Operator declined the removal chain — leaving the transaction failed."
+				for cand in "${rdd_candidates[@]}"; do
+					RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}declined")
+				done
+				return 1
+			fi
+		elif [[ "$FORCE_HEAL_ALL" = true ]]; then
+			log_message "WARN" "-I/--force-heal-all authorizes the removal chain: pacman -Rdd ${rdd_candidates[*]}"
+		else
+			log_message "INFO" "Unattended run without -I — removal chain not authorized; blockers remain for the final report."
+			for cand in "${rdd_candidates[@]}"; do
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}unattended")
 			done
 			return 1
 		fi
-	elif [[ "$FORCE_HEAL_ALL" = true ]]; then
-		log_message "WARN" "-I/--force-heal-all authorizes the removal chain: pacman -Rdd ${actionable[*]}"
-	else
-		log_message "INFO" "Unattended run without -I — removal chain not authorized; blockers remain for the final report."
-		for cand in "${actionable[@]}"; do
-			RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}unattended")
-		done
-		return 1
+
+		wait_for_pacman_lock
+		if ! run_logged_command pacman -Rdd --noconfirm "${rdd_candidates[@]}"; then
+			log_message "ERROR" "Recovery removal failed: pacman -Rdd ${rdd_candidates[*]}"
+			for cand in "${rdd_candidates[@]}"; do
+				RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}removal-failed")
+			done
+			return 1
+		fi
+		rdd_executed=("${rdd_candidates[@]}")
+		RECOVERY_RDD_REMOVED_PKGS+=("${rdd_executed[@]}")
+		RECOVERY_RDD_PKGS_USED=$((RECOVERY_RDD_PKGS_USED + ${#rdd_executed[@]}))
+		log_message "WARN" "Recovery removal succeeded: ${rdd_executed[*]} (reinstall follows the transaction)."
 	fi
 
-	# Step 1: remove the blockers, ignoring reverse-dependency checks.
-	wait_for_pacman_lock
-	if ! run_logged_command pacman -Rdd --noconfirm "${actionable[@]}"; then
-		log_message "ERROR" "Recovery removal failed: pacman -Rdd ${actionable[*]}"
-		for cand in "${actionable[@]}"; do
-			RECOVERY_DECLINED_BLOCKERS+=("${cand}${RECOVERY_ROW_SEP}removal-failed")
-		done
-		return 1
-	fi
-	RECOVERY_RDD_REMOVED_PKGS+=("${actionable[@]}")
-	RECOVERY_RDD_PKGS_USED=$((RECOVERY_RDD_PKGS_USED + ${#actionable[@]}))
-	log_message "WARN" "Recovery removal succeeded: ${actionable[*]} (reinstall follows the transaction)."
+	[[ ${#rns_approved[@]} -eq 0 && ${#rdd_executed[@]} -eq 0 ]] && return 1
 
 	# Step 2: retry the original transaction — the pending installations
-	# proceed top down now that the blocker is gone.
+	# proceed top down now that the blockers are gone.
 	if run_pacman_install "${cmd[@]}"; then
 		log_message "OK" "Transaction recovered after blocker removal: ${cmd[*]}"
 	else
-		log_message "ERROR" "Transaction still failed after blocker removal — restoring the removed package(s) best-effort."
-		_recovery_reinstall_blockers "${actionable[@]}" || true
+		log_message "ERROR" "Transaction still failed after blocker removal."
+		if [[ ${#rdd_executed[@]} -gt 0 ]]; then
+			log_message "WARN" "Restoring -Rdd removed official package(s) best-effort: ${rdd_executed[*]}"
+			_recovery_reinstall_blockers "${rdd_executed[@]}" || true
+		fi
 		return 1
 	fi
 
-	# Step 3: reinstall the removed blockers (the final link of the
-	# chain). A reinstall that cannot succeed yet — the repository build
-	# still targets the retired interpreter — is recorded as failed debt,
-	# not retried; the stale-python remediation in the final report
-	# covers it.
-	_recovery_reinstall_blockers "${actionable[@]}" || true
+	# Step 3: reinstall ONLY the -Rdd official blockers (never cleanly -Rns-removed
+	# dropped foreign libraries).
+	if [[ ${#rdd_executed[@]} -gt 0 ]]; then
+		_recovery_reinstall_blockers "${rdd_executed[@]}" || true
+	fi
 	return 0
 }
 
@@ -2283,20 +2730,13 @@ _heal_package_batch() {
 
 	log_message "INFO" "Initiating heal classification for ${#candidates[@]} ${label} package(s)..."
 	local -a official_pkgs=() aur_pkgs=() protected_pkgs=()
-	local -A base_group_pkgs=()
-	local pkg confirm grp
-
-	for grp in base base-devel; do
-		if LC_ALL=C run_command pacman -Qgq "$grp"; then
-			while IFS= read -r pkg; do
-				[[ -n "$pkg" ]] && base_group_pkgs["$pkg"]=1
-			done <<<"$CMD_OUTPUT"
-		fi
-	done
-	log_message "DEBUG" "Loaded ${#base_group_pkgs[@]} base/base-devel packages as protected from automated action."
+	local pkg confirm
 
 	for pkg in "${candidates[@]}"; do
-		if [[ -n "${base_group_pkgs[$pkg]:-}" ]]; then
+		# v2.4.4 (G6 completion): reuse is_protected_base_pkg() so modern Arch
+		# 'base' and 'base-devel' meta-packages and their Depends On entries
+		# are protected here too, not only in recovery rung 2.
+		if is_protected_base_pkg "$pkg"; then
 			protected_pkgs+=("$pkg")
 			continue
 		fi
@@ -3634,15 +4074,87 @@ report_ignored_broken_findings() {
 	return 0
 }
 
+# v2.4.4 — Surface blocked upgrade transactions detected by
+# audit_upgrade_feasibility() with exact blocker classifications, transitive
+# reverse-dependency chains, conflict pairs, and clean pacman -Rns remediation.
+report_upgrade_blocker_findings() {
+	[[ "$UPGRADE_TX_BLOCKED" = true ]] || return 0
+	printf '%sUpgrade transaction BLOCKED — "pacman -Syu" cannot prepare a transaction:%s\n' "$WARN" "$RESET"
+	local err
+	for err in "${UPGRADE_TX_ERROR_LINES[@]:-}"; do
+		[[ -n "$err" ]] && printf '  %s\n' "$err"
+	done
+
+	local -i i
+	local pkg cls chain_str prot_flag m pair
+	local -a clean_rns=() chain_arr=()
+	local -A rns_seen=()
+	if [[ ${#UPGRADE_TX_BLOCKERS[@]} -gt 0 ]]; then
+		printf '%sBlocker classification & transitive reverse-dependency chains:%s\n' "$BLUE" "$RESET"
+		for ((i = 0; i < ${#UPGRADE_TX_BLOCKERS[@]}; i++)); do
+			pkg="${UPGRADE_TX_BLOCKERS[$i]}"
+			cls="${UPGRADE_TX_BLOCKER_CLASSES[$i]}"
+			chain_str="${UPGRADE_TX_BLOCKER_CHAINS[$i]}"
+			prot_flag="${UPGRADE_TX_BLOCKER_PROTECTED[$i]}"
+			case "$cls" in
+			foreign-asdep-leaf)
+				printf '  %s [foreign, asdep, Required By: None] — dropped/retired orphan library\n' "$pkg"
+				;;
+			foreign-explicit-leaf)
+				printf '  %s [foreign, explicit, Required By: None] — dropped/retired package (not in synced repos)\n' "$pkg"
+				;;
+			foreign-chain)
+				printf '  %s [foreign, %s] — required by: %s\n' "$pkg" "${PACKAGE_INSTALL_REASON[$pkg]:-unknown}" "$chain_str"
+				;;
+			official)
+				printf '  %s [official, %s] — required by: %s\n' "$pkg" "${PACKAGE_INSTALL_REASON[$pkg]:-unknown}" "${chain_str:-None}"
+				;;
+			esac
+			if [[ -n "$prot_flag" ]]; then
+				printf '    %sGUARD: protected/ignored member in chain (%s) — do NOT auto-remove.%s\n' "$WARN" "$prot_flag" "$RESET"
+			elif [[ "$cls" == foreign-* ]]; then
+				if [[ -n "$chain_str" ]]; then
+					read -r -a chain_arr <<<"$chain_str"
+					for m in "${chain_arr[@]}"; do
+						if [[ -z "${rns_seen[$m]:-}" ]]; then
+							rns_seen["$m"]=1
+							clean_rns+=("$m")
+						fi
+					done
+				fi
+				# Include the blocker itself too so Optional For references
+				# cannot leave an asdep blocker stranded after pacman -Rns.
+				if [[ -z "${rns_seen[$pkg]:-}" ]]; then
+					rns_seen["$pkg"]=1
+					clean_rns+=("$pkg")
+				fi
+			fi
+		done
+		if [[ ${#clean_rns[@]} -gt 0 ]]; then
+			printf '%sSuggested clean remediation (review before running):%s\n' "$GREEN" "$RESET"
+			printf '  %ssudo pacman -Rns %s && sudo pacman -Syu%s\n' "$CAT" "${clean_rns[*]}" "$RESET"
+			printf '  %sOr re-run interactively (-i) to review and remove blockers step-by-step.%s\n' "$CAT" "$RESET"
+		fi
+	fi
+	if [[ ${#UPGRADE_TX_CONFLICT_PAIRS[@]} -gt 0 ]]; then
+		printf '%sConflicting package pairs reported by pacman -Su --print:%s\n' "$WARN" "$RESET"
+		for pair in "${UPGRADE_TX_CONFLICT_PAIRS[@]}"; do
+			printf '  %s <-> %s (resolve interactively with pacman -Syu)\n' "${pair%%$'\t'*}" "${pair##*$'\t'}"
+		done
+	fi
+	printf "\n"
+	return 0
+}
+
 report_recovery_outcome() {
-	if [[ ${#RECOVERY_OVERWRITE_APPLIED[@]} -gt 0 || ${#RECOVERY_RDD_REMOVED_PKGS[@]} -gt 0 ]]; then
+	if [[ ${#RECOVERY_OVERWRITE_APPLIED[@]} -gt 0 || ${#RECOVERY_RNS_REMOVED_PKGS[@]} -gt 0 || ${#RECOVERY_RDD_REMOVED_PKGS[@]} -gt 0 ]]; then
 		report_recovery_applied
 	fi
 	report_recovery_declined
 	return 0
 }
 
-# The pre-v2.4.3 body of report_recovery_outcome(), unchanged: what WAS applied.
+# What WAS applied during transaction recovery / upgrade blocker cleanup.
 report_recovery_applied() {
 	local row
 	printf '%sTransaction recovery actions this run:%s\n' "$BLUE" "$RESET"
@@ -3652,6 +4164,9 @@ report_recovery_applied() {
 			printf '  %s\n' "$row"
 		done
 	fi
+	if [[ ${#RECOVERY_RNS_REMOVED_PKGS[@]} -gt 0 ]]; then
+		printf '%sCleanly removed dropped foreign blockers (pacman -Rns): %s%s\n' "$OK" "${RECOVERY_RNS_REMOVED_PKGS[*]}" "$RESET"
+	fi
 	if [[ ${#RECOVERY_RDD_REMOVED_PKGS[@]} -gt 0 ]]; then
 		printf '%sRemoved to unblock transactions (pacman -Rdd): %s%s\n' "$WARN" "${RECOVERY_RDD_REMOVED_PKGS[*]}" "$RESET"
 	fi
@@ -3659,15 +4174,15 @@ report_recovery_applied() {
 		printf '%sBlockers reinstalled after the transactions: %s%s\n' "$OK" "${RECOVERY_RDD_REINSTALLED_PKGS[*]}" "$RESET"
 	fi
 	if [[ ${#RECOVERY_RDD_FAILED_PKGS[@]} -gt 0 ]]; then
-		printf '%sBlocker reinstall FAILED (removed to unblock, not yet restorable — the repository build still targets the retired runtime): %s%s\n' "$WARN" "${RECOVERY_RDD_FAILED_PKGS[*]}" "$RESET"
+		printf '%sBlocker reinstall FAILED (already removed by pacman -Rdd, not yet restorable — repository build still targets the retired runtime): %s%s\n' "$WARN" "${RECOVERY_RDD_FAILED_PKGS[*]}" "$RESET"
 		printf '%sRemediation:%s\n' "$GREEN" "$RESET"
-		printf '  %sWait for a repository rebuild targeting the current interpreter, or rebuild from source, or remove permanently: sudo pacman -R %s%s\n' "$CAT" "${RECOVERY_RDD_FAILED_PKGS[*]}" "$RESET"
+		printf '  %sThese package(s) are already uninstalled; reinstall once rebuilt for the current runtime (pacman -S --needed %s) or remove any reverse dependants now flagged by pacman -Dk.%s\n' "$CAT" "${RECOVERY_RDD_FAILED_PKGS[*]}" "$RESET"
 	fi
 	printf "\n"
 	return 0
 }
 
-# v2.4.3 — what was NOT applied, why, and the exact action that would apply it.
+# v2.4.3/v2.4.4 — what was NOT applied, why, and the exact action that would apply it.
 # Remediation is always the SCOPED form; a blanket --overwrite="*" is never
 # suggested (it stays an interactive, typed-"yes" decision inside the ladder).
 report_recovery_declined() {
@@ -3704,7 +4219,7 @@ report_recovery_declined() {
 		fi
 	fi
 	if [[ ${#RECOVERY_DECLINED_BLOCKERS[@]} -gt 0 ]]; then
-		printf '%sInstalled packages blocking a transaction — pacman -Rdd was NOT run:%s\n' "$WARN" "$RESET"
+		printf '%sInstalled packages blocking a transaction — automatic removal was NOT run:%s\n' "$WARN" "$RESET"
 		for row in "${RECOVERY_DECLINED_BLOCKERS[@]}"; do
 			IFS="$RECOVERY_ROW_SEP" read -r pkg reason <<<"$row"
 			[[ -n "${seen[b:$pkg]:-}" ]] && continue
@@ -3712,8 +4227,19 @@ report_recovery_declined() {
 			case "$reason" in
 				protected) printf '  %s [protected] — base/base-devel member, never removed automatically%s\n' "$pkg" "$RESET" ;;
 				ignored) printf '  %s [ignored] — on the ignore list, never removed automatically%s\n' "$pkg" "$RESET" ;;
+				protected-chain) printf '  %s [protected-chain] — reverse-dependency chain includes a base/base-devel member, never removed automatically%s\n' "$pkg" "$RESET" ;;
+				ignored-chain) printf '  %s [ignored-chain] — reverse-dependency chain includes an ignored package, never removed automatically%s\n' "$pkg" "$RESET" ;;
 				ambiguous) printf '  %s [ambiguous] — one side of a conflict pair; interactive disambiguation (-i) required%s\n' "$pkg" "$RESET" ;;
-				removal-failed) printf '  %s [removal-failed] — pacman -Rdd failed; see %s%s\n' "$pkg" "$LOGFILE" "$RESET" ;;
+				foreign-explicit-leaf) printf '  %s [foreign-explicit-leaf] — explicit foreign package (not in synced repos); run interactively (-i) or remove manually via sudo pacman -Rns %s%s\n' "$pkg" "$pkg" "$RESET" ;;
+				foreign-chain)
+					parents=()
+					while IFS= read -r dependants; do
+						[[ -n "$dependants" ]] && parents+=("$dependants")
+					done < <(transitive_reverse_dependants_of "$pkg")
+					printf '  %s [foreign-chain] — foreign library required by: %s (run interactively with -i or remove cleanly via sudo pacman -Rns %s %s)%s\n' "$pkg" "${parents[*]:-unknown}" "${parents[*]:-}" "$pkg" "$RESET"
+					;;
+				blocked-by-other) printf '  %s [deferred] — skipped -Rdd because another blocker in the same transaction remains unresolved%s\n' "$pkg" "$RESET" ;;
+				removal-failed) printf '  %s [removal-failed] — blocker removal failed; see %s%s\n' "$pkg" "$LOGFILE" "$RESET" ;;
 				*)
 					parents=()
 					while IFS= read -r dependants; do
@@ -3729,7 +4255,7 @@ report_recovery_declined() {
 			esac
 		done
 		if [[ ${#rdd_unattended[@]} -gt 0 ]]; then
-			printf '  %sRe-run with -I to authorize the chain: pacman -Rdd %s -> retry the transaction -> reinstall %s%s\n' "$CAT" "${rdd_unattended[*]}" "${rdd_unattended[*]}" "$RESET"
+			printf '  %sRe-run with -I to authorize recovery for: %s%s\n' "$CAT" "${rdd_unattended[*]}" "$RESET"
 		fi
 	fi
 	printf "\n"
@@ -3978,8 +4504,8 @@ report_orphan_findings() {
 
 emit_final_verdict() {
 	printf '%s— %s v%s —%s\n' "$BLUE" "${APP_NAME}" "${APP_VERSION}" "$RESET"
-	if [[ "${STRICT_EXIT}" = true && ${#last_missing[@]} -gt 0 ]]; then
-		log_message "INFO" "Strict exit mode (-r): exiting 2 with ${#last_missing[@]} unresolved missing dependency(ies)."
+	if [[ "${STRICT_EXIT}" = true && ( ${#last_missing[@]} -gt 0 || "${UPGRADE_TX_BLOCKED}" = true ) ]]; then
+		log_message "INFO" "Strict exit mode (-r): exiting 2 (unresolved missing deps: ${#last_missing[@]}, upgrade tx blocked: ${UPGRADE_TX_BLOCKED})."
 		exit 2
 	fi
 	exit 0
@@ -4155,7 +4681,7 @@ Options:
                  (failed/incomplete heals are listed with remediation commands).
   -e             Deep integrity audit (pacman -Qkk): hashes every tracked file (report-only).
   -o             Orphan report (pacman -Qdtq): lists unneeded dependencies.
-  -r             Strict exit codes: exits 2 if unresolvable missing dependencies persist.
+  -r             Strict exit codes: exits 2 if unresolvable missing dependencies or a blocked upgrade transaction persist.
   -d             Enable debug logging.
   -V             Show version and exit.
   -h             Show this help and exit.
@@ -4177,6 +4703,12 @@ Conflict & blocker recovery (v2.4.0):
   of looping a provable no-op, and packages still failing pacman -Qk after
   a heal get an evidence-based diagnosis (missing paths, per-path owners,
   installed-vs-repository versions).
+  Upgrade feasibility audit (v2.4.4): when upgrades are pending, a read-only
+  'pacman -Su --print' check detects soname/dependency blockers even when
+  pacman -Qk and pacman -Dk are clean, classifies blockers with their full
+  transitive reverse-dependency chains, auto-cleans only unprotected foreign
+  asdep leaves via 'pacman -Rns' under -I (never silently removing explicit
+  foreign apps or multi-package chains), and prompts cleanly under -i.
 
 Environment:
   NO_COLOR       Set (any value) to force plain-text output; colors are also
@@ -4258,6 +4790,12 @@ main() {
 	log_message "INFO" "Ignore groups:   ${ignored_groups_str:-none}"
 	[[ ${#TARGET_PKGLIST[@]} -gt 0 ]] && log_message "INFO" "Targets: ${TARGET_PKGLIST[*]}"
 
+	# v2.4.4: run read-only upgrade feasibility audit after ignore lists (-p/-k/-g
+	# and pacman.conf) are finalized, and clear/report foreign blockers before
+	# integrity heals and closure.
+	audit_upgrade_feasibility
+	resolve_upgrade_blockers
+
 	audit_system_integrity
 	heal_broken_packages
 
@@ -4280,13 +4818,18 @@ main() {
 		# run printed 'no further action needed' over 241 unhealed packages).
 		# v2.3.2: stale-python-unresolved heals count as outstanding too —
 		# a reinstall that cannot fix the defect is not 'no further action'.
-		if [[ ${#HEAL_STILL_BROKEN_PKGS[@]} -eq 0 && $((${#HEAL_UNHEALED_OFFICIAL_PKGS[@]} + ${#HEAL_UNHEALED_AUR_PKGS[@]} + ${#HEAL_UNHEALED_UNKNOWN_PKGS[@]} + ${#HEAL_STALE_UNRESOLVED_PKGS[@]})) -eq 0 ]]; then
+		# v2.4.4: blocked upgrades and declined/failed recoveries also suppress
+		# the 'no further action needed' headline.
+		if [[ "$UPGRADE_TX_BLOCKED" = false && ${#HEAL_STILL_BROKEN_PKGS[@]} -eq 0 && $((${#HEAL_UNHEALED_OFFICIAL_PKGS[@]} + ${#HEAL_UNHEALED_AUR_PKGS[@]} + ${#HEAL_UNHEALED_UNKNOWN_PKGS[@]} + ${#HEAL_STALE_UNRESOLVED_PKGS[@]} + ${#RECOVERY_DECLINED_CONFLICTS[@]} + ${#RECOVERY_DECLINED_BLOCKERS[@]} + ${#RECOVERY_RDD_FAILED_PKGS[@]})) -eq 0 ]]; then
 			printf '%s All dependencies satisfied — no further action needed.%s\n' "$OK" "$RESET"
 		else
-			printf '%s All dependencies satisfied (see integrity-heal status below).%s\n' "$OK" "$RESET"
+			printf '%s Local dependencies satisfied — action required (see status below).%s\n' "$WARN" "$RESET"
 		fi
 		if ((PENDING_UPGRADES_COUNT > 0)); then
-			if (( ${#PREFLIGHT_RESIDUAL_PKGS[@]} > 0 )); then
+			if [[ "$UPGRADE_TX_BLOCKED" = true ]]; then
+				printf '%sNote: %d package upgrade(s) pending, but "pacman -Syu" is currently BLOCKED (see below).%s\n' \
+					"$WARN" "$PENDING_UPGRADES_COUNT" "$RESET"
+			elif (( ${#PREFLIGHT_RESIDUAL_PKGS[@]} > 0 )); then
 				# v2.3.2: the preflight already ran 'pacman -Syu' this run and
 				# could not clear these — they are held back (IgnorePkg/
 				# IgnoreGroup or repository usage policy). Advising another
@@ -4300,6 +4843,7 @@ main() {
 					"${PENDING_PYTHON_UPGRADE:+ (including 'python')}" "$RESET"
 			fi
 		fi
+		report_upgrade_blocker_findings
 		report_heal_outcome
 		report_pacnew_findings
 		report_recovery_outcome
@@ -4374,6 +4918,7 @@ main() {
 		printf "%s'yay' required for AUR deps but not found (install it from AUR: git clone https://aur.archlinux.org/yay.git, then cd yay && makepkg -si).%s\n" "$WARN" "$RESET" >&2
 	fi
 
+	report_upgrade_blocker_findings
 	report_unresolvable_findings
 	report_heal_outcome
 	report_pacnew_findings

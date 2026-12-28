@@ -435,35 +435,81 @@ svp_stop_caddy_port() {
 	fi
 }
 
+svp_find_mpv_socket() {
+	local explicit="${1:-}"
+	local cand
+	if [[ -n "$explicit" ]]; then
+		[[ -S "$explicit" ]] && { printf '%s\n' "$explicit"; return 0; }
+		return 1
+	fi
+	local -a cands=()
+	[[ -S "$MPV_SOCKET" ]] && cands+=("$MPV_SOCKET")
+	local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+	if [[ -d "$rt" ]]; then
+		while IFS= read -r cand; do
+			[[ -S "$cand" ]] && cands+=("$cand")
+		done < <(find "$rt" -maxdepth 1 -type s -name 'mpv*.sock' -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+	fi
+	while IFS= read -r cand; do
+		[[ -S "$cand" && "$cand" != "$MPV_SOCKET" ]] && cands+=("$cand")
+	done < <(find /tmp -maxdepth 1 -type s \( -name 'mpvsocket*' -o -name 'mpv*.sock' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+	for cand in "${cands[@]}"; do
+		if python3 -I - "$cand" <<'PYEOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    s.connect(sys.argv[1])
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PYEOF
+		then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
 svp_cast_mpv() {
-	local sock="${1:-$MPV_SOCKET}"
-	[[ -S "$sock" ]] || die "Active mpv IPC socket not found: $sock"
-	local py_out
-	py_out="$(python3 -I - "$sock" <<'PYEOF'
+	local sock=""
+	sock="$(svp_find_mpv_socket "${1:-}" || true)"
+	[[ -n "$sock" ]] || die "No live mpv IPC socket found (checked $MPV_SOCKET and \${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}/mpv*.sock — is mpv running?)"
+	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
+	mkdir -p "$cache_dir"
+	local active_m3u="${cache_dir}/mpv-active.m3u"
+
+	local res_line=""
+	res_line="$(python3 -I - "$sock" "$active_m3u" <<'PYEOF'
 import json, socket, sys
 
-sock_path = sys.argv[1]
+sock_path, out_m3u = sys.argv[1], sys.argv[2]
+
 def ipc(cmd):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(2.0)
+    s.settimeout(4.0)
     try:
         s.connect(sock_path)
-        s.sendall((json.dumps({"command": cmd}) + "
-").encode("utf-8"))
+        s.sendall((json.dumps({"command": cmd}) + "\n").encode("utf-8"))
         buf = b""
-        while b"
-" not in buf:
+        while True:
             chunk = s.recv(65536)
             if not chunk:
                 break
             buf += chunk
-        for line in buf.decode("utf-8", errors="replace").splitlines():
-            try:
-                obj = json.loads(line)
-                if "error" in obj:
-                    return obj.get("data")
-            except Exception:
-                pass
+            if b"\n" in buf:
+                for line in buf.decode("utf-8", errors="replace").splitlines():
+                    try:
+                        obj = json.loads(line)
+                        if "error" in obj:
+                            return obj.get("data")
+                    except Exception:
+                        pass
+                if buf.endswith(b"\n"):
+                    break
         return None
     finally:
         s.close()
@@ -473,20 +519,39 @@ pl = ipc(["get_property", "playlist"]) or []
 pos = ipc(["get_property", "playlist-pos"])
 if not isinstance(pos, int) or pos < 0:
     pos = 0
-print(json.dumps({"path": cur_path, "playlist": pl, "pos": pos}))
+
+if not cur_path and not pl:
+    sys.exit(2)
+
+if len(pl) <= 1:
+    target = cur_path or (pl[0].get("filename") if pl else "") or ""
+    if not target:
+        sys.exit(2)
+    print("single\t" + target)
+    sys.exit(0)
+
+ordered = pl[pos:] + pl[:pos] if 0 <= pos < len(pl) else pl
+written = 0
+with open(out_m3u, "w", encoding="utf-8") as fh:
+    fh.write("#EXTM3U\n")
+    for item in ordered:
+        fn = (item.get("filename") or "").strip()
+        if fn:
+            fh.write(fn + "\n")
+            written += 1
+
+if written == 0:
+    sys.exit(2)
+print("playlist\t" + out_m3u)
 PYEOF
-	)" || die "Failed querying mpv IPC socket: $sock"
+	)" || die "Failed querying mpv IPC socket (or no active media): $sock"
 
-	local cur_path pl_len
-	cur_path="$(printf '%s' "$py_out" | jq -r '.path // empty')"
-	pl_len="$(printf '%s' "$py_out" | jq -r '.playlist | length')"
-	[[ -n "$cur_path" || "$pl_len" -gt 0 ]] || die "mpv has no active media loaded on $sock"
+	local mode target
+	mode="${res_line%%$'\t'*}"
+	target="${res_line#*$'\t'}"
+	[[ -n "$target" ]] || die "mpv returned empty media target on $sock"
 
-	if [[ "$pl_len" -le 1 ]]; then
-		local target="${cur_path}"
-		if [[ -z "$target" ]]; then
-			target="$(printf '%s' "$py_out" | jq -r '.playlist[0].filename // empty')"
-		fi
+	if [[ "$mode" == "single" ]]; then
 		case "$target" in
 			http://*|https://*|rtsp://*|rtmp://*)
 				svp_play "$target"
@@ -495,29 +560,9 @@ PYEOF
 				svp_cast_local "$target"
 				;;
 		esac
-		return 0
+	else
+		svp_cast_local "$target"
 	fi
-
-	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
-	mkdir -p "$cache_dir"
-	local active_m3u="${cache_dir}/mpv-active.m3u"
-	python3 -I - "$active_m3u" "$py_out" <<'PYEOF'
-import json, sys
-out_path = sys.argv[1]
-data = json.loads(sys.argv[2])
-pl = data.get("playlist") or []
-pos = data.get("pos", 0)
-ordered = pl[pos:] + pl[:pos] if 0 <= pos < len(pl) else pl
-with open(out_path, "w", encoding="utf-8") as fh:
-    fh.write("#EXTM3U
-")
-    for item in ordered:
-        fn = (item.get("filename") or "").strip()
-        if fn:
-            fh.write(fn + "
-")
-PYEOF
-	svp_cast_local "$active_m3u"
 }
 
 svp_cast_clip() {
@@ -559,7 +604,7 @@ svp_cast_clip() {
 svp_status_report() {
 	local as_json=0
 	[[ "${1:-}" == "--json" ]] && as_json=1
-	local lan_ip caddy_pid="" caddy_cfg="" atv_ok="false" log_last="null" mpv_sock_ok="false"
+	local lan_ip caddy_pid="" caddy_cfg="" atv_ok="false" log_last="null" mpv_sock="" mpv_sock_ok="false"
 	lan_ip="$(detect_lan_ip || true)"
 	[[ -n "$lan_ip" ]] || lan_ip="127.0.0.1"
 	local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/svp"
@@ -571,17 +616,28 @@ svp_status_report() {
 		fi
 	fi
 	[[ -f "${cache_dir}/caddy-${CADDY_PORT}.cfg" ]] && caddy_cfg="$(cat -- "${cache_dir}/caddy-${CADDY_PORT}.cfg" 2>/dev/null || true)"
-	[[ -S "$MPV_SOCKET" ]] && mpv_sock_ok="true"
+	mpv_sock="$(svp_find_mpv_socket || true)"
+	[[ -n "$mpv_sock" ]] && mpv_sock_ok="true"
 	local log_json=""
 	if log_json="$(curl -fsS --connect-timeout 2 --max-time 4 "${SVP_HOST}/r/log?last=0" 2>/dev/null)"; then
 		atv_ok="true"
 		log_last="$(printf '%s' "$log_json" | jq -r '.last // "null"' 2>/dev/null || printf 'null')"
 	fi
 	if [[ "$as_json" -eq 1 ]]; then
-		jq -n 			--arg host "$SVP_HOST" 			--arg lan_ip "$lan_ip" 			--argjson caddy_port "$CADDY_PORT" 			--arg caddy_pid "$caddy_pid" 			--arg caddy_cfg "$caddy_cfg" 			--argjson atv_reachable "$atv_ok" 			--argjson log_last "$log_last" 			--arg mpv_socket "$MPV_SOCKET" 			--argjson mpv_socket_active "$mpv_sock_ok" 			'{host:$host, lan_ip:$lan_ip, caddy_port:$caddy_port, caddy_pid:(if $caddy_pid=="" then null else ($caddy_pid|tonumber) end), caddy_cfg:(if $caddy_cfg=="" then null else $caddy_cfg end), atv_reachable:$atv_reachable, log_last:$log_last, mpv_socket:$mpv_socket, mpv_socket_active:$mpv_socket_active}'
+		jq -n \
+			--arg host "$SVP_HOST" \
+			--arg lan_ip "$lan_ip" \
+			--argjson caddy_port "$CADDY_PORT" \
+			--arg caddy_pid "$caddy_pid" \
+			--arg caddy_cfg "$caddy_cfg" \
+			--argjson atv_reachable "$atv_ok" \
+			--argjson log_last "$log_last" \
+			--arg mpv_socket "${mpv_sock:-$MPV_SOCKET}" \
+			--argjson mpv_socket_active "$mpv_sock_ok" \
+			'{host:$host, lan_ip:$lan_ip, caddy_port:$caddy_port, caddy_pid:(if $caddy_pid=="" then null else ($caddy_pid|tonumber) end), caddy_cfg:(if $caddy_cfg=="" then null else $caddy_cfg end), atv_reachable:$atv_reachable, log_last:$log_last, mpv_socket:$mpv_socket, mpv_socket_active:$mpv_socket_active}'
 	else
-		printf 'SVP_HOST=%s | LAN=%s:%s | caddy_pid=%s | atv_reachable=%s (log_last=%s) | mpv_socket=%s (%s)
-' 			"$SVP_HOST" "$lan_ip" "$CADDY_PORT" "${caddy_pid:-none}" "$atv_ok" "$log_last" "$MPV_SOCKET" "$mpv_sock_ok"
+		printf 'SVP_HOST=%s | LAN=%s:%s | caddy_pid=%s | atv_reachable=%s (log_last=%s) | mpv_socket=%s (%s)\n' \
+			"$SVP_HOST" "$lan_ip" "$CADDY_PORT" "${caddy_pid:-none}" "$atv_ok" "$log_last" "${mpv_sock:-$MPV_SOCKET}" "$mpv_sock_ok"
 	fi
 }
 
