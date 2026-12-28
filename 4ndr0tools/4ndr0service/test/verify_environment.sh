@@ -224,11 +224,13 @@ run_verification() {
         fi
     done
 
-    # ── 3. Toolchain Presence & Dead-Shebang Shim Audit ──────────────────────
+    # ── 3. Toolchain Presence, Dead-Shebang Shim & Pipx Perms Audit ──────────
     if [[ "$fix_mode" == "true" ]]; then
         sweep_dead_python_shims repair
+        check_pipx_home_perms repair
     else
         sweep_dead_python_shims audit
+        check_pipx_home_perms audit
     fi
     for tool in "${req_tools[@]}"; do
         if ! command -v "$tool" &>/dev/null; then

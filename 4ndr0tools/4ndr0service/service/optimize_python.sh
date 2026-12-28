@@ -199,6 +199,7 @@ optimize_python_service() {
     # sibling stale-pyenv wrappers (e.g. register-python-argcomplete, userpath,
     # pipx) cannot shadow /usr/bin/* even when /usr/bin/pipx itself is healthy.
     sweep_dead_python_shims repair
+    check_pipx_home_perms repair
 
     if ! command -v pipx &>/dev/null; then
         log_warn "Pipx absent. Executing PEP-668 compliant bootstrap..."
@@ -248,7 +249,12 @@ optimize_python_service() {
                 # pipx's free-text listing.
                 if pipx_package_is_installed "$tool"; then
                     log_info "Verifying tool integrity: $tool"
-                    run_bounded 900 "pipx upgrade $tool" pipx upgrade "$tool" >/dev/null 2>&1 || log_warn "Pipx upgrade failed for: $tool"
+                    local _pipx_out=""
+                    if ! _pipx_out="$(run_bounded 900 "pipx upgrade $tool" pipx upgrade "$tool" 2>&1)"; then
+                        local _pipx_err
+                        _pipx_err="$(printf '%s' "$_pipx_out" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-240)"
+                        log_warn "Pipx upgrade failed for: $tool${_pipx_err:+ — $_pipx_err}"
+                    fi
                 else
                     local pipx_status=$?
                     if (( pipx_status == 2 )); then

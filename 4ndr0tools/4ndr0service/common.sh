@@ -259,6 +259,45 @@ sweep_dead_python_shims() {
 
     if (( removed > 0 )); then
         hash -r 2>/dev/null || true
+    elif (( found == 0 )); then
+        log_success "Dead-shebang shim audit clean."
+    fi
+    return 0
+}
+
+# Verify that PIPX_HOME and its parent components under $HOME have no group/other
+# write bits (g+w/o+w), which modern pipx rejects before writing metadata.
+#   mode=audit  : report insecure path components without modifying disk.
+#   mode=repair : strip g+w,o+w on offending components under $HOME.
+check_pipx_home_perms() {
+    local mode="${1:-audit}"
+    local pipx_home="${PIPX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/pipx}"
+    [[ -d "$pipx_home" ]] || return 0
+
+    local dir="$pipx_home"
+    local issues=0
+    while [[ -n "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
+        if [[ "$dir" != "$HOME" && "$dir" != "$HOME/"* ]]; then
+            break
+        fi
+        if [[ -n "$(find "$dir" -maxdepth 0 -perm /022 -print -quit 2>/dev/null)" ]]; then
+            ((issues++)) || true
+            if [[ "$mode" == "repair" ]]; then
+                if chmod g-w,o-w -- "$dir" 2>/dev/null; then
+                    log_success "Tightened pipx path permissions (g-w,o-w): $dir"
+                else
+                    log_warn "Failed to tighten permissions on $dir — run: chmod g-w,o-w $dir"
+                fi
+            else
+                log_warn "Insecure write permissions on $dir (pipx rejects g+w/o+w) — run: chmod g-w,o-w $dir"
+            fi
+        fi
+        [[ "$dir" == "$HOME" ]] && break
+        dir="$(dirname -- "$dir")"
+    done
+
+    if (( issues == 0 )); then
+        log_success "Pipx path permissions clean ($pipx_home)."
     fi
     return 0
 }

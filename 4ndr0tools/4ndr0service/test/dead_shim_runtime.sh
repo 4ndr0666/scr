@@ -26,6 +26,14 @@ awk '
 ' "$SUITE_DIR/common.sh" >"$tmpdir/sweep_unit.sh"
 grep -q '^sweep_dead_python_shims()' "$tmpdir/sweep_unit.sh"
 
+# Extract check_pipx_home_perms() from common.sh
+awk '
+    /^check_pipx_home_perms\(\)[[:space:]]*\{/ { capture=1 }
+    capture { print }
+    capture && /^}$/ { exit }
+' "$SUITE_DIR/common.sh" >"$tmpdir/pipx_perms_unit.sh"
+grep -q '^check_pipx_home_perms()' "$tmpdir/pipx_perms_unit.sh" 
+
 # Extract _run_canonical_ghost_clean() from service/optimize_python.sh
 awk '
     /^_run_canonical_ghost_clean\(\)[[:space:]]*\{/ { capture=1 }
@@ -35,6 +43,7 @@ awk '
 grep -q '^_run_canonical_ghost_clean()' "$tmpdir/ghost_unit.sh"
 
 log_warn() { printf '[WARN] %s\n' "$*"; }
+log_success() { printf '[OK] %s\n' "$*"; }
 
 BIN_DIR="$tmpdir/local_bin"
 PIPX_BIN_DIR="$tmpdir/pipx_bin"
@@ -109,6 +118,66 @@ if grep -qE '^[[:space:]]+_run_canonical_ghost_clean[[:space:]]+"\$target_ver"' 
     pass_case "optimize_python.sh calls _run_canonical_ghost_clean for standalone safety"
 else
     fail_case "optimize_python.sh still calls bare clean_pip_ghosts"
+fi
+
+# 5. Clean sweep_dead_python_shims audit emits explicit [OK] confirmation
+rm -f "$BIN_DIR/custom-broken"
+clean_audit_out="$(sweep_dead_python_shims audit)"
+if [[ "$clean_audit_out" == *"[OK]"* ]]; then
+    pass_case "clean sweep_dead_python_shims audit emits [OK] confirmation"
+else
+    fail_case "clean sweep_dead_python_shims audit stayed silent: $clean_audit_out"
+fi
+
+# 6-7. check_pipx_home_perms audit & repair (g+w/o+w rejection by modern pipx)
+# shellcheck source=/dev/null
+source "$tmpdir/pipx_perms_unit.sh"
+HOME_SAVE="$HOME"
+HOME="$tmpdir/home"
+PIPX_HOME="$HOME/.local/share/pipx"
+mkdir -p "$PIPX_HOME"
+chmod 755 "$HOME" "$HOME/.local" "$HOME/.local/share"
+chmod 775 "$PIPX_HOME"
+
+perms_audit_out="$(check_pipx_home_perms audit)"
+if [[ "$perms_audit_out" == *"Insecure write permissions"* && -n "$(find "$PIPX_HOME" -maxdepth 0 -perm /022 -print -quit)" ]]; then
+    pass_case "check_pipx_home_perms audit flags g+w PIPX_HOME without mutating"
+else
+    fail_case "check_pipx_home_perms audit failed: $perms_audit_out"
+fi
+
+perms_repair_out="$(check_pipx_home_perms repair)"
+perms_recheck_out="$(check_pipx_home_perms audit)"
+if [[ -z "$(find "$PIPX_HOME" -maxdepth 0 -perm /022 -print -quit)" && "$perms_recheck_out" == *"[OK]"* ]]; then
+    pass_case "check_pipx_home_perms repair strips g+w,o+w and re-audits clean"
+else
+    fail_case "check_pipx_home_perms repair did not clear g+w,o+w: $perms_repair_out | $perms_recheck_out"
+fi
+HOME="$HOME_SAVE"
+
+# 8. Option 10 (_run_full_audit) touches .scr_dirty on FIX_MODE=true and skips on FIX_MODE=false
+opt10_cache="$tmpdir/opt10_cache"
+opt10_pkg="$tmpdir/opt10_pkg"
+mkdir -p "$opt10_cache" "$opt10_pkg/test"
+cat >"$opt10_pkg/test/final_audit.sh" <<'FA'
+run_audit() { :; }
+FA
+(
+    export PKG_PATH="$opt10_pkg" XDG_CACHE_HOME="$opt10_cache"
+    unset _4NDR0_COMMON_VIEW_SOURCED
+    # shellcheck source=/dev/null
+    source "$SUITE_DIR/view/common_view.sh"
+    export FIX_MODE="false"
+    _run_full_audit
+    [[ ! -e "$opt10_cache/.scr_dirty" ]]
+    export FIX_MODE="true"
+    _run_full_audit
+    [[ -e "$opt10_cache/.scr_dirty" ]]
+)
+if [[ $? -eq 0 ]]; then
+    pass_case "Option 10 (_run_full_audit) touches .scr_dirty only when FIX_MODE=true"
+else
+    fail_case "Option 10 (_run_full_audit) .scr_dirty behavior failed"
 fi
 
 printf '\nDead-shim & ghost-delegation runtime proof: %d passed, %d failed\n' "$pass" "$fail"

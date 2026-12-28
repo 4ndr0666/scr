@@ -27,6 +27,10 @@ _run_full_audit() {
             run_verification
         fi
     fi
+    if [[ "${FIX_MODE:-false}" == "true" && -n "${XDG_CACHE_HOME:-}" ]]; then
+        mkdir -p -- "$XDG_CACHE_HOME" 2>/dev/null || true
+        touch "${XDG_CACHE_HOME}/.scr_dirty" 2>/dev/null || true
+    fi
 }
 
 _ensure_asc_loaded() {
