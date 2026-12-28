@@ -70,7 +70,7 @@ optimize_electron_service() {
     local _var _unset_any=false
     for _var in "${conflicting_vars[@]}"; do
         if [[ -n "${!_var:-}" ]]; then
-            log_warn "Detected ${_var}="${!_var}" in environment — unsetting for NVM compatibility."
+            log_warn "Detected ${_var}=\"${!_var}\" in environment — unsetting for NVM compatibility."
             unset "$_var"
             _unset_any=true
         fi

@@ -160,7 +160,7 @@ c3_out="$(
 )" || c3_rc=$?
 c3_rc="${c3_rc:-0}"
 assert_ok "Node 25+ missing corepack bootstraps corepack@latest and enables shims" \
-    bash -c '[[ "$1" -eq 0 && -f "$2" ]] && grep -q "npm install -g corepack@latest" "$2" && grep -q "corepack enable" "$2"' _ "$c3_rc" "$TMP/c3/log/calls"
+    bash -c '[[ "$1" -eq 0 && "$3" != *"MISSING_FN"* && -f "$2" ]] && grep -q "npm install -g corepack@latest" "$2" && grep -q "corepack enable" "$2"' _ "$c3_rc" "$TMP/c3/log/calls" "$c3_out"
 
 # ── Case 4 (Ticket 02): keyid single-shot recovery + retry ───────────────────
 mkdir -p "$TMP/c4/bin" "$TMP/c4/log"
@@ -197,7 +197,7 @@ c4_out="$(
 )" || c4_rc=$?
 c4_rc="${c4_rc:-0}"
 assert_ok "keyid error triggers single-shot corepack@latest upgrade, enable, and retry" \
-    bash -c '[[ "$1" -eq 0 ]] && [[ "$(cat "$2/prepare_count")" -eq 2 ]] && grep -q "npm install -g corepack@latest" "$2/calls" && grep -q "corepack enable" "$2/calls"' _ "$c4_rc" "$TMP/c4/log"
+    bash -c '[[ "$1" -eq 0 && "$3" == *"keyid"* ]] && [[ "$(cat "$2/prepare_count")" -eq 2 ]] && grep -q "npm install -g corepack@latest" "$2/calls" && grep -q "corepack enable" "$2/calls"' _ "$c4_rc" "$TMP/c4/log" "$c4_out"
 
 # ── Case 5 (Ticket 02): non-keyid error surfaces stderr <=240 chars, no retry
 mkdir -p "$TMP/c5/bin" "$TMP/c5/log"
