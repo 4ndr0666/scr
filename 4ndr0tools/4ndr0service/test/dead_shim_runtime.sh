@@ -180,5 +180,26 @@ else
     fail_case "Option 10 (_run_full_audit) .scr_dirty behavior failed"
 fi
 
+# 9. ensure_dir() creates directories without g+w/o+w even under umask 0002
+awk '
+    /^ensure_dir\(\)[[:space:]]*\{/ { capture=1 }
+    capture { print }
+    capture && /^}$/ { exit }
+' "$SUITE_DIR/common.sh" >"$tmpdir/ensure_dir_unit.sh"
+grep -q '^ensure_dir()' "$tmpdir/ensure_dir_unit.sh"
+log_info() { printf '[INFO] %s\n' "$*"; }
+# shellcheck source=/dev/null
+source "$tmpdir/ensure_dir_unit.sh"
+umask_target="$tmpdir/umask_pipx/nested"
+(
+    umask 0002
+    ensure_dir "$umask_target" >/dev/null
+)
+if [[ -d "$umask_target" && -z "$(find "$tmpdir/umask_pipx" -perm /022 -print -quit)" ]]; then
+    pass_case "ensure_dir creates directories without g+w/o+w under umask 0002"
+else
+    fail_case "ensure_dir allowed g+w/o+w under umask 0002"
+fi
+
 printf '\nDead-shim & ghost-delegation runtime proof: %d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

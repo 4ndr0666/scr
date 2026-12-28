@@ -327,7 +327,7 @@ ensure_dir() {
     local dir="${1:-}"
     [[ -z "$dir" ]] && return 0
     if [[ ! -d "$dir" ]]; then
-        mkdir -p "$dir"
+        (umask 0022 && mkdir -p -- "$dir")
         log_info "Created directory: $dir"
     fi
 }

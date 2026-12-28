@@ -90,6 +90,7 @@ After=network.target
 
 [Service]
 Type=oneshot
+UMask=0022
 Environment=PKG_PATH=$PKG_PATH
 ExecStart=$PKG_PATH/main.sh --fix --report
 StandardOutput=journal
@@ -116,6 +117,14 @@ if systemctl --user list-unit-files env_maintenance.timer &>/dev/null; then
     log_success "4ndr0service Healing Loop ACTIVE."
 else
     log_warn "env_maintenance.timer not found after deployment. Check unit files in $SYSTEMD_USER_DIR."
+fi
+
+# ── PIPX PATH PERMISSION HEALING ─────────────────────────────────────────────
+# Repair insecure g+w/o+w bits on PIPX_HOME (and parents under $HOME) during
+# deployment so post-install --report passes clean without waiting for the
+# first daily env_maintenance.timer firing.
+if declare -f check_pipx_home_perms >/dev/null 2>&1; then
+    check_pipx_home_perms repair
 fi
 
 # ── AUDITD RULE PROVISIONING ──────────────────────────────────────────────────

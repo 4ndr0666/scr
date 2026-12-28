@@ -63,6 +63,7 @@ DEPLOY="$HOME_DIR/config/systemd/user"
 assert_file "$DEPLOY/env_maintenance.service"
 assert_file "$DEPLOY/env_maintenance.timer"
 assert_contains "$DEPLOY/env_maintenance.service" "Environment=PKG_PATH=$SUITE"
+assert_contains "$DEPLOY/env_maintenance.service" "UMask=0022"
 assert_contains "$DEPLOY/env_maintenance.service" "ExecStart=$SUITE/main.sh --fix --report"
 assert_contains "$DEPLOY/env_maintenance.timer" "OnCalendar=daily"
 assert_contains "$HOME_DIR/systemctl.log" "--user daemon-reload"
@@ -88,6 +89,16 @@ run_fixture "$MISSING_SUITE" "$MISSING_HOME"
 assert_file "$MISSING_SUITE/systemd/env_maintenance.service"
 assert_file "$MISSING_HOME/config/systemd/user/env_maintenance.service"
 assert_contains "$MISSING_HOME/config/systemd/user/env_maintenance.service" "Environment=PKG_PATH=$MISSING_SUITE"
+assert_contains "$MISSING_HOME/config/systemd/user/env_maintenance.service" "UMask=0022"
 assert_contains "$MISSING_HOME/config/systemd/user/env_maintenance.service" "ExecStart=$MISSING_SUITE/main.sh --fix --report"
+
+# Deploy-time pipx permission repair: insecure g+w PIPX_HOME is tightened
+# immediately during deployment rather than waiting for the daily timer.
+PIPX_FIX_HOME="$TMP/pipx-fix-home"
+mkdir -p "$PIPX_FIX_HOME/data/pipx"
+chmod 755 "$PIPX_FIX_HOME" "$PIPX_FIX_HOME/data"
+chmod 775 "$PIPX_FIX_HOME/data/pipx"
+PIPX_HOME="$PIPX_FIX_HOME/data/pipx" run_fixture "$SUITE" "$PIPX_FIX_HOME"
+[[ -z "$(find "$PIPX_FIX_HOME/data/pipx" -maxdepth 0 -perm /022 -print -quit)" ]] || fail "install_env_maintenance.sh left g+w/o+w on PIPX_HOME"
 
 printf '[PASS] systemd installer runtime: flat template discovery, custom-root patching, activation, source preservation, rerun idempotency, and missing-service generation\n'
