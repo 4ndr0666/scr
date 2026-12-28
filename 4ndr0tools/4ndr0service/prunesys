@@ -380,15 +380,41 @@ if (( _pycache_rc != 0 )); then
 fi
 
 _ro_pyc_count=0
+_first_ro_pyc=""
 while IFS= read -r -d '' _pyc; do
-    if [[ -w "$_pyc" && -w "${_pyc%/*}" ]]; then
+    _pyc_parent="${_pyc%/*}"
+    if [[ -w "$_pyc" && -w "$_pyc_parent" ]]; then
+        safe_rm_dir "$_pyc"
+        continue
+    fi
+
+    # Dynamic recovery for user-owned read-only __pycache__ / parent dirs:
+    # temporarily add u+w, remove __pycache__, and restore parent's original mode.
+    _orig_parent_mode=""
+    _parent_unlocked=0
+    if [[ ! -w "$_pyc_parent" && -O "$_pyc_parent" ]]; then
+        _orig_parent_mode="$(stat -c '%a' -- "$_pyc_parent" 2>/dev/null || true)"
+        if chmod u+w -- "$_pyc_parent" 2>/dev/null; then
+            _parent_unlocked=1
+        fi
+    fi
+    if [[ ! -w "$_pyc" && -O "$_pyc" ]]; then
+        chmod -R u+w -- "$_pyc" 2>/dev/null || true
+    fi
+
+    if [[ -w "$_pyc" && -w "$_pyc_parent" ]]; then
         safe_rm_dir "$_pyc"
     else
         ((_ro_pyc_count++)) || true
+        [[ -z "$_first_ro_pyc" ]] && _first_ro_pyc="$_pyc"
+    fi
+
+    if (( _parent_unlocked == 1 )) && [[ -n "$_orig_parent_mode" ]]; then
+        chmod "$_orig_parent_mode" -- "$_pyc_parent" 2>/dev/null || true
     fi
 done < "${_PYCACHE_LIST_FILE}"
 if (( _ro_pyc_count > 0 )); then
-    echo "[WARN] pycache sweep skipped ${_ro_pyc_count} read-only __pycache__ dir(s)."
+    echo "[WARN] pycache sweep skipped ${_ro_pyc_count} non-writable __pycache__ dir(s) (first: ${_first_ro_pyc})."
 fi
 
 # 7. DESKTOP / XDG TRANSIENT CACHES

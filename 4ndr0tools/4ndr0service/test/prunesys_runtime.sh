@@ -127,10 +127,19 @@ if [[ ! -e "$c2/home/.local/share/nvm/.cache" \
    && ! -e "$c2/home/.cache/electron" \
    && ! -e "$c2/home/.cache/gem" \
    && ! -e "$c2/home/.cache/thumbnails" \
-   && ! -e "$c2/home/proj/__pycache__" ]]; then
-    pass_case "full-gamut caches (nvm/rustup/bun/pyenv/uv/node-gyp/electron/gem/thumbnails) pruned"
+   && ! -e "$c2/home/proj/__pycache__" \
+   && ! -e "$c2/home/ro_parent/__pycache__" ]]; then
+    pass_case "full-gamut caches and user-owned read-only __pycache__ dynamically pruned"
 else
     fail_case "one or more full-gamut cache dirs survived prune"
+fi
+if (( EUID != 0 )); then
+    ro_mode="$(stat -c '%a' -- "$c2/home/ro_parent" 2>/dev/null || true)"
+    if [[ "$ro_mode" == "555" ]]; then
+        pass_case "read-only parent mode restored after dynamic __pycache__ prune (mode=$ro_mode)"
+    else
+        fail_case "read-only parent mode not restored: expected 555, got ${ro_mode:-empty}"
+    fi
 fi
 
 # Case 3: Intelligent NVM multi-version pruning preserves default, custom aliases,
