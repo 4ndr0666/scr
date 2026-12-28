@@ -90,10 +90,10 @@ fi
 
 # 2. Repair mode deletes dead Python shims in both dirs, preserves healthy + non-Python scripts
 repair_out="$(sweep_dead_python_shims repair)"
-if [[ ! -e "$BIN_DIR/register-python-argcomplete" && ! -e "$PIPX_BIN_DIR/stale-tool" ]]; then
+if [[ ! -e "$BIN_DIR/register-python-argcomplete" && ! -e "$PIPX_BIN_DIR/stale-tool" && "$repair_out" == *"Removed dead Python shim"* ]]; then
     pass_case "repair mode removed dead pyenv shims in both BIN_DIR and PIPX_BIN_DIR"
 else
-    fail_case "repair mode left dead pyenv shim behind"
+    fail_case "repair mode left dead pyenv shim behind: $repair_out"
 fi
 if [[ -e "$BIN_DIR/healthy-tool" && -e "$BIN_DIR/custom-broken" ]]; then
     pass_case "repair mode preserved healthy script and non-Python broken script"
