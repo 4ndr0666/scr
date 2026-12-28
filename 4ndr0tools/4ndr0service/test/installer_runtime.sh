@@ -60,5 +60,14 @@ else
     pass_case 'systemd deployment failure propagates'
 fi
 
+# Installer should validate sudo upfront when run unprivileged (non-dry-run)
+# and document unprivileged invocation in usage().
+if grep -Fq 'sudo -v || { log_error "sudo authentication failed; installation aborted."; exit 1; }' "$INSTALLER" \
+   && ! grep -Fq 'sudo $(basename "$0")' "$INSTALLER"; then
+    pass_case 'installer validates sudo upfront and documents unprivileged invocation'
+else
+    fail_case 'installer validates sudo upfront and documents unprivileged invocation'
+fi
+
 printf '\nGUPv5.3.1 installer failure-propagation proof: %d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

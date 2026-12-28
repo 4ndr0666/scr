@@ -88,9 +88,9 @@ Options:
   -h, --help          Show this help.
 
 Examples:
-  sudo $(basename "$0")               # Standard install to /opt/4ndr0service
-  sudo $(basename "$0") -n            # Dry-run simulation
-  sudo $(basename "$0") -u            # Uninstall
+  ./$(basename "$0")                  # Standard install to /opt/4ndr0service (escalates via sudo internally)
+  ./$(basename "$0") -n               # Dry-run simulation
+  ./$(basename "$0") -u               # Uninstall
 EOF
 }
 
@@ -103,6 +103,23 @@ while [[ $# -gt 0 ]]; do
         *) log_error "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
+
+# ── PRIVILEGE PREFLIGHT ───────────────────────────────────────────────────────
+# Run as your normal user: install.sh escalates per-command via sudo only for
+# root-owned paths (/opt, /usr/local/bin, /etc/audit) while keeping user-scope
+# systemd and --report calls inside your real environment.
+if [[ "$DRY_RUN" == "false" ]]; then
+    if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" ]]; then
+        log_warn "Invoked under sudo; prefer running './$(basename "$0")' as your normal user (privileged steps escalate internally)."
+    elif [[ "$(id -u)" -ne 0 ]]; then
+        if ! command -v sudo &>/dev/null; then
+            log_error "sudo is required to install to system directories but was not found in PATH."
+            exit 1
+        fi
+        log_step "Validating sudo privileges for system-level steps..."
+        sudo -v || { log_error "sudo authentication failed; installation aborted."; exit 1; }
+    fi
+fi
 
 _run_systemctl_user() {
     if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" ]]; then

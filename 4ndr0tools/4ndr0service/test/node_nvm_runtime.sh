@@ -119,6 +119,36 @@ match_rc="${match_rc:-0}"
 assert_ok "check_node_version_drift emits no drift warning when major matches" \
     bash -c '[[ "$1" -eq 0 && "$2" != *"drift"* && "$2" != *"MISSING_FN"* ]]' _ "$match_rc" "$match_out"
 
+# ── Case 2c: non-interactive PATH (system node) prefers installed NVM default ─
+mkdir -p "$TMP/c2c/sysbin" "$TMP/c2c/nvm/alias" "$TMP/c2c/nvm/versions/node/v22.11.0/bin" "$TMP/c2c/cfg/4ndr0service"
+printf '%s\n' '{"node_version":"22.11.0"}' >"$TMP/c2c/cfg/4ndr0service/config.json"
+printf '%s\n' '22.11.0' >"$TMP/c2c/nvm/alias/default"
+cat >"$TMP/c2c/sysbin/node" <<'EOF'
+#!/usr/bin/env bash
+echo "v26.15.1"
+EOF
+cat >"$TMP/c2c/nvm/versions/node/v22.11.0/bin/node" <<'EOF'
+#!/usr/bin/env bash
+echo "v22.11.0"
+EOF
+chmod +x "$TMP/c2c/sysbin/node" "$TMP/c2c/nvm/versions/node/v22.11.0/bin/node"
+noninteractive_out="$(
+    export PATH="$TMP/c2c/sysbin:/usr/bin:/bin"
+    export HOME="$TMP/c2c/home"
+    export XDG_DATA_HOME="$TMP/c2c/data"
+    export XDG_CONFIG_HOME="$TMP/c2c/cfg"
+    export XDG_STATE_HOME="$TMP/c2c/state"
+    export XDG_CACHE_HOME="$TMP/c2c/cache"
+    export NVM_DIR="$TMP/c2c/nvm"
+    mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+    # shellcheck source=/dev/null
+    source "$SVC/common.sh"
+    check_node_version_drift 2>&1
+)" || noninteractive_rc=$?
+noninteractive_rc="${noninteractive_rc:-0}"
+assert_ok "check_node_version_drift prefers installed NVM default over system node in non-interactive PATH" \
+    bash -c '[[ "$1" -eq 0 && "$2" != *"drift"* ]]' _ "$noninteractive_rc" "$noninteractive_out"
+
 # ── Case 3 (Ticket 02): _ensure_corepack_ready Node 25+ bootstrap ────────────
 mkdir -p "$TMP/c3/service/service" "$TMP/c3/bin" "$TMP/c3/log"
 cat >"$TMP/c3/service/common.sh" <<'EOF'

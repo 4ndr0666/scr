@@ -458,15 +458,38 @@ check_node_version_drift() {
         pin=$(jq -r '.node_version // "lts/*"' "$cfg" 2>/dev/null || echo "lts/*")
     fi
 
-    local active=""
-    if command -v node &>/dev/null; then
-        active=$(node --version 2>/dev/null || true)
-    fi
-
     local nvm_dir="${NVM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/nvm}"
     local alias_default=""
     if [[ -f "${nvm_dir}/alias/default" ]]; then
         alias_default=$(head -n1 -- "${nvm_dir}/alias/default" 2>/dev/null || true)
+    fi
+
+    local active=""
+    local active_bin=""
+    active_bin=$(command -v node 2>/dev/null || true)
+
+    # Non-interactive environments (systemd, sudo -u with secure_path) do not
+    # load NVM into PATH and fall through to system /usr/bin/node. When the
+    # resolved node binary sits outside $NVM_DIR, prefer the installed NVM
+    # default binary so drift is audited against the managed NVM runtime.
+    if [[ -z "$active_bin" || "$active_bin" != "${nvm_dir}/"* ]]; then
+        if [[ -n "$alias_default" ]]; then
+            local _def_ver="${alias_default#v}"
+            local _nvm_node="${nvm_dir}/versions/node/v${_def_ver}/bin/node"
+            if [[ -x "$_nvm_node" ]]; then
+                active_bin="$_nvm_node"
+            elif [[ "$_def_ver" =~ ^[0-9]+(\.[0-9]+)?$ && -d "${nvm_dir}/versions/node" ]]; then
+                local _cand=""
+                _cand=$(find "${nvm_dir}/versions/node" -maxdepth 1 -mindepth 1 -type d -name "v${_def_ver}.*" 2>/dev/null | sort -V | tail -n1 || true)
+                if [[ -n "$_cand" && -x "${_cand}/bin/node" ]]; then
+                    active_bin="${_cand}/bin/node"
+                fi
+            fi
+        fi
+    fi
+
+    if [[ -n "$active_bin" && -x "$active_bin" ]]; then
+        active=$("$active_bin" --version 2>/dev/null || true)
     fi
 
     if [[ -z "$active" ]]; then
