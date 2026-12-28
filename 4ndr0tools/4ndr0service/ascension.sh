@@ -67,7 +67,10 @@ clean_pip_ghosts() {
     log_psi "Initiating Ghost Exorcism Protocol on Python ${1:-3.14.6}"
 
     local py_version="${1:-3.14.6}"
-    local pyenv_base="${PYENV_ROOT:-${USER_HOME}/.local/share/pyenv}"
+    local pyenv_base="${USER_HOME}/.local/share/pyenv"
+    if [[ -n "${PYENV_ROOT:-}" && "${PYENV_ROOT}" == "${USER_HOME}/"* ]]; then
+        pyenv_base="${PYENV_ROOT}"
+    fi
     local site_pkgs="${pyenv_base}/versions/${py_version}/lib/python${py_version%.*}/site-packages"
 
     if [[ ! -d "$site_pkgs" ]]; then
