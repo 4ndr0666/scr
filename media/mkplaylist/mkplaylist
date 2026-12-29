@@ -220,7 +220,7 @@ OPT_BIND=""
 OPT_CAST=no
 OPT_UPLOAD_CAST=yes
 OPT_MAX_ENTRIES=0
-OPT_ATV_IP="192.168.1.211"
+OPT_ATV_IP="${SVP_HOST:-192.168.1.211}"
 OPT_VALIDATE=auto
 SET_TYPE=0
 SET_SORT=0
@@ -343,7 +343,10 @@ if [ "$OPT_CADDY" = yes ]; then
 				*) OPT_PORT=$(tui_input "Enter listen port" ":3000") ;;
 			esac
 		else
-			OPT_PORT=":3000"
+			_svp_def_port="${SVP_CADDY_PORT:-3000}"
+			_svp_def_port="${_svp_def_port#:}"
+			case $_svp_def_port in ''|*[!0-9]*) _svp_def_port=3000 ;; esac
+			OPT_PORT=":${_svp_def_port}"
 		fi
 	fi
 	if [ "$SET_BIND" -eq 0 ]; then
@@ -365,8 +368,11 @@ fi
 
 case $OPT_BASE_URL in
 	auto)
+		_svp_def_port="${SVP_CADDY_PORT:-3000}"
+		_svp_def_port="${_svp_def_port#:}"
+		case $_svp_def_port in ''|*[!0-9]*) _svp_def_port=3000 ;; esac
 		_pnum=${OPT_PORT#:}
-		_pnum=${_pnum:-3000}
+		_pnum=${_pnum:-$_svp_def_port}
 		OPT_BASE_URL="http://${LAN_IP}:${_pnum}"
 		;;
 	rel|relative|none)
@@ -622,6 +628,8 @@ def caddy_config(root, playlist, port, bind, atv_ip='192.168.1.211', webui_file=
             '\t\t}\n\t}\n'
             f'{ui_block}'
             '\thandle {\n\t\theader Access-Control-Allow-Origin "*"\n'
+            '\t\t@hls_m3u8 path *.m3u8\n'
+            '\t\theader @hls_m3u8 Content-Type "application/vnd.apple.mpegurl"\n'
             '\t\tfile_server {\n'
             '\t\t\thide .git .env .DS_Store *.bak .mkplaylist.* .mkcaddy.* .svp_auth.hash svp-ui Caddyfile Caddyfile.*\n'
             '\t\t}\n\t}\n}\n').encode('utf-8')
@@ -869,20 +877,33 @@ if [ "$OPT_CAST" = "yes" ]; then
 				fi
 			done
 		fi
-		nohup "$_caddy_bin" run --config "$_caddy_file" --adapter caddyfile >"$_log_file" 2>&1 &
+		_probe_host="127.0.0.1"
+		if [ -n "${OPT_BIND:-}" ] && [ "$OPT_BIND" != "all" ]; then
+			case " ${OPT_BIND} " in
+				*" 127.0.0.1 "*|*" 0.0.0.0 "*|*" :: "*) _probe_host="127.0.0.1" ;;
+				*)
+					_probe_host="${OPT_BIND%% *}"
+					case $_probe_host in
+						*:*) _probe_host="[${_probe_host}]" ;;
+					esac
+					;;
+			esac
+		fi
+		nohup "$_caddy_bin" run --config "$_caddy_file" --adapter caddyfile >|"$_log_file" 2>&1 &
 		_caddy_pid=$!
-		printf '%s\n' "$_caddy_pid" > "$_pid_file"
-		printf '%s\n' "$_caddy_file" > "${_svp_cache}/caddy-${_port_num}.cfg"
+		printf '%s\n' "$_caddy_pid" >| "$_pid_file"
+		printf '%s\n' "$_caddy_file" >| "${_svp_cache}/caddy-${_port_num}.cfg"
 		_m3u_name=$(basename -- "$_m3u_file")
 		_ready=0
 		_try=0
 		while [ "$_try" -lt 30 ]; do
 			if ! kill -0 "$_caddy_pid" 2>/dev/null; then
+				rm -f -- "$_pid_file"
 				cat -- "$_log_file" >&2 || true
 				die "Caddy failed to start on $_caddy_file"
 			fi
 			if have_cmd curl; then
-				if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${_port_num}/${_m3u_name}" >/dev/null 2>&1; then
+				if curl -fsS --connect-timeout 1 --max-time 2 "http://${_probe_host}:${_port_num}/${_m3u_name}" >/dev/null 2>&1; then
 					_ready=1
 					break
 				fi
@@ -894,8 +915,10 @@ if [ "$OPT_CAST" = "yes" ]; then
 			_try=$((_try + 1))
 		done
 		if [ "$_ready" -ne 1 ]; then
+			kill "$_caddy_pid" 2>/dev/null || true
+			rm -f -- "$_pid_file"
 			cat -- "$_log_file" >&2 || true
-			die "Caddy health-check failed for http://127.0.0.1:${_port_num}/${_m3u_name}"
+			die "Caddy health-check failed for http://${_probe_host}:${_port_num}/${_m3u_name}"
 		fi
 	elif [ -f "$_caddy_file" ]; then
 		warn_msg "Caddy ($_caddy_bin) not found in PATH; assuming playlist is already served at $OPT_BASE_URL"

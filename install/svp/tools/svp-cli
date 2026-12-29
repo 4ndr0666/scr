@@ -41,7 +41,7 @@ USE_FFMPEG_CONCAT=0
 LIVE_REAL_TIME_MERGE=0
 LIVE_PERFORM_AS_VOD=0
 
-PRESET_URL_1="http://192.168.1.91:${CADDY_PORT}/playlist.m3u"
+PRESET_URL_1="http://${SVP_LAN_IP:-192.168.1.91}:${CADDY_PORT}/playlist.m3u"
 PRESET_LABEL_1="Caddy Playlist"
 PRESET_URL_2="https://example.com/live.m3u8"
 PRESET_LABEL_2="Preset Stream 2"
@@ -79,6 +79,57 @@ cleanup() {
 	if [[ -n "${TMP_MPV_FILE:-}" && -f "$TMP_MPV_FILE" ]]; then rm -f -- "$TMP_MPV_FILE" || true; fi
 }
 trap cleanup EXIT INT TERM
+
+normalize_svp_host() {
+	local h="${1:-http://192.168.1.211}"
+	h="${h%/}"
+	case "$h" in
+		http://*|https://*) ;;
+		*) h="http://${h}" ;;
+	esac
+	printf '%s\n' "$h"
+}
+
+validate_caddy_port() {
+	local port="${1#:}"
+	if ! is_uint "$port" || (( port < 1 || port > 65535 )); then
+		die "Invalid SVP_CADDY_PORT: ${1} (expected integer 1..65535)"
+	fi
+	printf '%s\n' "$port"
+}
+
+svp_curl() {
+	command -v curl >/dev/null 2>&1 || die "curl is required"
+	curl --connect-timeout 5 --max-time 30 "$@"
+}
+
+svp_caddy_quote() {
+	local val="$1"
+	if [[ -z "$val" || "$val" == *'{$'* || "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+		die "Invalid Caddyfile argument (control characters or {\$ substitution disallowed)"
+	fi
+	val="${val//\\/\\\\}"
+	val="${val//\{/\\\{}"
+	val="${val//\"/\\\"}"
+	printf '"%s"' "$val"
+}
+
+atomic_write_stdin() {
+	local dest="$1"
+	ensure_dir "$(dirname -- "$dest")"
+	local tmp
+	tmp="$(mktemp "${dest}.tmp.XXXXXX")"
+	if cat > "$tmp"; then
+		mv -f -- "$tmp" "$dest"
+	else
+		rm -f -- "$tmp"
+		return 1
+	fi
+}
+
+SVP_HOST="$(normalize_svp_host "$SVP_HOST")"
+CADDY_PORT="$(validate_caddy_port "$CADDY_PORT")"
+PRESET_URL_1="http://${SVP_LAN_IP:-192.168.1.91}:${CADDY_PORT}/playlist.m3u"
 
 ensure_dir "$SVP_CONFIG_DIR"
 ensure_dir "$M3_CONFIG_DIR"
@@ -130,7 +181,7 @@ load_m3_config() {
 			SAVE_DIR)     [[ -n "$val" ]] && SAVE_DIR="$val" ;;
 			TMP_BASE)     [[ -n "$val" ]] && TMP_BASE="$val" && TMP_DIR="${TMP_BASE}/$$" ;;
 			PROXY_URL)    PROXY_URL="$val" ;;
-			SVP_HOST)     [[ -n "$val" ]] && SVP_HOST="$val" ;;
+			SVP_HOST)     [[ -n "$val" ]] && SVP_HOST="$(normalize_svp_host "$val")" ;;
 		esac
 	done <"$M3_CONFIG_FILE"
 }
@@ -142,7 +193,7 @@ save_m3_config() {
 		return 0
 	fi
 	ensure_dir "$M3_CONFIG_DIR"
-	cat <<EOF >"$M3_CONFIG_FILE"
+	atomic_write_stdin "$M3_CONFIG_FILE" <<EOF
 # Ψ-4ndr0666 SVP & N_m3u8DL-RE Orchestrator Configuration
 SVP_HOST="$SVP_HOST"
 THREAD_COUNT="$THREAD_COUNT"
@@ -158,7 +209,7 @@ EOF
 # Optimal AppleTV5,3 mpv.conf Emitter
 # -----------------------------------------------------------------------------
 write_optimal_mpv_conf() {
-	cat <<'EOF' > "$MPV_SNAPSHOT"
+	atomic_write_stdin "$MPV_SNAPSHOT" <<'EOF'
 # === Ψ-4ndr0666 AppleTV5,3 (A8 2GB RAM) Hardened Config ===
 # 1. Strictly RAM-only Cache (prevents tvOS eMMC wear & cache_delete resets)
 cache=yes
@@ -199,7 +250,7 @@ generate_js_snippet() {
 		if command -v jq >/dev/null 2>&1; then
 			overrides_json=$(jq -c 'if type=="array" then INDEX(.[]; .n) | map_values(.v) elif has("options") then INDEX(.options[]; .n) | map_values(.v) else . end' "$NERD_SNAPSHOT" 2>/dev/null || true)
 		elif command -v python3 >/dev/null 2>&1; then
-			overrides_json=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); items=d if isinstance(d,list) else d.get("options",[]) if isinstance(d,dict) and "options" in d else None; print(json.dumps({i["n"]:i["v"] for i in items if isinstance(i,dict) and "n" in i and "v" in i} if items is not None else d, separators=(",",":")))' "$NERD_SNAPSHOT" 2>/dev/null || true)
+			overrides_json=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); items=d if isinstance(d,list) else d.get("options",[]) if isinstance(d,dict) and "options" in d else None; print(json.dumps({i["n"]:i["v"] for i in items if isinstance(i,dict) and "n" in i and "v" in i} if items is not None else d, separators=(",",":")))' "$NERD_SNAPSHOT" 2>/dev/null || true)
 		fi
 	fi
 	if [[ -z "${overrides_json:-}" || "$overrides_json" == "null" ]]; then
@@ -213,9 +264,9 @@ generate_js_snippet() {
   }'
 	fi
 
-	cat <<EOF > "$JS_SNIPPET_FILE"
+	atomic_write_stdin "$JS_SNIPPET_FILE" <<EOF
 // === Ψ-4ndr0666 SVPlayer Nerd Settings & mpv.conf Console Injector ===
-// Paste directly into Browser DevTools Console (F12) on http://192.168.1.211/
+// Paste directly into Browser DevTools Console (F12) on ${SVP_HOST}/
 (async function svpNerdInjector() {
   window.svpExportSettings = async () => {
     const res = await fetch("r/settings");
@@ -367,18 +418,31 @@ m3_extract() {
 # -----------------------------------------------------------------------------
 svp_play() {
 	[[ $# -ge 1 ]] || die "Usage: svp-cli play <url>"
-	curl -sfS -G --data-urlencode "url=$1" "${SVP_HOST}/r/play" >/dev/null
+	svp_curl -sfS -G --data-urlencode "url=$1" "${SVP_HOST}/r/play" >/dev/null
 	ok "Dispatched stream to SVPlayer: $1"
 }
 
 svp_upload() {
 	[[ $# -ge 1 ]] || die "Usage: svp-cli upload <file...>"
+	command -v curl >/dev/null 2>&1 || die "curl is required"
+	local missing=0 f f_lc form_spec
 	for f in "$@"; do
-		[[ -f "$f" ]] || { warn "File not found: $f"; continue; }
+		if [[ ! -f "$f" ]]; then
+			err "File not found: $f"
+			missing=$((missing + 1))
+			continue
+		fi
+		f_lc="${f,,}"
+		case "$f_lc" in
+			*.m3u)  form_spec="file=@${f};type=audio/x-mpegurl" ;;
+			*.m3u8) form_spec="file=@${f};type=application/vnd.apple.mpegurl" ;;
+			*)      form_spec="file=@${f}" ;;
+		esac
 		info "Uploading $(basename "$f") -> ${SVP_HOST}/r/upload ..."
-		curl -f# -X POST -F "file=@${f}" "${SVP_HOST}/r/upload" -o /dev/null
+		curl --connect-timeout 5 --max-time 600 -f# -X POST -F "$form_spec" "${SVP_HOST}/r/upload" -o /dev/null
 		ok "Uploaded: $(basename "$f")"
 	done
+	(( missing == 0 )) || die "Upload incomplete: ${missing} file(s) not found"
 }
 
 svp_normalize_path() {
@@ -612,7 +676,15 @@ svp_status_report() {
 		local p
 		p="$(cat -- "${cache_dir}/caddy-${CADDY_PORT}.pid" 2>/dev/null || true)"
 		if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then
-			caddy_pid="$p"
+			if [[ -r "/proc/${p}/cmdline" ]]; then
+				local cmdline=""
+				cmdline="$(tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null || true)"
+				if [[ "${cmdline,,}" == *caddy* ]]; then
+					caddy_pid="$p"
+				fi
+			else
+				caddy_pid="$p"
+			fi
 		fi
 	fi
 	[[ -f "${cache_dir}/caddy-${CADDY_PORT}.cfg" ]] && caddy_cfg="$(cat -- "${cache_dir}/caddy-${CADDY_PORT}.cfg" 2>/dev/null || true)"
@@ -624,6 +696,7 @@ svp_status_report() {
 		log_last="$(printf '%s' "$log_json" | jq -r '.last // "null"' 2>/dev/null || printf 'null')"
 	fi
 	if [[ "$as_json" -eq 1 ]]; then
+		command -v jq >/dev/null 2>&1 || die "jq is required for status --json"
 		jq -n \
 			--arg host "$SVP_HOST" \
 			--arg lan_ip "$lan_ip" \
@@ -651,7 +724,7 @@ svp_cast_local() {
 	target="$(realpath "$raw_target")"
 	local -a extra_flags=("$@")
 	local lan_ip
-	lan_ip="$(detect_lan_ip)"
+	lan_ip="$(detect_lan_ip || true)"
 	[[ -n "$lan_ip" ]] || lan_ip="127.0.0.1"
 	local self_dir
 	self_dir="$(cd -- "$(dirname -- "$(realpath "$0")")" && pwd -P)"
@@ -695,7 +768,7 @@ svp_cast_local() {
 		local serve_dir
 		serve_dir="$(dirname "$target")"
 		local play_uri
-		play_uri="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' "$(basename "$target")")"
+		play_uri="$(python3 -I -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' "$(basename "$target")")"
 	fi
 
 	if command -v caddy >/dev/null 2>&1; then
@@ -713,22 +786,34 @@ svp_cast_local() {
 		for cand in "${SVP_DIR:-}/custom_web-ui.index.html" "${self_dir}/custom_web-ui.index.html"; do
 			if [[ -n "$cand" && -f "$cand" ]]; then ui_file="$cand"; break; fi
 		done
+		local q_serve_dir bind_line
+		q_serve_dir="$(svp_caddy_quote "$serve_dir")"
+		if [[ "$lan_ip" == "127.0.0.1" ]]; then
+			bind_line="127.0.0.1"
+		else
+			bind_line="${lan_ip} 127.0.0.1"
+		fi
 		{
-			printf '{\n\tadmin off\n}\n\n:%s {\n\tbind %s 127.0.0.1\n\troot * "%s"\n' "$CADDY_PORT" "$lan_ip" "$serve_dir"
+			printf '{\n\tadmin off\n}\n\n:%s {\n\tbind %s\n\troot * %s\n' "$CADDY_PORT" "$bind_line" "$q_serve_dir"
 			printf '\thandle /r/* {\n\t\treverse_proxy %s {\n\t\t\tflush_interval -1\n\t\t\theader_up Host %s\n\t\t\theader_up -Authorization\n\t\t}\n\t}\n' "$atv_up" "$atv_host"
 			if [[ -n "$ui_file" ]]; then
-				printf '\thandle / {\n\t\troot * "%s"\n\t\trewrite * "/%s"\n\t\theader Cache-Control "no-cache"\n\t\tfile_server\n\t}\n' "$(dirname "$ui_file")" "$(basename "$ui_file")"
+				local q_ui_dir q_ui_name
+				q_ui_dir="$(svp_caddy_quote "$(dirname "$ui_file")")"
+				q_ui_name="$(svp_caddy_quote "/$(basename "$ui_file")")"
+				printf '\thandle / {\n\t\troot * %s\n\t\trewrite * %s\n\t\theader Cache-Control "no-cache"\n\t\tfile_server\n\t}\n' "$q_ui_dir" "$q_ui_name"
 			fi
-			printf '\thandle {\n\t\theader Access-Control-Allow-Origin "*"\n\t\tfile_server\n\t}\n}\n'
-		} > "$cfg_file"
+			printf '\thandle {\n\t\theader Access-Control-Allow-Origin "*"\n\t\t@hls_m3u8 path *.m3u8\n\t\theader @hls_m3u8 Content-Type "application/vnd.apple.mpegurl"\n\t\tfile_server {\n\t\t\thide .git .env .DS_Store *.bak .mkplaylist.* .mkcaddy.* .svp_auth.hash svp-ui Caddyfile Caddyfile.*\n\t\t}\n\t}\n}\n'
+		} | atomic_write_stdin "$cfg_file"
+		caddy validate --config "$cfg_file" --adapter caddyfile >/dev/null || die "caddy validate failed on ${cfg_file}"
 		svp_stop_caddy_port "$CADDY_PORT"
-		nohup caddy run --config "$cfg_file" --adapter caddyfile >"$log_file" 2>&1 &
+		nohup caddy run --config "$cfg_file" --adapter caddyfile >|"$log_file" 2>&1 &
 		local cpid=$!
-		printf '%s\n' "$cpid" > "$pid_file"
-		printf '%s\n' "$cfg_file" > "${cache_dir}/caddy-${CADDY_PORT}.cfg"
+		printf '%s\n' "$cpid" >| "$pid_file"
+		printf '%s\n' "$cfg_file" >| "${cache_dir}/caddy-${CADDY_PORT}.cfg"
 		local ready=0 try=0
 		while [[ "$try" -lt 30 ]]; do
 			if ! kill -0 "$cpid" 2>/dev/null; then
+				rm -f -- "$pid_file"
 				cat -- "$log_file" >&2 || true
 				die "Caddy failed to start on :${CADDY_PORT}"
 			fi
@@ -739,7 +824,12 @@ svp_cast_local() {
 			sleep 0.1
 			try=$((try + 1))
 		done
-		[[ "$ready" -eq 1 ]] || { cat -- "$log_file" >&2 || true; die "Caddy health-check failed for http://127.0.0.1:${CADDY_PORT}/${play_uri}"; }
+		if [[ "$ready" -ne 1 ]]; then
+			kill "$cpid" 2>/dev/null || true
+			rm -f -- "$pid_file"
+			cat -- "$log_file" >&2 || true
+			die "Caddy health-check failed for http://127.0.0.1:${CADDY_PORT}/${play_uri}"
+		fi
 	else
 		warn "caddy not found in PATH; assuming port ${CADDY_PORT} is already served"
 	fi
@@ -909,6 +999,10 @@ Run with no arguments in a terminal to launch the interactive SVP Command Deck.
 Commands:
   play <url>                        Cast an .m3u8 / .m3u / HTTP URL to Apple TV (/r/play)
   cast-local <file|dir>             Zero-copy LAN stream via mkplaylist + Caddy
+  cast-mpv                          Cast active mpv IPC playback item to Apple TV
+  cast-clip                         Cast URL or local path from system clipboard
+  status [--json]                   Show SVPlayer reachability, Caddy PID, and mpv socket
+  stop                              Stop managed local Caddy server on SVP_CADDY_PORT
   m3u8|m3 [opts] <url>              Delegate to standalone M3 (--cast to LAN stream, --up to upload)
     -t, --threads NUM               Thread count (Default: $THREAD_COUNT)
     -r, --retries NUM               Retry count (Default: $RETRY_COUNT)
@@ -978,8 +1072,12 @@ case "$cmd" in
 	status)
 		svp_status_report "$@"
 		;;
+	stop)
+		svp_stop_caddy_port "$CADDY_PORT"
+		ok "Stopped managed Caddy on :${CADDY_PORT} (if running)."
+		;;
 	clear)
-		curl -sfS "${SVP_HOST}/r/upload-clear" >/dev/null
+		svp_curl -sfS "${SVP_HOST}/r/upload-clear" >/dev/null
 		ok "Apple TV upload cache purged."
 		;;
 	m3u8|m3)
@@ -1005,21 +1103,30 @@ case "$cmd" in
 		sub="${1:-pull}"
 		case "$sub" in
 			pull)
-				curl -sfS "${SVP_HOST}/r/mpvc" | jq -r '.conf' | tee "$MPV_SNAPSHOT"
-				ok "Saved mpv.conf snapshot to $MPV_SNAPSHOT"
+				command -v jq >/dev/null 2>&1 || die "jq is required for conf pull"
+				_tmp_snap="$(mktemp "${MPV_SNAPSHOT}.tmp.XXXXXX")"
+				if svp_curl -sfS "${SVP_HOST}/r/mpvc" | jq -r '.conf' > "$_tmp_snap" && [[ -s "$_tmp_snap" ]]; then
+					mv -f -- "$_tmp_snap" "$MPV_SNAPSHOT"
+					cat -- "$MPV_SNAPSHOT"
+					ok "Saved mpv.conf snapshot to $MPV_SNAPSHOT"
+				else
+					rm -f -- "$_tmp_snap"
+					die "Failed to pull mpv.conf from ${SVP_HOST}/r/mpvc (existing snapshot preserved)"
+				fi
 				;;
 			push)
 				src="${2:-$MPV_SNAPSHOT}"
 				[[ -f "$src" ]] || die "Config file not found: $src"
-				curl -sfS -X POST --data-urlencode "conf=$(cat "$src")" "${SVP_HOST}/r/mpvc" >/dev/null
+				svp_curl -sfS -X POST --data-urlencode "conf=$(cat "$src")" "${SVP_HOST}/r/mpvc" >/dev/null
 				ok "Pushed $src to Apple TV."
 				;;
 			edit)
+				command -v jq >/dev/null 2>&1 || die "jq is required for conf edit"
 				TMP_MPV_FILE="$(mktemp "${TMPDIR:-/tmp}/svp-mpv.XXXXXX.conf")"
-				curl -sfS "${SVP_HOST}/r/mpvc" | jq -r '.conf' > "$TMP_MPV_FILE"
+				svp_curl -sfS "${SVP_HOST}/r/mpvc" | jq -r '.conf' > "$TMP_MPV_FILE"
 				"${EDITOR:-vim}" "$TMP_MPV_FILE"
-				curl -sfS -X POST --data-urlencode "conf=$(cat "$TMP_MPV_FILE")" "${SVP_HOST}/r/mpvc" >/dev/null
-				cp "$TMP_MPV_FILE" "$MPV_SNAPSHOT"
+				svp_curl -sfS -X POST --data-urlencode "conf=$(cat "$TMP_MPV_FILE")" "${SVP_HOST}/r/mpvc" >/dev/null
+				atomic_write_stdin "$MPV_SNAPSHOT" < "$TMP_MPV_FILE"
 				ok "Updated Apple TV mpv.conf and local snapshot."
 				;;
 			optimal)
@@ -1035,8 +1142,15 @@ case "$cmd" in
 		sub="${1:-dump}"
 		case "$sub" in
 			dump)
-				curl -sfS "${SVP_HOST}/r/settings" | jq '.' > "$NERD_SNAPSHOT"
-				ok "Dumped all Apple TV Nerd Settings to $NERD_SNAPSHOT"
+				command -v jq >/dev/null 2>&1 || die "jq is required for nerd dump"
+				_tmp_nerd="$(mktemp "${NERD_SNAPSHOT}.tmp.XXXXXX")"
+				if svp_curl -sfS "${SVP_HOST}/r/settings" | jq '.' > "$_tmp_nerd" && [[ -s "$_tmp_nerd" ]]; then
+					mv -f -- "$_tmp_nerd" "$NERD_SNAPSHOT"
+					ok "Dumped all Apple TV Nerd Settings to $NERD_SNAPSHOT"
+				else
+					rm -f -- "$_tmp_nerd"
+					die "Failed to dump Nerd Settings from ${SVP_HOST}/r/settings (existing snapshot preserved)"
+				fi
 				;;
 			restore)
 				if [[ ! -f "$NERD_SNAPSHOT" ]]; then
@@ -1045,10 +1159,10 @@ case "$cmd" in
 					exit 0
 				fi
 				info "Restoring Nerd Settings from $NERD_SNAPSHOT..."
-				{ if command -v jq >/dev/null 2>&1; then jq -r 'if type=="array" then .[] | "\(.n)\t\(.v)" elif has("options") then .options[] | "\(.n)\t\(.v)" else to_entries[] | "\(.key)\t\(.value)" end' "$NERD_SNAPSHOT"; else python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); items=d if isinstance(d,list) else d.get("options",[]) if isinstance(d,dict) and "options" in d else [{"n":k,"v":v} for k,v in d.items()]; [print(f"{i[\"n\"]}\t{i[\"v\"]}") for i in items if isinstance(i,dict) and i.get("n") and not isinstance(i.get("v"),(dict,list))]' "$NERD_SNAPSHOT"; fi; } | \
+				{ if command -v jq >/dev/null 2>&1; then jq -r 'if type=="array" then .[] | "\(.n)\t\(.v)" elif has("options") then .options[] | "\(.n)\t\(.v)" else to_entries[] | "\(.key)\t\(.value)" end' "$NERD_SNAPSHOT"; else python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); items=d if isinstance(d,list) else d.get("options",[]) if isinstance(d,dict) and "options" in d else [{"n":k,"v":v} for k,v in d.items()]; [print(f"{i[\"n\"]}\t{i[\"v\"]}") for i in items if isinstance(i,dict) and i.get("n") and not isinstance(i.get("v"),(dict,list))]' "$NERD_SNAPSHOT"; fi; } | \
 				while IFS=$'\t' read -r k v; do
 					[[ -n "$k" && "$v" != "null" ]] || continue
-					curl -sfS -X POST --data-urlencode "n=$k" --data-urlencode "v=$v" "${SVP_HOST}/r/set-opt" >/dev/null
+					svp_curl -sfS -X POST --data-urlencode "n=$k" --data-urlencode "v=$v" "${SVP_HOST}/r/set-opt" >/dev/null
 					printf '  [+] %s = %s\n' "$k" "$v"
 				done
 				ok "All Nerd Settings restored!"
@@ -1063,14 +1177,14 @@ case "$cmd" in
 					"frc.scene.mode=1"; do
 					k="${kv%%=*}"
 					v="${kv#*=}"
-					curl -sfS -X POST --data-urlencode "n=$k" --data-urlencode "v=$v" "${SVP_HOST}/r/set-opt" >/dev/null
+					svp_curl -sfS -X POST --data-urlencode "n=$k" --data-urlencode "v=$v" "${SVP_HOST}/r/set-opt" >/dev/null
 					printf '  [+] %s = %s\n' "$k" "$v"
 				done
 				ok "Applied built-in Apple TV A8 Nerd Preset!"
 				;;
 			set)
 				[[ $# -ge 3 ]] || die "Usage: svp-cli nerd set <key> <val>"
-				curl -sfS -X POST --data-urlencode "n=$2" --data-urlencode "v=$3" "${SVP_HOST}/r/set-opt" | jq .
+				svp_curl -sfS -X POST --data-urlencode "n=$2" --data-urlencode "v=$3" "${SVP_HOST}/r/set-opt" | jq .
 				;;
 			*)
 				die "Unknown nerd subcommand '$sub' (expected: dump, restore, preset, set)"
@@ -1095,15 +1209,15 @@ case "$cmd" in
 		sub="${1:-list}"
 		case "$sub" in
 			list)
-				curl -sfS "${SVP_HOST}/r/loc" | jq .
+				svp_curl -sfS "${SVP_HOST}/r/loc" | jq .
 				;;
 			add)
 				[[ $# -ge 4 ]] || die "Usage: svp-cli share add <0=SMB|1=DAV|2=FTP|3=Plex> <title> <url>"
-				curl -sfS -X POST --data-urlencode "n=$2" --data-urlencode "t=$3" --data-urlencode "u=$4" "${SVP_HOST}/r/loc-add" | jq .
+				svp_curl -sfS -X POST --data-urlencode "n=$2" --data-urlencode "t=$3" --data-urlencode "u=$4" "${SVP_HOST}/r/loc-add" | jq .
 				;;
 			del)
 				[[ $# -ge 2 ]] || die "Usage: svp-cli share del <id>"
-				curl -sfS -X POST --data-urlencode "n=$2" "${SVP_HOST}/r/loc-del" | jq .
+				svp_curl -sfS -X POST --data-urlencode "n=$2" "${SVP_HOST}/r/loc-del" | jq .
 				;;
 			*)
 				die "Unknown share subcommand '$sub' (expected: list, add, del)"
@@ -1112,21 +1226,21 @@ case "$cmd" in
 		;;
 	report)
 		[[ $# -ge 1 ]] || die "Usage: svp-cli report <message> [email]"
-		curl -sfS -X POST --data-urlencode "m=$1" --data-urlencode "e=${2:-}" "${SVP_HOST}/r/report" >/dev/null
+		svp_curl -sfS -X POST --data-urlencode "m=$1" --data-urlencode "e=${2:-}" "${SVP_HOST}/r/report" >/dev/null
 		ok "Submitted report to ${SVP_HOST}/r/report"
 		;;
 	log|logs)
 		if [[ "${1:-}" == "-f" ]]; then
 			last_id=0
 			while true; do
-				res="$(curl -sfS "${SVP_HOST}/r/log?last=${last_id}")"
+				res="$(curl --connect-timeout 3 --max-time 10 -sfS "${SVP_HOST}/r/log?last=${last_id}")"
 				echo "$res" | jq -r '(.list // .log)[]? | if type=="object" then "\(.t) [\(.s)]: \(.m)" else . end' 2>/dev/null || true
 				new_id="$(echo "$res" | jq -r '.last // empty' 2>/dev/null || true)"
 				[[ -n "$new_id" && "$new_id" != "null" ]] && last_id="$new_id"
 				sleep 2
 			done
 		else
-			curl -sfS "${SVP_HOST}/r/log?last=0" | jq .
+			svp_curl -sfS "${SVP_HOST}/r/log?last=0" | jq .
 		fi
 		;;
 	audit)

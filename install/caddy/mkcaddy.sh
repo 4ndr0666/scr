@@ -1324,18 +1324,29 @@ mod_svp_gateway() {
 	_q_hash=$(caddy_quote "$_hash")
 
 	_lan_ip=$(detect_lan_ip || printf '127.0.0.1')
+	_remote_ips="${_atv_ip}"
+	for _rip in "$_lan_ip" "127.0.0.1" "::1"; do
+		case " ${_remote_ips} " in
+			*" ${_rip} "*) ;;
+			*) _remote_ips="${_remote_ips} ${_rip}" ;;
+		esac
+	done
 	_hide_cfg=$(hide_config_paths)
 
 	cat >> "$TMP_SITE" <<EOF
 	# 1. Unauthenticated Media & Playlist Plane for Apple TV (${_atv_ip}) & LAN Host
 	@atv_media {
-		remote_ip ${_atv_ip} ${_lan_ip} 127.0.0.1 ::1
-		path /media/* /playlist.m3u /playlist.*.m3u /hls/* *.mp4 *.mkv *.m3u8 *.ts *.srt *.ass
+		remote_ip ${_remote_ips}
+		path /media/* /playlist.m3u /playlist.*.m3u /hls/* *.mp4 *.m4v *.mkv *.webm *.mov *.avi *.flv *.m3u *.m3u8 *.ts *.mp3 *.flac *.aac *.m4a *.opus *.wav *.srt *.ass *.ssa *.vtt *.jpg *.jpeg *.png *.webp *.gif
 	}
 	handle @atv_media {
 		root * $_q_media_root
 		header Access-Control-Allow-Origin "*"
 		header Cache-Control "no-cache"
+		@atv_m3u path /playlist.m3u /playlist.*.m3u *.m3u
+		header @atv_m3u Content-Type "audio/x-mpegurl; charset=utf-8"
+		@atv_m3u8 path *.m3u8
+		header @atv_m3u8 Content-Type "application/vnd.apple.mpegurl"
 		file_server {
 			hide .git .env *.bak .DS_Store $_hide_cfg .mkcaddy.* .mkplaylist.* .svp_auth.hash svp-ui
 		}
@@ -2193,20 +2204,33 @@ dispatch_caddy() {
 	_pid_file="${_svp_cache}/caddy-${_port_num}.pid"
 	_log_file="${_svp_cache}/caddy-${_port_num}.log"
 	_cfg_file="${_svp_cache}/caddy-${_port_num}.cfg"
+	_probe_host="127.0.0.1"
+	if [ -n "${SITE_BIND:-}" ]; then
+		case " ${SITE_BIND} " in
+			*" 127.0.0.1 "*|*" 0.0.0.0 "*|*" :: "*) _probe_host="127.0.0.1" ;;
+			*)
+				_probe_host="${SITE_BIND%% *}"
+				case $_probe_host in
+					*:*) _probe_host="[${_probe_host}]" ;;
+				esac
+				;;
+		esac
+	fi
 	stop_managed_caddy_port "$_port_num"
-	nohup "$CADDY_BIN" run --config "$_cfg" --adapter caddyfile >"$_log_file" 2>&1 &
+	nohup "$CADDY_BIN" run --config "$_cfg" --adapter caddyfile >|"$_log_file" 2>&1 &
 	_cpid=$!
-	printf '%s\n' "$_cpid" > "$_pid_file"
-	printf '%s\n' "$_cfg" > "$_cfg_file"
+	printf '%s\n' "$_cpid" >| "$_pid_file"
+	printf '%s\n' "$_cfg" >| "$_cfg_file"
 	_ok=0
 	_try=0
 	while [ "$_try" -lt 30 ]; do
 		if ! kill -0 "$_cpid" 2>/dev/null; then
+			rm -f -- "$_pid_file"
 			cat -- "$_log_file" >&2 || true
 			die "Caddy exited prematurely on $_cfg"
 		fi
 		if have_cmd curl; then
-			_code=$(curl -sS --connect-timeout 1 --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${_port_num}/" 2>/dev/null || printf '000')
+			_code=$(curl -sS --connect-timeout 1 --max-time 2 -o /dev/null -w '%{http_code}' "http://${_probe_host}:${_port_num}/" 2>/dev/null || printf '000')
 			case $_code in
 				200|301|302|304|401) _ok=1; break ;;
 			esac
@@ -2218,8 +2242,10 @@ dispatch_caddy() {
 		_try=$((_try + 1))
 	done
 	if [ "$_ok" -ne 1 ]; then
+		kill "$_cpid" 2>/dev/null || true
+		rm -f -- "$_pid_file"
 		cat -- "$_log_file" >&2 || true
-		die "Caddy health-check failed on http://127.0.0.1:${_port_num}/"
+		die "Caddy health-check failed on http://${_probe_host}:${_port_num}/"
 	fi
 	bold_msg "[LIVE] Caddy PID ${_cpid} serving ${_cfg} on :${_port_num}"
 }
