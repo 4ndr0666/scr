@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.6).
+# Paradigm: POSIX shell utility — idempotent host cache maintenance (v1.6.7).
 set -euo pipefail
 
 # ── SUITE ROOT RESOLUTION (canonical, v1.5.1) ─────────────────────────────────
@@ -32,11 +32,65 @@ fi
 source "${PKG_PATH}/common.sh"
 unset _4NDR0_SELF_DIR _4NDR0_FOUND _4NDR0_CAND _4NDR0_MARKED _4NDR0_LINE
 
+prunesys_usage() {
+    cat <<'EOF'
+Usage: prunesys [OPTIONS]
+
+APEX-Compliant Non-Destructive System Prune & Arch Linux Perl Stale-ABI Sanitation.
+
+Options:
+  --dry-run        Run Perl stale-ABI & CPAN sanitation in dry-run mode (default)
+  --apply          Apply Perl stale-ABI & CPAN removals (requires root)
+  --perl-apply     Alias for --apply
+  --perl-only      Run only Arch Linux Perl stale-ABI & CPAN sanitation
+  -h, --help       Show this help message and exit
+
+Environment Toggles:
+  PRUNESYS_NVM_PRUNE=1|0                Enable/disable NVM multi-version pruning (default: 1)
+  PRUNESYS_NVM_KEEP_MAJORS=N            Stable Node major lines to keep (default: 2)
+  PRUNESYS_PERL_PRUNE=1|0               Enable/disable Perl stale-ABI sanitation (default: 1)
+  PRUNESYS_PERL_APPLY=0|1               Apply Perl removals vs dry-run (default: 0)
+  PRUNESYS_PERL_FORCE_STALE=0|1         Allow pruning stale ABI dirs with non-metadata files (default: 0)
+  PRUNESYS_PERL_PURGE_SITE_ORPHANS=0|1  Purge unowned site_perl/man orphans in apply mode (default: 0)
+  PRUNESYS_PERL_ROOT=<dir>              Optional sysroot prefix for isolated testing (default: /)
+EOF
+}
+
+PRUNESYS_PERL_ONLY=0
+PRUNESYS_PERL_APPLY="${PRUNESYS_PERL_APPLY:-0}"
+
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help)
+            prunesys_usage
+            exit 0
+            ;;
+        --dry-run)
+            PRUNESYS_PERL_APPLY=0
+            ;;
+        --apply|--perl-apply)
+            PRUNESYS_PERL_APPLY=1
+            ;;
+        --perl-only)
+            PRUNESYS_PERL_ONLY=1
+            ;;
+        *)
+            printf '[ERROR] prunesys: unknown option: %s (see --help)\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
 _PYCACHE_LIST_FILE=""
 _PYCACHE_ERR_FILE=""
+_PERL_TMP_OUT=""
+_PERL_TMP_ERR=""
 cleanup() {
     [[ -n "${_PYCACHE_LIST_FILE}" ]] && rm -f -- "${_PYCACHE_LIST_FILE}" 2>/dev/null || true
     [[ -n "${_PYCACHE_ERR_FILE}" ]] && rm -f -- "${_PYCACHE_ERR_FILE}" 2>/dev/null || true
+    [[ -n "${_PERL_TMP_OUT}" ]] && rm -f -- "${_PERL_TMP_OUT}" 2>/dev/null || true
+    [[ -n "${_PERL_TMP_ERR}" ]] && rm -f -- "${_PERL_TMP_ERR}" 2>/dev/null || true
     echo "[+] Prune cleanup trap triggered. Exiting gracefully."
 }
 trap 'cleanup' EXIT INT TERM
@@ -233,193 +287,737 @@ prune_nvm_versions() {
     done
 }
 
-# 1. NODE / JS / NVM / PNPM / BUN / ELECTRON PRUNE
-echo "[+] Pruning JS/Node/NVM/Bun/Electron artifacts..."
-run_prune_cmd "Yarn cache" yarn cache clean --all
-run_prune_cmd "NPM cache" npm cache clean --force
-if command -v pnpm >/dev/null 2>&1 && pnpm --version >/dev/null 2>&1; then
-    record_prune run_prune "PNPM store" pnpm store prune || true
-fi
-run_prune_cmd "Bun cache" bun pm cache rm
+# ── ARCH LINUX PERL STALE-ABI & CPAN SANITATION ──────────────────────────────
 
-NVM_ROOT="${NVM_DIR:-${DATA_DIR}/nvm}"
-BUN_ROOT="${BUN_INSTALL:-${HOME}/.bun}"
-prune_nvm_versions "${NVM_ROOT}"
-for _d in \
-    "${NVM_ROOT}/.cache" \
-    "${BUN_ROOT}/install/cache" \
-    "${HOME}/.yarn/cache" \
-    "${HOME}/.npm/_cacache" \
-    "${HOME}/.npm/_npx" \
-    "${HOME}/.node-gyp" \
-    "${CACHE_DIR}/yarn" \
-    "${CACHE_DIR}/npm" \
-    "${CACHE_DIR}/node" \
-    "${CACHE_DIR}/node-gyp" \
-    "${CACHE_DIR}/electron" \
-    "${CACHE_DIR}/electron-builder" \
-    "${CACHE_DIR}/bun" \
-    "${CACHE_DIR}/tsx" \
-    "${CACHE_DIR}/typescript"; do
-    safe_rm_dir "$_d"
-done
+_perl_is_manpage_path() {
+    local target="$1"
+    local sysroot="$2"
+    local parent="${target%/*}"
+    local base="${target##*/}"
+    if [[ "$parent" == "${sysroot}/usr/share/man/man1" && "$base" =~ ^[^/]+\.1p(\.(gz|xz|bz2|zst))?$ ]]; then
+        return 0
+    fi
+    if [[ "$parent" == "${sysroot}/usr/share/man/man3" && "$base" =~ ^[^/]+\.3pm(\.(gz|xz|bz2|zst))?$ ]]; then
+        return 0
+    fi
+    return 1
+}
 
-# 2. CARGO / RUSTUP PRUNE (XDG-aligned; preserves binaries & toolchains)
-echo "[+] Pruning Cargo & Rustup transient caches..."
-CARGO_DIR="${CARGO_HOME:-${DATA_DIR}/cargo}"
-RUSTUP_DIR="${RUSTUP_HOME:-${DATA_DIR}/rustup}"
-chmod -R u+w "${CARGO_DIR}/registry/cache" "${CARGO_DIR}/registry/src" "${CARGO_DIR}/git" 2>/dev/null || true
-for _d in \
-    "${CARGO_DIR}/registry/cache" \
-    "${CARGO_DIR}/registry/src" \
-    "${CARGO_DIR}/git/db" \
-    "${CARGO_DIR}/git/checkouts" \
-    "${RUSTUP_DIR}/tmp" \
-    "${RUSTUP_DIR}/downloads"; do
-    safe_rm_dir "$_d"
-done
+_perl_validate_manifest_path() {
+    local raw_path="$1"
+    local stale_dir="$2"
+    local sysroot="$3"
 
-# 3. RUBY (GEM, BUNDLER, RBENV, RVM) PRUNE
-echo "[+] Pruning Ruby, Bundler, and Gem caches..."
-run_prune_cmd "Ruby Gems" gem cleanup -q
-if [[ -f Gemfile ]]; then
-    run_prune_cmd "Bundler" bundle clean --force
-fi
-for _d in \
-    "${HOME}/.bundle/cache" \
-    "${CACHE_DIR}/gem" \
-    "${RBENV_ROOT:-$HOME/.rbenv}/cache" \
-    "${HOME}/.rvm/archives" \
-    "${HOME}/.rvm/src"; do
-    safe_rm_dir "$_d"
-done
-shopt -s nullglob
-for _gem_cache in "${DATA_DIR}"/gem/ruby/*/cache; do
-    safe_rm_dir "$_gem_cache"
-done
-shopt -u nullglob
+    [[ -n "$raw_path" ]] || return 1
+    [[ "$raw_path" == /* ]] || return 1
+    [[ "$raw_path" != */ ]] || return 1
+    if [[ "$raw_path" =~ (^|/)\.\.?(/|$) ]]; then
+        return 1
+    fi
+    if [[ -n "$sysroot" && "$raw_path" != "${sysroot}/"* ]]; then
+        return 1
+    fi
 
-# 4. GO (GOLANG) PRUNE
-echo "[+] Pruning Go module and build caches..."
-run_prune_cmd "Go caches" go clean -cache -testcache -fuzzcache -modcache
-GOPATH_DIR="${GOPATH:-${DATA_DIR}/go}"
-GOMOD_DIR="${GOMODCACHE:-${CACHE_DIR}/go/mod}"
-chmod -R u+w "${GOPATH_DIR}/pkg/mod" "${GOMOD_DIR}" 2>/dev/null || true
-safe_rm_dir "${GOPATH_DIR}/pkg/mod"
-safe_rm_dir "${GOMOD_DIR}"
-safe_rm_dir "${CACHE_DIR}/go-build"
+    local parent="${raw_path%/*}"
+    local base="${raw_path##*/}"
+    [[ -n "$parent" ]] || parent="/"
+    [[ -n "$base" ]] || return 1
 
-# 5. DOCKER / PODMAN PRUNE
-echo "[+] Pruning Container artifacts..."
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    record_prune run_prune "Docker system" docker system prune -f || true
-    record_prune run_prune "Docker builder" docker builder prune -f || true
-fi
-run_prune_cmd "Podman system" podman system prune -f
+    local real_parent=""
+    if ! real_parent="$(realpath -m -- "$parent" 2>/dev/null)"; then
+        return 1
+    fi
 
-# 6. PYTHON (PIP, UV, PIPX, POETRY, CONDA, PYENV, PYCACHE) PRUNE
-echo "[+] Pruning Python caches..."
-run_prune_cmd "Pip cache" pip cache purge
-run_prune_cmd "Pip3 cache" pip3 cache purge
-run_prune_cmd "uv cache" uv cache clean
-run_prune_cmd "Poetry cache" poetry cache clear --all pypi -n
-run_prune_cmd "Conda cache" conda clean --all -y
+    local share_site="${sysroot}/usr/share/perl5/site_perl"
+    local bin_site="${sysroot}/usr/bin/site_perl"
+    local lib_site="${sysroot}/usr/lib/perl5/site_perl"
+    local man1_dir="${sysroot}/usr/share/man/man1"
+    local man3_dir="${sysroot}/usr/share/man/man3"
 
-PYENV_DIR="${PYENV_ROOT:-${DATA_DIR}/pyenv}"
-for _d in \
-    "${PYENV_DIR}/cache" \
-    "${CACHE_DIR}/pip" \
-    "${CACHE_DIR}/uv" \
-    "${CACHE_DIR}/pipx" \
-    "${CACHE_DIR}/pypoetry" \
-    "${CACHE_DIR}/mypy" \
-    "${CACHE_DIR}/ruff" \
-    "${CACHE_DIR}/pre-commit" \
-    "${CACHE_DIR}/pytest_cache"; do
-    safe_rm_dir "$_d"
-done
+    if [[ "$real_parent" == "$share_site" || "$real_parent" == "${share_site}/"* ]]; then
+        return 0
+    fi
+    if [[ "$real_parent" == "$bin_site" || "$real_parent" == "${bin_site}/"* ]]; then
+        return 0
+    fi
+    if [[ "$real_parent" == "$lib_site" || "$real_parent" == "${lib_site}/"* ]]; then
+        return 0
+    fi
+    if [[ "$real_parent" == "$stale_dir" || "$real_parent" == "${stale_dir}/"* ]]; then
+        return 0
+    fi
+    if [[ "$real_parent" == "$man1_dir" && "$base" =~ ^[^/]+\.1p(\.(gz|xz|bz2|zst))?$ ]]; then
+        return 0
+    fi
+    if [[ "$real_parent" == "$man3_dir" && "$base" =~ ^[^/]+\.3pm(\.(gz|xz|bz2|zst))?$ ]]; then
+        return 0
+    fi
+    return 1
+}
 
-# Bounded home-wide __pycache__ sweep (single filesystem, prunes unsearchable/virtual trees)
-_PYCACHE_LIST_FILE="$(mktemp)"
-_PYCACHE_ERR_FILE="$(mktemp)"
-_pycache_rc=0
-if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev -ignore_readdir_race \
-    \( -name '.git' -o -name 'node_modules' \
-       -o -path "${DATA_DIR}/containers" -o -path "${DATA_DIR}/flatpak" -o -path "${DATA_DIR}/Trash" \
-       -o -path "${CACHE_DIR}/doc" -o -path "${HOME}/.gvfs" \
-       -o -type d \( ! -readable -o ! -executable \) \) -prune \
-    -o -type d -name "__pycache__" -prune -print0 \
-    >"${_PYCACHE_LIST_FILE}" 2>"${_PYCACHE_ERR_FILE}"; then
-    _pycache_rc=$?
-fi
+# Classify paths in chunks via `pacman -Qo --`, parsing both stdout and stderr.
+# Populates caller associative array ($1) with "OWNED:<pkg>" or "UNOWNED".
+# Fails closed (returns 1) on any unexpected line, pacman error, or unclassified path.
+_perl_classify_pacman_ownership() {
+    local -n _own_map="$1"
+    shift
+    local -a paths=("$@")
+    local total="${#paths[@]}"
+    (( total > 0 )) || return 0
 
-if (( _pycache_rc != 0 )); then
-    _fatal_err=0
-    _skip_err_count=0
-    _first_skip_err=""
-    if (( _pycache_rc == 124 )) || [[ ! -s "${_PYCACHE_ERR_FILE}" ]]; then
-        _fatal_err=1
-    else
-        while IFS= read -r _err_line; do
-            [[ -n "$_err_line" ]] || continue
-            if [[ "$_err_line" == *"Permission denied"* || "$_err_line" == *"No such file or directory"* ]]; then
-                ((_skip_err_count++)) || true
-                [[ -z "$_first_skip_err" ]] && _first_skip_err="$_err_line"
+    local chunk_size=100
+    local idx=0
+    local rc line p owner
+    local -a chunk=()
+
+    while (( idx < total )); do
+        chunk=("${paths[@]:idx:chunk_size}")
+        idx=$((idx + chunk_size))
+
+        : >"${_PERL_TMP_OUT}"
+        : >"${_PERL_TMP_ERR}"
+        rc=0
+        LC_ALL=C pacman -Qo -- "${chunk[@]}" >"${_PERL_TMP_OUT}" 2>"${_PERL_TMP_ERR}" || rc=$?
+        if (( rc != 0 && rc != 1 )); then
+            echo "[ERROR] perl sanitize: pacman -Qo failed with rc=${rc}" >&2
+            return 1
+        fi
+
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            if [[ "$line" == *" is owned by "* ]]; then
+                p="${line%% is owned by *}"
+                owner="${line#* is owned by }"
+                _own_map["$p"]="OWNED:${owner}"
             else
-                _fatal_err=1
-                echo "[ERROR] pycache sweep: ${_err_line}" >&2
+                echo "[ERROR] perl sanitize: unexpected pacman -Qo stdout: ${line}" >&2
+                return 1
             fi
-        done < "${_PYCACHE_ERR_FILE}"
+        done <"${_PERL_TMP_OUT}"
+
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            if [[ "$line" == "error: No package owns "* ]]; then
+                p="${line#error: No package owns }"
+                _own_map["$p"]="UNOWNED"
+            else
+                echo "[ERROR] perl sanitize: unexpected pacman -Qo stderr: ${line}" >&2
+                return 1
+            fi
+        done <"${_PERL_TMP_ERR}"
+
+        for p in "${chunk[@]}"; do
+            if [[ -z "${_own_map[$p]:-}" ]]; then
+                echo "[ERROR] perl sanitize: pacman -Qo failed to classify path: ${p}" >&2
+                return 1
+            fi
+        done
+    done
+
+    return 0
+}
+
+_perl_trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+_perl_report_owned_stale_dir() {
+    local stale_dir="$1"
+    shift
+    local -a pkgs=("$@")
+    local aur_helper="<paru|yay>"
+    if command -v paru >/dev/null 2>&1; then
+        aur_helper="paru"
+    elif command -v yay >/dev/null 2>&1; then
+        aur_helper="yay"
     fi
-    if (( _fatal_err != 0 )); then
-        echo "[ERROR] pycache sweep failed (rc=${_pycache_rc})." >&2
+
+    local pkg line val reason req_by opt_for
+    for pkg in "${pkgs[@]}"; do
+        reason="unknown"
+        req_by="unknown"
+        opt_for="unknown"
+        : >"${_PERL_TMP_OUT}"
+        : >"${_PERL_TMP_ERR}"
+        if LC_ALL=C pacman -Qi -- "$pkg" >"${_PERL_TMP_OUT}" 2>"${_PERL_TMP_ERR}"; then
+            while IFS= read -r line; do
+                case "$line" in
+                    "Install Reason"*:*)
+                        val="$(_perl_trim_ws "${line#*:}")"
+                        [[ -n "$val" ]] && reason="$val"
+                        ;;
+                    "Required By"*:*)
+                        val="$(_perl_trim_ws "${line#*:}")"
+                        [[ -n "$val" ]] && req_by="$val"
+                        ;;
+                    "Optional For"*:*)
+                        val="$(_perl_trim_ws "${line#*:}")"
+                        [[ -n "$val" ]] && opt_for="$val"
+                        ;;
+                esac
+            done <"${_PERL_TMP_OUT}"
+        fi
+        echo "[HOLD] Stale Perl ABI dir ${stale_dir} is owned by package '${pkg}' (Install Reason: ${reason}; Required By: ${req_by}; Optional For: ${opt_for}) — refusing to delete or auto-modify."
+        echo " -> Rebuild command (Wayland-safe): env -u WAYLAND_DISPLAY ${aur_helper} -S --rebuild ${pkg}"
+        if [[ "$req_by" == "None" && "$opt_for" == "None" ]]; then
+            echo " -> Removal command (unrequired): sudo pacman -Rns ${pkg}"
+        fi
+    done
+}
+
+_perl_can_apply_writes() {
+    local sysroot="$1"
+    if (( EUID == 0 )); then
+        return 0
+    fi
+    if [[ -n "$sysroot" && "$sysroot" != "/" && "${PRUNESYS_PERL_ALLOW_NONROOT_TEST:-0}" == "1" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+prune_perl_stale_abi() {
+    [[ "${PRUNESYS_PERL_PRUNE:-1}" == "1" ]] || return 0
+
+    local sysroot=""
+    if [[ -n "${PRUNESYS_PERL_ROOT:-}" && "${PRUNESYS_PERL_ROOT}" != "/" ]]; then
+        if ! sysroot="$(realpath -m -- "${PRUNESYS_PERL_ROOT}" 2>/dev/null)"; then
+            echo "[ERROR] perl sanitize: invalid PRUNESYS_PERL_ROOT: ${PRUNESYS_PERL_ROOT}" >&2
+            prune_failed=1
+            return 1
+        fi
+        sysroot="${sysroot%/}"
+        [[ "$sysroot" == "/" ]] && sysroot=""
+    fi
+
+    local perl_lib_root="${sysroot}/usr/lib/perl5"
+    if ! command -v perl >/dev/null 2>&1 || ! command -v pacman >/dev/null 2>&1 || [[ ! -d "$perl_lib_root" ]]; then
+        return 0
+    fi
+
+    echo "[+] Auditing Arch Linux Perl ABI & CPAN site_perl state..."
+    local apply_mode=0
+    [[ "${PRUNESYS_PERL_APPLY:-0}" == "1" ]] && apply_mode=1
+    local force_stale=0
+    [[ "${PRUNESYS_PERL_FORCE_STALE:-0}" == "1" ]] && force_stale=1
+    local purge_orphans=0
+    [[ "${PRUNESYS_PERL_PURGE_SITE_ORPHANS:-0}" == "1" ]] && purge_orphans=1
+
+    _PERL_TMP_OUT="$(mktemp)"
+    _PERL_TMP_ERR="$(mktemp)"
+
+    # 1. Dynamic ABI Derivation (zero hardcoded versions)
+    local raw_archlib="" norm_archlib="" rel_archlib="" active_ver="" active_ver_dir=""
+    if ! raw_archlib="$(LC_ALL=C perl -MConfig -e 'print $Config{archlib}' 2>/dev/null)" || [[ -z "$raw_archlib" ]]; then
+        echo "[ERROR] perl sanitize: failed to derive active Perl archlib via perl -MConfig." >&2
         prune_failed=1
-    elif (( _skip_err_count > 0 )); then
-        echo "[WARN] pycache sweep skipped ${_skip_err_count} unreadable/transient path(s) (first: ${_first_skip_err})"
+        return 1
     fi
-fi
-
-_ro_pyc_count=0
-_first_ro_pyc=""
-while IFS= read -r -d '' _pyc; do
-    _pyc_parent="${_pyc%/*}"
-    if [[ -w "$_pyc" && -w "$_pyc_parent" ]]; then
-        safe_rm_dir "$_pyc"
-        continue
+    if ! norm_archlib="$(realpath -m -- "$raw_archlib" 2>/dev/null)"; then
+        echo "[ERROR] perl sanitize: failed to normalize active Perl archlib: ${raw_archlib}" >&2
+        prune_failed=1
+        return 1
     fi
 
-    # Dynamic recovery for user-owned read-only __pycache__ / parent dirs:
-    # temporarily add u+w, remove __pycache__, and restore parent's original mode.
-    _orig_parent_mode=""
-    _parent_unlocked=0
-    if [[ ! -w "$_pyc_parent" && -O "$_pyc_parent" ]]; then
-        _orig_parent_mode="$(stat -c '%a' -- "$_pyc_parent" 2>/dev/null || true)"
-        if chmod u+w -- "$_pyc_parent" 2>/dev/null; then
-            _parent_unlocked=1
+    if [[ -n "$sysroot" ]]; then
+        if [[ "$norm_archlib" != "${sysroot}/"* ]]; then
+            echo "[ERROR] perl sanitize: active archlib (${norm_archlib}) escapes PRUNESYS_PERL_ROOT (${sysroot})." >&2
+            prune_failed=1
+            return 1
+        fi
+        rel_archlib="${norm_archlib#"$sysroot"}"
+    else
+        rel_archlib="$norm_archlib"
+    fi
+
+    if [[ ! "$rel_archlib" =~ ^/usr/lib/perl5/([0-9]+\.[0-9]+(\.[0-9]+)?)(/|$) ]]; then
+        echo "[ERROR] perl sanitize: unexpected active Perl archlib path: ${norm_archlib}" >&2
+        prune_failed=1
+        return 1
+    fi
+    active_ver="${BASH_REMATCH[1]}"
+    active_ver_dir="${perl_lib_root}/${active_ver}"
+    if [[ ! -d "$active_ver_dir" ]]; then
+        echo "[ERROR] perl sanitize: active Perl ABI dir does not exist: ${active_ver_dir}" >&2
+        prune_failed=1
+        return 1
+    fi
+    echo " -> Active Perl ABI: ${active_ver} (${active_ver_dir})"
+
+    # 2. Stale Version Dir Triage & Pacman Package Hold
+    local -a stale_dirs=()
+    local entry ver real_entry
+    shopt -s nullglob
+    for entry in "${perl_lib_root}"/[0-9]*.[0-9]*; do
+        [[ ! -L "$entry" && -d "$entry" ]] || continue
+        ver="${entry##*/}"
+        [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || continue
+        real_entry="$(realpath -e -- "$entry" 2>/dev/null || true)"
+        [[ "$real_entry" == "${perl_lib_root}/${ver}" ]] || continue
+        [[ "$real_entry" != "$active_ver_dir" ]] || continue
+        stale_dirs+=("$real_entry")
+    done
+    shopt -u nullglob
+
+    local held_stale_dirs=0
+    local manpages_removed=0
+    local stale_dir qq_rc line pkg
+    local -A seen_pkg=()
+    local -a owned_pkgs=()
+
+    for stale_dir in "${stale_dirs[@]}"; do
+        echo " -> Inspecting stale Perl ABI dir: ${stale_dir}"
+        : >"${_PERL_TMP_OUT}"
+        : >"${_PERL_TMP_ERR}"
+        qq_rc=0
+        LC_ALL=C pacman -Qqo -- "$stale_dir" >"${_PERL_TMP_OUT}" 2>"${_PERL_TMP_ERR}" || qq_rc=$?
+
+        if (( qq_rc == 0 )) && [[ -s "${_PERL_TMP_OUT}" ]]; then
+            seen_pkg=()
+            owned_pkgs=()
+            while IFS= read -r pkg; do
+                [[ -n "$pkg" ]] || continue
+                if [[ -z "${seen_pkg[$pkg]:-}" ]]; then
+                    seen_pkg["$pkg"]=1
+                    owned_pkgs+=("$pkg")
+                fi
+            done <"${_PERL_TMP_OUT}"
+            ((++held_stale_dirs))
+            _perl_report_owned_stale_dir "$stale_dir" "${owned_pkgs[@]}"
+            continue
+        fi
+
+        local qq_err=""
+        qq_err="$(cat -- "${_PERL_TMP_ERR}" 2>/dev/null || true)"
+        if (( qq_rc == 0 )) || [[ "$qq_err" != *"No package owns"* ]] || [[ -s "${_PERL_TMP_OUT}" ]]; then
+            echo "[ERROR] perl sanitize: pacman -Qqo failed for ${stale_dir} (rc=${qq_rc}): ${qq_err}" >&2
+            ((++held_stale_dirs))
+            prune_failed=1
+            continue
+        fi
+
+        # 3. Manifest-Before-Delete, Path Confinement & Idempotent Retry
+        local -a packlists=()
+        local -a non_meta=()
+        local f fbase
+        while IFS= read -r -d '' f; do
+            fbase="${f##*/}"
+            if [[ ! -L "$f" && -f "$f" && "$fbase" == ".packlist" ]]; then
+                packlists+=("$f")
+            elif [[ ! -L "$f" && -f "$f" && "$fbase" == "perllocal.pod" ]]; then
+                :
+            else
+                non_meta+=("$f")
+            fi
+        done < <(find "$stale_dir" \( -type f -o -type l \) -print0)
+
+        if (( ${#non_meta[@]} > 0 && force_stale == 0 )); then
+            echo "[HOLD] Stale Perl ABI dir ${stale_dir} contains ${#non_meta[@]} non-metadata file(s) (first: ${non_meta[0]}). Re-run with PRUNESYS_PERL_FORCE_STALE=1 to override."
+            ((++held_stale_dirs))
+            continue
+        fi
+        if (( ${#non_meta[@]} > 0 && force_stale == 1 )); then
+            echo "[WARN] PRUNESYS_PERL_FORCE_STALE=1 set; proceeding with ${#non_meta[@]} non-metadata file(s) under ${stale_dir}."
+        fi
+
+        local stale_blocked=0
+        local -A seen_manifest=()
+        local -a manifest_targets=()
+        local pl raw_line
+        for pl in "${packlists[@]}"; do
+            while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+                raw_line="${raw_line%$'\r'}"
+                [[ -n "$raw_line" ]] || continue
+                if ! _perl_validate_manifest_path "$raw_line" "$stale_dir" "$sysroot"; then
+                    echo "[HOLD] Rejected unsafe/out-of-scope .packlist entry '${raw_line}' in ${pl}; blocking deletion of ${stale_dir}." >&2
+                    stale_blocked=1
+                    prune_failed=1
+                    continue
+                fi
+                if [[ -z "${seen_manifest[$raw_line]:-}" ]]; then
+                    seen_manifest["$raw_line"]=1
+                    if [[ -e "$raw_line" || -L "$raw_line" ]]; then
+                        manifest_targets+=("$raw_line")
+                    fi
+                fi
+            done <"$pl"
+        done
+
+        if (( stale_blocked != 0 )); then
+            ((++held_stale_dirs))
+            continue
+        fi
+
+        local -A manifest_own=()
+        if (( ${#manifest_targets[@]} > 0 )); then
+            if ! _perl_classify_pacman_ownership manifest_own "${manifest_targets[@]}"; then
+                echo "[HOLD] Ownership classification failed for .packlist targets of ${stale_dir}; blocking deletion." >&2
+                ((++held_stale_dirs))
+                prune_failed=1
+                continue
+            fi
+        fi
+
+        local -a unowned_targets=()
+        local t
+        for t in "${manifest_targets[@]}"; do
+            if [[ "${manifest_own[$t]}" == OWNED:* ]]; then
+                echo "[HOLD] Preserving pacman-owned manifest target ${t} (${manifest_own[$t]#OWNED:}); blocking deletion of ${stale_dir}."
+                stale_blocked=1
+            else
+                unowned_targets+=("$t")
+            fi
+        done
+
+        if (( stale_blocked != 0 )); then
+            ((++held_stale_dirs))
+            continue
+        fi
+
+        if (( apply_mode == 0 )); then
+            echo "[DRY-RUN] Stale Perl ABI dir ${stale_dir}: would unlink ${#unowned_targets[@]} unowned manifest target(s) and remove ${stale_dir}. Re-run with --apply (or PRUNESYS_PERL_APPLY=1) as root to execute."
+            for t in "${unowned_targets[@]}"; do
+                echo " [DRY-RUN] would unlink: ${t}"
+            done
+            continue
+        fi
+
+        if ! _perl_can_apply_writes "$sysroot"; then
+            echo "[HOLD] Apply mode requires root privileges to remove ${stale_dir} and ${#unowned_targets[@]} manifest target(s). Re-run with sudo." >&2
+            ((++held_stale_dirs))
+            prune_failed=1
+            continue
+        fi
+
+        local unlink_failed=0
+        for t in "${unowned_targets[@]}"; do
+            if [[ "$t" == "${stale_dir}/"* ]]; then
+                continue
+            fi
+            if rm -f -- "$t"; then
+                if _perl_is_manpage_path "$t" "$sysroot"; then
+                    ((++manpages_removed))
+                fi
+            else
+                echo "[ERROR] perl sanitize: failed to unlink manifest target ${t}; preserving ${stale_dir} for retry." >&2
+                unlink_failed=1
+                prune_failed=1
+            fi
+        done
+
+        if (( unlink_failed != 0 )); then
+            echo "[HOLD] Preserving ${stale_dir} because one or more manifest targets failed to unlink (idempotent retry ready)." >&2
+            ((++held_stale_dirs))
+            continue
+        fi
+
+        if rm -rf -- "$stale_dir"; then
+            echo " -> Removed stale Perl ABI dir: ${stale_dir}"
+        else
+            echo "[ERROR] perl sanitize: failed to remove stale dir ${stale_dir}." >&2
+            ((++held_stale_dirs))
+            prune_failed=1
+        fi
+    done
+
+    # 4. Already-Deleted Stale Dir Orphan Sweep
+    local -A active_manifest=()
+    local apl araw
+    while IFS= read -r -d '' apl; do
+        while IFS= read -r araw || [[ -n "$araw" ]]; do
+            araw="${araw%$'\r'}"
+            [[ -n "$araw" ]] || continue
+            active_manifest["$araw"]=1
+        done <"$apl"
+    done < <(find "$active_ver_dir" -type f -name '.packlist' -print0)
+
+    local -a orphan_candidates=()
+    local scan_dir cand
+    for scan_dir in "${sysroot}/usr/share/perl5/site_perl" "${sysroot}/usr/bin/site_perl"; do
+        [[ -d "$scan_dir" ]] || continue
+        while IFS= read -r -d '' cand; do
+            [[ -n "${active_manifest[$cand]:-}" ]] && continue
+            orphan_candidates+=("$cand")
+        done < <(find "$scan_dir" \( -type f -o -type l \) -print0)
+    done
+
+    if [[ -d "${sysroot}/usr/share/man/man1" ]]; then
+        while IFS= read -r -d '' cand; do
+            [[ -n "${active_manifest[$cand]:-}" ]] && continue
+            orphan_candidates+=("$cand")
+        done < <(find "${sysroot}/usr/share/man/man1" -maxdepth 1 \( -type f -o -type l \) \
+            \( -name '*.1p' -o -name '*.1p.gz' -o -name '*.1p.xz' -o -name '*.1p.bz2' -o -name '*.1p.zst' \) -print0)
+    fi
+
+    if [[ -d "${sysroot}/usr/share/man/man3" ]]; then
+        while IFS= read -r -d '' cand; do
+            [[ -n "${active_manifest[$cand]:-}" ]] && continue
+            orphan_candidates+=("$cand")
+        done < <(find "${sysroot}/usr/share/man/man3" -maxdepth 1 \( -type f -o -type l \) \
+            \( -name '*.3pm' -o -name '*.3pm.gz' -o -name '*.3pm.xz' -o -name '*.3pm.bz2' -o -name '*.3pm.zst' \) -print0)
+    fi
+
+    local orphan_classify_err=0
+    local -A orphan_own=()
+    local -a orphans=()
+    if (( ${#orphan_candidates[@]} > 0 )); then
+        if _perl_classify_pacman_ownership orphan_own "${orphan_candidates[@]}"; then
+            for cand in "${orphan_candidates[@]}"; do
+                if [[ "${orphan_own[$cand]}" == "UNOWNED" ]]; then
+                    orphans+=("$cand")
+                fi
+            done
+        else
+            orphan_classify_err=1
+            prune_failed=1
         fi
     fi
-    if [[ ! -w "$_pyc" && -O "$_pyc" ]]; then
-        chmod -R u+w -- "$_pyc" 2>/dev/null || true
+
+    if (( orphan_classify_err != 0 )); then
+        echo "[HOLD] Blocking orphan sweep/purge due to pacman ownership classification error(s)." >&2
+    elif (( ${#orphans[@]} > 0 )); then
+        if (( apply_mode == 0 )); then
+            echo "[DRY-RUN] Detected ${#orphans[@]} unowned site_perl/man orphan(s) absent from active ${active_ver} .packlist(s) (report-only; set --apply and PRUNESYS_PERL_PURGE_SITE_ORPHANS=1 to purge):"
+            for cand in "${orphans[@]}"; do
+                echo " [ORPHAN] ${cand}"
+            done
+        elif (( purge_orphans == 0 )); then
+            echo "[HOLD] Detected ${#orphans[@]} unowned site_perl/man orphan(s) (report-only by default; set PRUNESYS_PERL_PURGE_SITE_ORPHANS=1 to purge):"
+            for cand in "${orphans[@]}"; do
+                echo " [ORPHAN] ${cand}"
+            done
+        elif (( held_stale_dirs > 0 )); then
+            echo "[HOLD] Blocking orphan purge of ${#orphans[@]} file(s) while ${held_stale_dirs} stale Perl ABI dir(s) remain held."
+        elif (( orphan_classify_err != 0 )); then
+            echo "[HOLD] Blocking orphan purge due to pacman ownership classification error(s)." >&2
+        elif ! _perl_can_apply_writes "$sysroot"; then
+            echo "[HOLD] Orphan purge requires root privileges. Re-run with sudo." >&2
+            prune_failed=1
+        else
+            echo " -> Purging ${#orphans[@]} unowned site_perl/man orphan(s)..."
+            for cand in "${orphans[@]}"; do
+                if rm -f -- "$cand"; then
+                    if _perl_is_manpage_path "$cand" "$sysroot"; then
+                        ((++manpages_removed))
+                    fi
+                else
+                    echo "[ERROR] perl sanitize: failed to remove orphan ${cand}" >&2
+                    prune_failed=1
+                fi
+            done
+        fi
     fi
 
-    if [[ -w "$_pyc" && -w "$_pyc_parent" ]]; then
-        safe_rm_dir "$_pyc"
-    else
-        ((_ro_pyc_count++)) || true
-        [[ -z "$_first_ro_pyc" ]] && _first_ro_pyc="$_pyc"
+    # 5. Safe Empty-Subdir Pruning & Conditional mandb
+    if (( apply_mode == 1 )) && _perl_can_apply_writes "$sysroot"; then
+        for scan_dir in "${sysroot}/usr/share/perl5/site_perl" "${sysroot}/usr/bin/site_perl"; do
+            [[ -d "$scan_dir" ]] || continue
+            find "$scan_dir" -mindepth 1 -type d -empty -delete
+        done
+        if (( manpages_removed > 0 )) && command -v mandb >/dev/null 2>&1; then
+            echo " -> Refreshing man-db index (${manpages_removed} manpage(s) removed)..."
+            if ! mandb -q; then
+                echo "[WARN] mandb -q exited non-zero." >&2
+            fi
+        fi
+    fi
+}
+
+if (( PRUNESYS_PERL_ONLY == 0 )); then
+    # 1. NODE / JS / NVM / PNPM / BUN / ELECTRON PRUNE
+    echo "[+] Pruning JS/Node/NVM/Bun/Electron artifacts..."
+    run_prune_cmd "Yarn cache" yarn cache clean --all
+    run_prune_cmd "NPM cache" npm cache clean --force
+    if command -v pnpm >/dev/null 2>&1 && pnpm --version >/dev/null 2>&1; then
+        record_prune run_prune "PNPM store" pnpm store prune || true
+    fi
+    run_prune_cmd "Bun cache" bun pm cache rm
+
+    NVM_ROOT="${NVM_DIR:-${DATA_DIR}/nvm}"
+    BUN_ROOT="${BUN_INSTALL:-${HOME}/.bun}"
+    prune_nvm_versions "${NVM_ROOT}"
+    for _d in \
+        "${NVM_ROOT}/.cache" \
+        "${BUN_ROOT}/install/cache" \
+        "${HOME}/.yarn/cache" \
+        "${HOME}/.npm/_cacache" \
+        "${HOME}/.npm/_npx" \
+        "${HOME}/.node-gyp" \
+        "${CACHE_DIR}/yarn" \
+        "${CACHE_DIR}/npm" \
+        "${CACHE_DIR}/node" \
+        "${CACHE_DIR}/node-gyp" \
+        "${CACHE_DIR}/electron" \
+        "${CACHE_DIR}/electron-builder" \
+        "${CACHE_DIR}/bun" \
+        "${CACHE_DIR}/tsx" \
+        "${CACHE_DIR}/typescript"; do
+        safe_rm_dir "$_d"
+    done
+
+    # 2. CARGO / RUSTUP PRUNE (XDG-aligned; preserves binaries & toolchains)
+    echo "[+] Pruning Cargo & Rustup transient caches..."
+    CARGO_DIR="${CARGO_HOME:-${DATA_DIR}/cargo}"
+    RUSTUP_DIR="${RUSTUP_HOME:-${DATA_DIR}/rustup}"
+    chmod -R u+w "${CARGO_DIR}/registry/cache" "${CARGO_DIR}/registry/src" "${CARGO_DIR}/git" 2>/dev/null || true
+    for _d in \
+        "${CARGO_DIR}/registry/cache" \
+        "${CARGO_DIR}/registry/src" \
+        "${CARGO_DIR}/git/db" \
+        "${CARGO_DIR}/git/checkouts" \
+        "${RUSTUP_DIR}/tmp" \
+        "${RUSTUP_DIR}/downloads"; do
+        safe_rm_dir "$_d"
+    done
+
+    # 3. RUBY (GEM, BUNDLER, RBENV, RVM) PRUNE
+    echo "[+] Pruning Ruby, Bundler, and Gem caches..."
+    run_prune_cmd "Ruby Gems" gem cleanup -q
+    if [[ -f Gemfile ]]; then
+        run_prune_cmd "Bundler" bundle clean --force
+    fi
+    for _d in \
+        "${HOME}/.bundle/cache" \
+        "${CACHE_DIR}/gem" \
+        "${RBENV_ROOT:-$HOME/.rbenv}/cache" \
+        "${HOME}/.rvm/archives" \
+        "${HOME}/.rvm/src"; do
+        safe_rm_dir "$_d"
+    done
+    shopt -s nullglob
+    for _gem_cache in "${DATA_DIR}"/gem/ruby/*/cache; do
+        safe_rm_dir "$_gem_cache"
+    done
+    shopt -u nullglob
+
+    # 4. GO (GOLANG) PRUNE
+    echo "[+] Pruning Go module and build caches..."
+    run_prune_cmd "Go caches" go clean -cache -testcache -fuzzcache -modcache
+    GOPATH_DIR="${GOPATH:-${DATA_DIR}/go}"
+    GOMOD_DIR="${GOMODCACHE:-${CACHE_DIR}/go/mod}"
+    chmod -R u+w "${GOPATH_DIR}/pkg/mod" "${GOMOD_DIR}" 2>/dev/null || true
+    safe_rm_dir "${GOPATH_DIR}/pkg/mod"
+    safe_rm_dir "${GOMOD_DIR}"
+    safe_rm_dir "${CACHE_DIR}/go-build"
+
+    # 5. DOCKER / PODMAN PRUNE
+    echo "[+] Pruning Container artifacts..."
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        record_prune run_prune "Docker system" docker system prune -f || true
+        record_prune run_prune "Docker builder" docker builder prune -f || true
+    fi
+    run_prune_cmd "Podman system" podman system prune -f
+
+    # 6. PYTHON (PIP, UV, PIPX, POETRY, CONDA, PYENV, PYCACHE) PRUNE
+    echo "[+] Pruning Python caches..."
+    run_prune_cmd "Pip cache" pip cache purge
+    run_prune_cmd "Pip3 cache" pip3 cache purge
+    run_prune_cmd "uv cache" uv cache clean
+    run_prune_cmd "Poetry cache" poetry cache clear --all pypi -n
+    run_prune_cmd "Conda cache" conda clean --all -y
+
+    PYENV_DIR="${PYENV_ROOT:-${DATA_DIR}/pyenv}"
+    for _d in \
+        "${PYENV_DIR}/cache" \
+        "${CACHE_DIR}/pip" \
+        "${CACHE_DIR}/uv" \
+        "${CACHE_DIR}/pipx" \
+        "${CACHE_DIR}/pypoetry" \
+        "${CACHE_DIR}/mypy" \
+        "${CACHE_DIR}/ruff" \
+        "${CACHE_DIR}/pre-commit" \
+        "${CACHE_DIR}/pytest_cache"; do
+        safe_rm_dir "$_d"
+    done
+
+    # Bounded home-wide __pycache__ sweep (single filesystem, prunes unsearchable/virtual trees)
+    _PYCACHE_LIST_FILE="$(mktemp)"
+    _PYCACHE_ERR_FILE="$(mktemp)"
+    _pycache_rc=0
+    if ! run_bounded 600 "pycache sweep" find "${HOME}" -xdev -ignore_readdir_race \
+        \( -name '.git' -o -name 'node_modules' \
+           -o -path "${DATA_DIR}/containers" -o -path "${DATA_DIR}/flatpak" -o -path "${DATA_DIR}/Trash" \
+           -o -path "${CACHE_DIR}/doc" -o -path "${HOME}/.gvfs" \
+           -o -type d \( ! -readable -o ! -executable \) \) -prune \
+        -o -type d -name "__pycache__" -prune -print0 \
+        >"${_PYCACHE_LIST_FILE}" 2>"${_PYCACHE_ERR_FILE}"; then
+        _pycache_rc=$?
     fi
 
-    if (( _parent_unlocked == 1 )) && [[ -n "$_orig_parent_mode" ]]; then
-        chmod "$_orig_parent_mode" -- "$_pyc_parent" 2>/dev/null || true
+    if (( _pycache_rc != 0 )); then
+        _fatal_err=0
+        _skip_err_count=0
+        _first_skip_err=""
+        if (( _pycache_rc == 124 )) || [[ ! -s "${_PYCACHE_ERR_FILE}" ]]; then
+            _fatal_err=1
+        else
+            while IFS= read -r _err_line; do
+                [[ -n "$_err_line" ]] || continue
+                if [[ "$_err_line" == *"Permission denied"* || "$_err_line" == *"No such file or directory"* ]]; then
+                    ((_skip_err_count++)) || true
+                    [[ -z "$_first_skip_err" ]] && _first_skip_err="$_err_line"
+                else
+                    _fatal_err=1
+                    echo "[ERROR] pycache sweep: ${_err_line}" >&2
+                fi
+            done < "${_PYCACHE_ERR_FILE}"
+        fi
+        if (( _fatal_err != 0 )); then
+            echo "[ERROR] pycache sweep failed (rc=${_pycache_rc})." >&2
+            prune_failed=1
+        elif (( _skip_err_count > 0 )); then
+            echo "[WARN] pycache sweep skipped ${_skip_err_count} unreadable/transient path(s) (first: ${_first_skip_err})"
+        fi
     fi
-done < "${_PYCACHE_LIST_FILE}"
-if (( _ro_pyc_count > 0 )); then
-    echo "[WARN] pycache sweep skipped ${_ro_pyc_count} non-writable __pycache__ dir(s) (first: ${_first_ro_pyc})."
+
+    _ro_pyc_count=0
+    _first_ro_pyc=""
+    while IFS= read -r -d '' _pyc; do
+        _pyc_parent="${_pyc%/*}"
+        if [[ -w "$_pyc" && -w "$_pyc_parent" ]]; then
+            safe_rm_dir "$_pyc"
+            continue
+        fi
+
+        # Dynamic recovery for user-owned read-only __pycache__ / parent dirs:
+        # temporarily add u+w, remove __pycache__, and restore parent's original mode.
+        _orig_parent_mode=""
+        _parent_unlocked=0
+        if [[ ! -w "$_pyc_parent" && -O "$_pyc_parent" ]]; then
+            _orig_parent_mode="$(stat -c '%a' -- "$_pyc_parent" 2>/dev/null || true)"
+            if chmod u+w -- "$_pyc_parent" 2>/dev/null; then
+                _parent_unlocked=1
+            fi
+        fi
+        if [[ ! -w "$_pyc" && -O "$_pyc" ]]; then
+            chmod -R u+w -- "$_pyc" 2>/dev/null || true
+        fi
+
+        if [[ -w "$_pyc" && -w "$_pyc_parent" ]]; then
+            safe_rm_dir "$_pyc"
+        else
+            ((_ro_pyc_count++)) || true
+            [[ -z "$_first_ro_pyc" ]] && _first_ro_pyc="$_pyc"
+        fi
+
+        if (( _parent_unlocked == 1 )) && [[ -n "$_orig_parent_mode" ]]; then
+            chmod "$_orig_parent_mode" -- "$_pyc_parent" 2>/dev/null || true
+        fi
+    done < "${_PYCACHE_LIST_FILE}"
+    if (( _ro_pyc_count > 0 )); then
+        echo "[WARN] pycache sweep skipped ${_ro_pyc_count} non-writable __pycache__ dir(s) (first: ${_first_ro_pyc})."
+    fi
+
+    # 7. DESKTOP / XDG TRANSIENT CACHES
+    echo "[+] Pruning XDG transient caches (thumbnails)..."
+    safe_rm_dir "${CACHE_DIR}/thumbnails"
 fi
 
-# 7. DESKTOP / XDG TRANSIENT CACHES
-echo "[+] Pruning XDG transient caches (thumbnails)..."
-safe_rm_dir "${CACHE_DIR}/thumbnails"
+# 8. ARCH LINUX PERL STALE-ABI & CPAN SANITATION (dry-run by default)
+prune_perl_stale_abi || true
 
 if (( prune_failed != 0 )); then
     echo "[ERROR] One or more prune operations failed." >&2

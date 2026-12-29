@@ -25,6 +25,7 @@ runtime_tests=(
     parallel_runtime.sh
     path_resolution_runtime.sh
     prunesys_runtime.sh
+    prunesys_perl_runtime.sh
     purge_runtime.sh
     run_bounded_runtime.sh
     settings_runtime.sh
