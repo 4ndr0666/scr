@@ -315,18 +315,18 @@
     .header-active-tool {
       flex: 1 1 auto;
       min-width: 0;
-      padding: 0 14px;
+      padding: 0 16px;
       text-align: center;
       font-family: var(--font-display);
-      font-size: clamp(14px, 1.65vw, 21px);
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      line-height: 1.15;
+      font-size: clamp(14px, 1.15vw, 16px);
+      font-weight: 500;
+      letter-spacing: 0.15em;
+      line-height: 1.2;
       text-transform: uppercase;
       color: var(--emitter);
       text-shadow:
-        0 0 2px rgba(143, 255, 255, 0.7),
-        0 0 10px rgba(21, 255, 255, 0.36);
+        0 0 2px rgba(143, 255, 255, 0.65),
+        0 0 10px rgba(21, 255, 255, 0.34);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -370,6 +370,12 @@
       grid-template-columns: 286px minmax(0, 1fr);
       gap: 16px;
       align-items: start;
+    }
+    .suite-workstation.rail-collapsed {
+      align-items: stretch;
+    }
+    .workspace {
+      min-width: 0;
     }
 
     .panel-label {
@@ -443,12 +449,7 @@
         linear-gradient(155deg, #15222a 0%, #0d161c 55%, #091015 100%);
     }
 
-    .tool-slot:hover {
-      --frame: linear-gradient(155deg, rgba(21, 255, 255, 0.85) 0%, #008288 60%, rgba(21, 255, 255, 0.52) 100%);
-      --plate: var(--brushed-grain),
-        linear-gradient(155deg, #162932 0%, #0d1a22 58%, #0a1319 100%);
-    }
-
+    .tool-slot:hover,
     .tool-slot[data-active="true"] {
       --bw: 1.5px;
       --frame: linear-gradient(145deg, var(--emitter-hi) 0%, var(--emitter) 42%, #00a8b0 85%, var(--emitter) 100%);
@@ -488,6 +489,7 @@
       text-transform: uppercase;
     }
 
+    .tool-slot:hover .tool-id,
     .tool-slot[data-active="true"] .tool-id {
       color: var(--emitter);
       text-shadow: 0 0 8px rgba(21, 255, 255, 0.45);
@@ -510,6 +512,7 @@
       --plate: #0a1116;
     }
 
+    .tool-slot:hover .capsule,
     .tool-slot[data-active="true"] .capsule {
       --frame: #008288;
       --plate: #08151c;
@@ -528,6 +531,7 @@
       color: var(--text-secondary);
     }
 
+    .tool-slot:hover .tool-desc,
     .tool-slot[data-active="true"] .tool-desc {
       color: var(--text-primary);
     }
@@ -1799,6 +1803,501 @@
     .xml-comment { color: var(--text-secondary); font-style: italic; font-family: var(--font-data); font-size: 0.8rem; padding: 2px 4px; }
     .xml-cdata { color: var(--emitter-hi); font-family: var(--font-data); font-size: 0.8rem; padding: 2px 4px; }
 
+    /* === MODULE 10: SUPER-RES 2x UPSCALER (3LECTRIC6LASS v1.1) === */
+    .sr-stage-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 400px;
+      max-height: 580px;
+      overflow: auto;
+      background-image:
+        linear-gradient(45deg, #10181F 25%, transparent 25%),
+        linear-gradient(-45deg, #10181F 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #10181F 75%),
+        linear-gradient(-45deg, transparent 75%, #10181F 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+      background-color: #060a0e;
+      border: 1px solid #26343B;
+      padding: 12px;
+      user-select: none;
+    }
+
+    .sr-empty-msg {
+      color: var(--text-secondary);
+      font-family: var(--font-display);
+      font-size: 12px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      text-align: center;
+      padding: 36px 20px;
+      border: 1px dashed #2b3c46;
+      background: rgba(7, 12, 16, 0.85);
+    }
+
+    .sr-board {
+      position: relative;
+      display: inline-block;
+      line-height: 0;
+      border: 1px solid #2b3c46;
+      box-shadow: 0 0 0 1px rgba(21, 255, 255, 0.14);
+      background: #05090c;
+      flex-shrink: 0;
+    }
+
+    .sr-board[hidden] { display: none; }
+
+    .sr-board canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: auto;
+    }
+
+    .sr-board[data-pixelated="true"] canvas {
+      image-rendering: pixelated;
+    }
+
+    #sr-before-canvas {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      clip-path: inset(0 50% 0 0);
+    }
+
+    .sr-divider {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 2px;
+      margin-left: -1px;
+      background: var(--emitter);
+      box-shadow: 0 0 8px rgba(21, 255, 255, 0.85);
+      cursor: ew-resize;
+      z-index: 4;
+      touch-action: none;
+    }
+
+    .sr-divider[hidden] { display: none; }
+
+    .sr-divider::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: -11px;
+      width: 24px;
+    }
+
+    .sr-divider-knob {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 28px;
+      height: 28px;
+      display: grid;
+      place-items: center;
+      background: #0a151c;
+      border: 1.5px solid var(--emitter);
+      color: var(--emitter);
+      font-family: var(--font-data);
+      font-size: 11px;
+      font-weight: 700;
+      box-shadow: 0 0 10px rgba(21, 255, 255, 0.45);
+      pointer-events: none;
+    }
+
+    .sr-hud-pill {
+      position: absolute;
+      top: 10px;
+      padding: 3px 8px;
+      font-family: var(--font-display);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      background: rgba(8, 13, 17, 0.88);
+      border: 1px solid #2b3c46;
+      color: var(--metal-100);
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    .sr-hud-before { left: 10px; border-color: #52616A; }
+    .sr-hud-after { right: 10px; border-color: var(--emitter); color: var(--emitter); }
+
+    .sr-busy-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 6;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(6, 10, 13, 0.78);
+      color: var(--emitter);
+      font-family: var(--font-display);
+      font-size: 12px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .sr-busy-overlay[hidden] { display: none; }
+
+    .sr-stage-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+
+    /* === MODULE 11: VIDSHIFT CONVERTER (3LECTRIC6LASS v1.1) === */
+    .vc-hub {
+      background: var(--metal-950);
+      border: 1px solid var(--metal-700);
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .vc-hub-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .vc-hub-search {
+      width: 220px;
+      max-width: 100%;
+    }
+    .vc-pair-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .vc-pair-chip {
+      background: var(--metal-850);
+      border: 1px solid var(--metal-700);
+      color: var(--ink-main);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      letter-spacing: 0.04em;
+      padding: 4px 9px;
+      cursor: pointer;
+      transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+    }
+    .vc-pair-chip:hover,
+    .vc-pair-chip.active {
+      border-color: var(--emitter);
+      color: var(--emitter-hi);
+      background: rgba(21, 255, 255, 0.09);
+    }
+    .vc-subtabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .vc-subtab.active {
+      border-color: var(--emitter);
+      color: var(--emitter-hi);
+      box-shadow: inset 0 0 0 1px rgba(21, 255, 255, 0.35);
+    }
+    .vc-grid {
+      display: grid;
+      grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .vc-grid { grid-template-columns: 1fr; }
+    }
+    .vc-panel {
+      background: var(--metal-900);
+      border: 1px solid var(--metal-700);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .vc-dropzone {
+      border: 1px dashed var(--metal-700);
+      background: var(--metal-950);
+      padding: 14px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 150ms ease, background 150ms ease;
+    }
+    .vc-dropzone:hover,
+    .vc-dropzone.drag-over {
+      border-color: var(--emitter);
+      background: rgba(21, 255, 255, 0.06);
+    }
+    .vc-estimate-box {
+      background: var(--metal-950);
+      border: 1px solid var(--metal-700);
+      padding: 8px 10px;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 6px;
+      color: var(--ink-muted);
+    }
+    .vc-estimate-box strong {
+      color: var(--emitter-hi);
+    }
+    .vc-batch-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+    .vc-batch-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      background: var(--metal-950);
+      border: 1px solid var(--metal-700);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+    }
+    .vc-batch-item.active {
+      border-color: var(--emitter);
+    }
+    .vc-batch-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .vc-size-presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: center;
+    }
+    .vc-preview-video {
+      width: 100%;
+      max-height: 360px;
+      background: #05080b;
+      border: 1px solid var(--metal-700);
+      display: block;
+    }
+    .vc-gif-preview {
+      max-width: 100%;
+      max-height: 300px;
+      border: 1px solid var(--metal-700);
+      background: #05080b;
+      display: block;
+      margin: 0 auto;
+    }
+    .vc-frames-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      gap: 8px;
+    }
+    .vc-frame-card {
+      background: var(--metal-950);
+      border: 1px solid var(--metal-700);
+      padding: 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .vc-frame-card img {
+      width: 100%;
+      height: 76px;
+      object-fit: cover;
+      display: block;
+      background: #05080b;
+    }
+    .vc-sub-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 900px) {
+      .vc-sub-grid { grid-template-columns: 1fr; }
+    }
+    .vc-sub-textarea {
+      min-height: 260px;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      line-height: 1.45;
+    }
+    .vc-handoff-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: var(--metal-950);
+      border: 1px solid var(--metal-700);
+    }
+
+
+    /* === 3LECTRIC6LASS v1.3 SYMMETRY, §4.3 QUIET RAIL CONTROL & §10.2 SCROLLBAR === */
+    @media (min-width: 1024px) {
+      .rail-plate {
+        max-height: calc(100vh - 136px);
+        min-height: 540px;
+        position: sticky;
+        top: 16px;
+      }
+      .rail-plate .tool-list {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        direction: rtl;
+        padding-left: 8px;
+        padding-right: 0;
+      }
+      .rail-plate .tool-list > * {
+        direction: ltr;
+      }
+      .rail-plate .tool-list::-webkit-scrollbar {
+        width: 9px;
+      }
+      .rail-plate .tool-list::-webkit-scrollbar-track {
+        background: var(--metal-950);
+      }
+      .rail-plate .tool-list::-webkit-scrollbar-thumb {
+        border: 1.5px solid transparent;
+        background-image:
+          radial-gradient(ellipse 80% 70% at 50% 0%, rgba(21, 255, 255, 0.17), transparent 72%),
+          linear-gradient(180deg, #0e252e 0%, #08171e 100%),
+          linear-gradient(145deg, var(--emitter-hi) 0%, var(--emitter) 50%, #008b92 100%);
+        background-origin: padding-box, padding-box, border-box;
+        background-clip: padding-box, padding-box, border-box;
+      }
+      .rail-plate .tool-list::-webkit-scrollbar-thumb:hover {
+        border: 1.5px solid transparent;
+        background-image:
+          radial-gradient(ellipse 80% 70% at 50% 0%, rgba(21, 255, 255, 0.28), transparent 72%),
+          linear-gradient(180deg, #12313d 0%, #091d26 100%),
+          linear-gradient(145deg, #ffffff 0%, var(--emitter-hi) 40%, var(--emitter) 100%);
+        background-origin: padding-box, padding-box, border-box;
+        background-clip: padding-box, padding-box, border-box;
+      }
+    }
+    .tool-slot .tool-desc {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .suite-workstation.rail-collapsed {
+      grid-template-columns: 44px minmax(0, 1fr);
+    }
+    .suite-workstation.rail-collapsed .rail-plate {
+      display: none;
+    }
+    .rail-dock {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      align-self: stretch;
+      gap: 14px;
+      padding: 12px 6px 16px;
+      --c: 10px;
+      --bw: 1.5px;
+      --frame: linear-gradient(155deg, #5d727e 0%, #2a3a43 48%, #162128 100%);
+      --plate: var(--brushed-grain),
+        linear-gradient(160deg, #16232b 0%, #0e171d 48%, #0a1116 100%);
+    }
+    .suite-workstation.rail-collapsed .rail-dock {
+      display: flex;
+    }
+    .rail-dock-spine {
+      flex: 1 1 auto;
+      width: 1px;
+      min-height: 24px;
+      background: linear-gradient(180deg, rgba(82, 97, 106, 0.55) 0%, rgba(38, 52, 59, 0.15) 100%);
+    }
+    .rail-dock-label {
+      writing-mode: vertical-rl;
+      transform: rotate(180deg);
+      font-family: var(--font-display);
+      font-size: 10px;
+      font-weight: 500;
+      letter-spacing: 0.22em;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      user-select: none;
+    }
+    /* Cyan-lit debossed rail chevron button (canonical .chamfer-box emitter, zero drop-shadow) */
+    .rail-quiet-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 24px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--emitter);
+      cursor: pointer;
+      flex-shrink: 0;
+      --c: 4px;
+      --bw: 1px;
+      --frame: linear-gradient(145deg, var(--emitter-hi) 0%, var(--emitter) 52%, var(--emitter-shadow) 100%);
+      --plate: var(--brushed-grain),
+        radial-gradient(ellipse 85% 75% at 50% 0%, rgba(21, 255, 255, 0.2), transparent 75%),
+        linear-gradient(180deg, #0e252e 0%, #08171e 100%);
+      transition: color 120ms ease;
+    }
+    .rail-quiet-btn:hover {
+      color: var(--emitter-hi);
+      --frame: linear-gradient(145deg, #ffffff 0%, var(--emitter-hi) 35%, var(--emitter) 100%);
+      --plate: var(--brushed-grain),
+        radial-gradient(ellipse 90% 80% at 50% 0%, rgba(21, 255, 255, 0.3), transparent 75%),
+        linear-gradient(180deg, #12333f 0%, #091d26 100%);
+    }
+    .rail-quiet-btn:focus-visible {
+      color: var(--emitter-hi);
+      --frame: linear-gradient(145deg, #ffffff 0%, var(--emitter-hi) 40%, var(--emitter) 100%);
+      outline: 2px solid var(--emitter);
+      outline-offset: 2px;
+    }
+    .rail-quiet-btn svg {
+      width: 13px;
+      height: 13px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.85;
+      stroke-linecap: square;
+      stroke-linejoin: miter;
+    }
+    .rail-quiet-btn.is-dock-btn {
+      width: 30px;
+      height: 28px;
+    }
+    .module-view.is-dragover {
+      box-shadow: inset 0 0 0 2px var(--emitter), 0 0 22px rgba(21, 255, 255, 0.22);
+    }
+    .video-dropzone {
+      margin-bottom: 10px;
+      padding: 12px 14px;
+    }
+
   </style>
 </head>
 <body>
@@ -1848,17 +2347,29 @@
         <div id="status-active-tool" class="header-active-tool">Custom Search</div>
 
         <div class="header-actions" aria-label="Suite telemetry">
-          <span class="telemetry-chip chamfer-box">MODULES <strong id="status-module-count">9</strong></span>
+          <span class="telemetry-chip chamfer-box">MODULES <strong id="status-module-count">11</strong></span>
           <span class="telemetry-chip chamfer-box">STORAGE <strong id="status-storage-mode">LOCAL</strong></span>
         </div>
       </header>
 
       <!-- 2. TWO-COLUMN WORKSTATION -->
-      <div class="suite-workstation">
+      <div id="suite-workstation" class="suite-workstation">
+        <!-- COLLAPSED LEFT RAIL DOCK (full-height §4.3 quiet control) -->
+        <div id="tool-rail-dock" class="rail-dock chamfer-box" aria-label="Expand tool registry">
+          <button id="rail-expand-btn" type="button" class="rail-quiet-btn chamfer-box is-dock-btn" aria-controls="tool-rail-aside" aria-expanded="false" aria-label="Expand tool rail" title="Expand tool rail (Ctrl+B)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><polyline points="5,3 10,8 5,13"></polyline><polyline points="9,3 14,8 9,13" opacity="0.55"></polyline></svg>
+          </button>
+          <span class="rail-dock-label">SLOTS</span>
+          <span class="rail-dock-spine" aria-hidden="true"></span>
+        </div>
+
         <!-- LEFT RAIL: TOOL REGISTRY -->
-        <aside class="rail-plate chamfer-box" aria-label="Tool registry navigation">
+        <aside id="tool-rail-aside" class="rail-plate chamfer-box" aria-label="Tool registry navigation">
           <div class="panel-label" style="margin-bottom: 0;">
-            <span>TOOL REGISTRY <span class="panel-slash">//</span> SLOTS</span>
+            <span style="white-space: nowrap;">REGISTRY <span class="panel-slash">//</span> SLOTS</span>
+            <button id="rail-inline-collapse-btn" type="button" class="rail-quiet-btn chamfer-box" aria-controls="tool-rail-aside" aria-expanded="true" aria-label="Collapse tool rail" title="Collapse tool rail (Ctrl+B)">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><polyline points="11,3 6,8 11,13"></polyline><polyline points="7,3 2,8 7,13" opacity="0.55"></polyline></svg>
+            </button>
           </div>
           <label for="tool-filter-input" class="sr-only">Filter tools</label>
           <input
@@ -1871,7 +2382,7 @@
           <div id="tool-category-bar" class="cat-bar" role="group" aria-label="Filter by category"></div>
           <ul id="tool-registry-list" class="tool-list"></ul>
           <div class="rail-footer">
-            <span id="rail-count-label">9 / 9 LOADED</span>
+            <span id="rail-count-label">11 / 11 LOADED</span>
             <span>OFFLINE</span>
           </div>
         </aside>
@@ -2021,7 +2532,10 @@
                   <div class="sub-plate chamfer-box" id="tile-inspector" hidden>
                     <div class="panel-label">
                       <span>SELECTED TILE</span>
-                      <button id="tile-send-crop-btn" type="button" class="btn-ghost">Crop Tile</button>
+                      <div class="row-actions">
+                        <button id="tile-send-crop-btn" type="button" class="btn-ghost">Crop Tile</button>
+                        <button id="tile-send-sr-btn" type="button" class="btn-ghost">2&times; SR</button>
+                      </div>
                     </div>
                     <div class="control-grid">
                       <div class="field-group">
@@ -2140,6 +2654,7 @@
                       <input type="range" id="collage-export-quality" min="50" max="100" value="92" style="width: 90px;">
                     </div>
                     <div class="export-controls">
+                      <button id="collage-send-sr-btn" type="button" class="btn-chamfer btn-sm" disabled>Super-Res 2&times;</button>
                       <button id="collage-copy-btn" type="button" class="btn-chamfer btn-sm" disabled>Copy Image</button>
                       <button id="collage-download-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Download Collage</button>
                     </div>
@@ -2230,6 +2745,7 @@
                       <input type="range" id="crop-export-quality" min="50" max="100" value="92" style="width: 90px;">
                     </div>
                     <div class="export-controls">
+                      <button id="crop-to-sr-btn" type="button" class="btn-chamfer btn-sm" disabled>Super-Res 2&times;</button>
                       <button id="crop-to-collage-btn" type="button" class="btn-chamfer btn-sm" disabled>Add to Collage</button>
                       <button id="crop-download-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Download Cropped</button>
                     </div>
@@ -2358,6 +2874,10 @@
               </div>
             </div>
 
+            <div id="vtrim-dropzone" class="dropzone video-dropzone" tabindex="0" role="button" aria-label="Drop a video file to trim or click to browse">
+              <div class="dropzone-title">Drop video here or click to browse</div>
+              <div class="dropzone-hint">MP4, WebM, MOV, MKV, OGG &bull; Drop anywhere on this panel</div>
+            </div>
             <div id="vtrim-meta" class="json-status">No video loaded. Supports MP4, WebM, MOV, and OGG playable by your browser.</div>
 
             <div class="video-stage">
@@ -2428,6 +2948,10 @@
               </div>
             </div>
 
+            <div id="vmerge-dropzone" class="dropzone video-dropzone" tabindex="0" role="button" aria-label="Drop video clips to merge or click to browse">
+              <div class="dropzone-title">Drop video clips here or click to browse</div>
+              <div class="dropzone-hint">Multiple files supported &bull; Drop anywhere on this panel to append to merge queue</div>
+            </div>
             <div id="vmerge-meta" class="json-status">Add 2 or more video clips to merge locally.</div>
 
             <ul id="vmerge-queue" class="clip-queue"></ul>
@@ -2490,6 +3014,10 @@
               </div>
             </div>
 
+            <div id="vcrop-dropzone" class="dropzone video-dropzone" tabindex="0" role="button" aria-label="Drop a video file to crop or click to browse">
+              <div class="dropzone-title">Drop video here or click to browse</div>
+              <div class="dropzone-hint">MP4, WebM, MOV, MKV, OGG &bull; Drop anywhere on this panel</div>
+            </div>
             <div id="vcrop-meta" class="json-status">Load a video to drag or resize the cyan crop frame directly on the canvas.</div>
 
             <div class="video-stage">
@@ -2713,6 +3241,425 @@
             </div>
           </section>
 
+          <!-- MODULE 10: SUPER-RES 2x UPSCALER -->
+          <section id="view-superres" class="module-view inspector-plate chamfer-box" aria-labelledby="sr-module-title" hidden>
+            <div class="module-head">
+              <div>
+                <h2 id="sr-module-title" class="panel-label" style="margin: 0;">
+                  <span>10 <span class="panel-slash">//</span> SUPER-RES 2&times; UPSCALER</span>
+                </h2>
+                <p class="module-sub">Offline 2&times;/3&times;/4&times; Super Resolution with separable 6-tap Lanczos-3, bilateral pre-denoise, edge-directed sharpening, halo clamping, and live split-curtain inspection.</p>
+              </div>
+              <div class="toolbar-wrap" style="margin: 0;">
+                <button id="sr-from-collage-btn" type="button" class="btn-chamfer btn-sm">Upscale Collage</button>
+                <button id="sr-reset-btn" type="button" class="btn-chamfer btn-sm">Reset Defaults</button>
+                <button id="sr-clear-btn" type="button" class="btn-chamfer btn-destructive btn-sm" disabled>Clear</button>
+              </div>
+            </div>
+
+            <div class="studio-grid">
+              <div class="studio-sidebar">
+                <div class="sub-plate chamfer-box">
+                  <div class="panel-label"><span>SOURCE IMAGE</span></div>
+                  <div id="sr-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Load image for Super-Res 2x upscaling">
+                    <div class="dropzone-title">Drop image or click to open</div>
+                    <div class="dropzone-hint">PNG, JPEG, WebP, GIF, SVG &bull; or paste (Ctrl+V)</div>
+                    <input type="file" id="sr-file-input" accept="image/*" hidden>
+                  </div>
+                </div>
+
+                <div class="sub-plate chamfer-box">
+                  <div class="panel-label"><span>UPSCALER ENGINE</span></div>
+                  <div class="control-grid">
+                    <div class="field-group is-full">
+                      <span class="field-label">Scale Factor</span>
+                      <div id="sr-scale-bar" class="aspect-row" role="group" aria-label="Super-Res scale factor">
+                        <button type="button" class="btn-ghost" data-sr-scale="2" aria-pressed="true">2&times; SR</button>
+                        <button type="button" class="btn-ghost" data-sr-scale="3" aria-pressed="false">3&times; SR</button>
+                        <button type="button" class="btn-ghost" data-sr-scale="4" aria-pressed="false">4&times; SR</button>
+                      </div>
+                    </div>
+
+                    <div class="field-group is-full">
+                      <label for="sr-mode-select" class="field-label">DSP Profile</label>
+                      <select id="sr-mode-select" class="field-select">
+                        <option value="edge-sr" selected>Edge-Directed SR (Balanced)</option>
+                        <option value="anime">Anime / Line-Art Crisp</option>
+                        <option value="photo">Photo Micro-Detail</option>
+                        <option value="pixel">Pixel-Art Crisp (Nearest)</option>
+                      </select>
+                    </div>
+
+                    <div class="field-group is-full">
+                      <label for="sr-detail-range" class="field-label">Detail / Sharpness <span id="sr-detail-val">55%</span></label>
+                      <input type="range" id="sr-detail-range" min="0" max="100" step="1" value="55">
+                    </div>
+
+                    <div class="field-group is-full">
+                      <label for="sr-denoise-range" class="field-label">Pre-Denoise / De-Block <span id="sr-denoise-val">20%</span></label>
+                      <input type="range" id="sr-denoise-range" min="0" max="100" step="1" value="20">
+                    </div>
+
+                    <div class="field-group is-full">
+                      <label class="check-inline">
+                        <input type="checkbox" id="sr-halo-clamp" checked>
+                        <span>Halo Clamp (3&times;3 Anti-Ringing)</span>
+                      </label>
+                    </div>
+
+                    <div class="field-group is-full" style="margin-top: 4px;">
+                      <button id="sr-run-btn" type="button" class="btn-chamfer btn-primary" disabled>Run Super-Res</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="stage-plate chamfer-box">
+                <div class="sr-stage-bar">
+                  <div class="panel-label" style="margin: 0;">
+                    <span>BEFORE / AFTER CURTAIN</span>
+                    <span id="sr-dims-readout" class="active-tag">No image loaded</span>
+                  </div>
+                  <div class="row-actions">
+                    <div id="sr-view-bar" class="aspect-row" role="group" aria-label="Comparison view mode">
+                      <button type="button" class="btn-ghost" data-sr-view="split" aria-pressed="true">Split</button>
+                      <button type="button" class="btn-ghost" data-sr-view="after" aria-pressed="false">After</button>
+                      <button type="button" class="btn-ghost" data-sr-view="before" aria-pressed="false">Before</button>
+                    </div>
+                    <div id="sr-zoom-bar" class="aspect-row" role="group" aria-label="Inspection zoom">
+                      <button type="button" class="btn-ghost" data-sr-zoom="fit" aria-pressed="true">Fit</button>
+                      <button type="button" class="btn-ghost" data-sr-zoom="100" aria-pressed="false">100%</button>
+                      <button type="button" class="btn-ghost" data-sr-zoom="200" aria-pressed="false">200%</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="sr-stage-wrap" class="sr-stage-wrap">
+                  <div id="sr-empty-msg" class="sr-empty-msg">LOAD AN IMAGE OR SEND ONE FROM COLLAGE / CROP TO RUN 2&times; SUPER RESOLUTION</div>
+                  <div id="sr-board" class="sr-board" hidden>
+                    <canvas id="sr-after-canvas"></canvas>
+                    <canvas id="sr-before-canvas"></canvas>
+                    <span id="sr-hud-before" class="sr-hud-pill sr-hud-before">BEFORE (1&times;)</span>
+                    <span id="sr-hud-after" class="sr-hud-pill sr-hud-after">AFTER (2&times; SR)</span>
+                    <div id="sr-divider" class="sr-divider" role="slider" tabindex="0" aria-label="Before and after split divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+                      <span class="sr-divider-knob" aria-hidden="true">&harr;</span>
+                    </div>
+                  </div>
+                  <div id="sr-busy-overlay" class="sr-busy-overlay" hidden>COMPUTING SUPER-RES DSP...</div>
+                </div>
+
+                <div class="export-bar">
+                  <div class="export-controls">
+                    <label for="sr-export-fmt" class="sr-only">Super-Res export format</label>
+                    <select id="sr-export-fmt" class="field-select">
+                      <option value="image/png">PNG</option>
+                      <option value="image/jpeg">JPEG</option>
+                      <option value="image/webp">WebP</option>
+                    </select>
+                    <label for="sr-export-quality" class="field-label" style="flex-direction: row; align-items: center;">
+                      Q: <span id="sr-quality-val">92%</span>
+                    </label>
+                    <input type="range" id="sr-export-quality" min="50" max="100" value="92" style="width: 90px;">
+                  </div>
+                  <div class="export-controls">
+                    <button id="sr-to-collage-btn" type="button" class="btn-chamfer btn-sm" disabled>Add to Collage</button>
+                    <button id="sr-to-crop-btn" type="button" class="btn-chamfer btn-sm" disabled>Send to Crop</button>
+                    <button id="sr-copy-btn" type="button" class="btn-chamfer btn-sm" disabled>Copy PNG</button>
+                    <button id="sr-download-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Download Upscaled</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- MODULE 11: VIDSHIFT CONVERTER -->
+          <section id="view-vconvert" class="module-view inspector-plate chamfer-box" aria-labelledby="vc-module-title" hidden>
+            <div class="module-head">
+              <h2 id="vc-module-title" class="panel-label" style="margin: 0;">
+                <span>MODULE 11 <span class="panel-slash">//</span> VIDEO CONVERTER</span>
+              </h2>
+              <div class="module-actions">
+                <span class="telemetry-chip chamfer-box">MODE <strong>OFFLINE &bull; NO UPLOAD</strong></span>
+                <input id="vc-file-input" type="file" accept="video/*,audio/*,.mkv,.mov,.m4v,.ts,.3gp,.ogv" multiple hidden>
+                <button id="vc-upload-btn" type="button" class="btn-chamfer btn-primary btn-sm">Add Videos</button>
+                <button id="vc-reset-btn" type="button" class="btn-chamfer btn-destructive btn-sm">Reset</button>
+              </div>
+            </div>
+
+            <!-- Format Pair Quick-Hub (vidshift.io/convert/) -->
+            <div class="vc-hub chamfer-box">
+              <div class="vc-hub-head">
+                <div class="cat-bar" id="vc-hub-cats" role="group" aria-label="Filter format pairs">
+                  <button type="button" class="cat-pill active" data-vc-cat="all">All Pairs</button>
+                  <button type="button" class="cat-pill" data-vc-cat="video">Video</button>
+                  <button type="button" class="cat-pill" data-vc-cat="audio">Audio</button>
+                  <button type="button" class="cat-pill" data-vc-cat="gif">GIF &amp; Frames</button>
+                  <button type="button" class="cat-pill" data-vc-cat="subtitle">Subtitles</button>
+                </div>
+                <label for="vc-hub-search" class="sr-only">Filter format pairs</label>
+                <input id="vc-hub-search" type="text" class="field-input vc-hub-search" placeholder="Filter pairs (MKV, WAV, GIF, SRT)..." autocomplete="off">
+              </div>
+              <div id="vc-pair-grid" class="vc-pair-grid" role="group" aria-label="Quick format pair presets"></div>
+            </div>
+
+            <!-- Mode Sub-Tabs -->
+            <div class="vc-subtabs" role="tablist" aria-label="Video Converter workspace tabs">
+              <button id="vc-tab-video" type="button" class="btn-chamfer btn-sm vc-subtab active" role="tab" aria-selected="true" data-vc-tab="video">Video &amp; Compress</button>
+              <button id="vc-tab-audio" type="button" class="btn-chamfer btn-sm vc-subtab" role="tab" aria-selected="false" data-vc-tab="audio">Extract Audio (WAV / WebM)</button>
+              <button id="vc-tab-gif" type="button" class="btn-chamfer btn-sm vc-subtab" role="tab" aria-selected="false" data-vc-tab="gif">Video to GIF &amp; Frames</button>
+              <button id="vc-tab-subs" type="button" class="btn-chamfer btn-sm vc-subtab" role="tab" aria-selected="false" data-vc-tab="subs">Subtitle Converter</button>
+            </div>
+
+            <!-- TAB 1: VIDEO CONVERT & COMPRESS -->
+            <div id="vc-pane-video" class="vc-grid">
+              <div class="vc-panel chamfer-box">
+                <div id="vc-dropzone" class="vc-dropzone" tabindex="0" role="button" aria-label="Drop video files or click to select">
+                  <div style="font-family: var(--font-display); font-size: 0.85rem; color: var(--emitter-hi); letter-spacing: 0.08em;">DROP VIDEO FILES HERE</div>
+                  <div style="font-size: 0.75rem; color: var(--ink-muted); margin-top: 4px;">MP4, WebM, MOV, MKV, M4V, OGV &bull; Batch queue supported</div>
+                </div>
+
+                <div>
+                  <label class="field-label" for="vc-format-select">Output Format</label>
+                  <select id="vc-format-select" class="field-select">
+                    <option value="mp4">MP4 (H.264 / AAC — Universal)</option>
+                    <option value="webm-vp9">WebM (VP9 / Opus — Compact Web)</option>
+                    <option value="webm-vp8">WebM (VP8 / Opus — Wide Compat)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label class="field-label" for="vc-quality-select">Compression Preset</label>
+                  <select id="vc-quality-select" class="field-select">
+                    <option value="balanced" selected>Balanced (Sharing — ~4 Mbps)</option>
+                    <option value="high">Light / High Quality (~8 Mbps)</option>
+                    <option value="strong">Strong Compress (~1.5 Mbps)</option>
+                    <option value="fitsize">Fit a Target Size (MB)</option>
+                  </select>
+                </div>
+
+                <div id="vc-fitsize-row" hidden>
+                  <label class="field-label" for="vc-target-mb">Target Size (MB)</label>
+                  <div class="vc-size-presets">
+                    <button type="button" class="btn-chamfer btn-sm vc-mb-preset" data-mb="10">10 MB</button>
+                    <button type="button" class="btn-chamfer btn-sm vc-mb-preset" data-mb="25">25 MB</button>
+                    <button type="button" class="btn-chamfer btn-sm vc-mb-preset" data-mb="50">50 MB</button>
+                    <button type="button" class="btn-chamfer btn-sm vc-mb-preset" data-mb="100">100 MB</button>
+                    <input id="vc-target-mb" type="number" class="field-input" min="1" max="4096" step="1" value="25" style="width: 82px;">
+                  </div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <div>
+                    <label class="field-label" for="vc-res-select">Resolution</label>
+                    <select id="vc-res-select" class="field-select">
+                      <option value="0" selected>Original</option>
+                      <option value="1080">1080p (FHD)</option>
+                      <option value="720">720p (HD)</option>
+                      <option value="480">480p (SD)</option>
+                      <option value="360">360p (Compact)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="vc-fps-select">Frame Rate</label>
+                    <select id="vc-fps-select" class="field-select">
+                      <option value="30" selected>30 fps</option>
+                      <option value="24">24 fps</option>
+                      <option value="60">60 fps</option>
+                      <option value="15">15 fps</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: end;">
+                  <div>
+                    <label class="field-label" for="vc-audio-mode">Audio Track</label>
+                    <select id="vc-audio-mode" class="field-select">
+                      <option value="keep" selected>Keep Audio</option>
+                      <option value="mute">Mute / Strip Audio</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="vc-gain-range">Volume (<span id="vc-gain-val">100%</span>)</label>
+                    <input id="vc-gain-range" type="range" min="0" max="200" step="5" value="100">
+                  </div>
+                </div>
+
+                <div class="vc-estimate-box">
+                  <span>EST. SIZE: <strong id="vc-est-size">&mdash;</strong></span>
+                  <span>BITRATE: <strong id="vc-est-bitrate">&mdash;</strong></span>
+                  <span>OUT DIM: <strong id="vc-est-dims">&mdash;</strong></span>
+                </div>
+
+                <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                  <button id="vc-convert-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Convert Active</button>
+                  <button id="vc-batch-btn" type="button" class="btn-chamfer btn-sm" disabled>Convert All (0)</button>
+                  <button id="vc-cancel-btn" type="button" class="btn-chamfer btn-destructive btn-sm" hidden>Cancel</button>
+                </div>
+
+                <div>
+                  <div class="panel-label" style="margin-bottom: 6px; font-size: 0.72rem;">
+                    <span>BATCH QUEUE <span class="panel-slash">//</span> <span id="vc-queue-count">0 FILES</span></span>
+                  </div>
+                  <ul id="vc-batch-list" class="vc-batch-list">
+                    <li class="vc-batch-item" style="color: var(--ink-muted);">Queue empty. Drop or add one or more videos.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="vc-panel chamfer-box">
+                <div id="vc-meta" class="json-status">No video loaded. Local conversion runs in-browser with zero upload and no watermark.</div>
+                <video id="vc-video" class="vc-preview-video" controls playsinline></video>
+                <div class="progress-track"><div id="vc-progress" class="progress-fill"></div></div>
+                <div id="vc-result-bar" class="vc-handoff-bar" hidden>
+                  <span id="vc-result-meta" style="font-family: var(--font-mono); font-size: 0.76rem; color: var(--emitter-hi);"></span>
+                  <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                    <button id="vc-download-btn" type="button" class="btn-chamfer btn-primary btn-sm">Download Converted</button>
+                    <button id="vc-send-trim-btn" type="button" class="btn-chamfer btn-sm">Trim This Video</button>
+                    <button id="vc-send-crop-btn" type="button" class="btn-chamfer btn-sm">Crop This Video</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 2: EXTRACT AUDIO -->
+            <div id="vc-pane-audio" class="vc-grid" hidden>
+              <div class="vc-panel chamfer-box">
+                <div>
+                  <label class="field-label" for="vc-audio-fmt">Audio Output Format</label>
+                  <select id="vc-audio-fmt" class="field-select">
+                    <option value="wav" selected>WAV (16-bit PCM — Instant Lossless)</option>
+                    <option value="webm">WebM Audio (Opus — Compact)</option>
+                  </select>
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <div>
+                    <label class="field-label" for="vc-wav-rate">Sample Rate</label>
+                    <select id="vc-wav-rate" class="field-select">
+                      <option value="44100" selected>44.1 kHz (CD)</option>
+                      <option value="48000">48 kHz (Video)</option>
+                      <option value="22050">22.05 kHz (Compact)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="vc-wav-ch">Channels</label>
+                    <select id="vc-wav-ch" class="field-select">
+                      <option value="2" selected>Stereo (2 ch)</option>
+                      <option value="1">Mono (1 ch)</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" for="vc-audio-gain">Audio Gain (<span id="vc-audio-gain-val">100%</span>)</label>
+                  <input id="vc-audio-gain" type="range" min="10" max="250" step="5" value="100">
+                </div>
+                <button id="vc-extract-audio-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Extract Audio Track</button>
+              </div>
+              <div class="vc-panel chamfer-box">
+                <div id="vc-audio-status" class="json-status">Load a video in the Video tab (or click Add Videos) to extract its audio track locally.</div>
+                <audio id="vc-audio-player" controls style="width: 100%;" hidden></audio>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                  <button id="vc-download-audio-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Download Audio</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 3: VIDEO TO GIF & FRAME EXTRACTOR -->
+            <div id="vc-pane-gif" class="vc-grid" hidden>
+              <div class="vc-panel chamfer-box">
+                <div class="panel-label" style="margin: 0; font-size: 0.74rem;"><span>ANIMATED GIF89A ENCODER</span></div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <div>
+                    <label class="field-label" for="vc-gif-start">Start (sec)</label>
+                    <input id="vc-gif-start" type="number" class="field-input" min="0" step="0.1" value="0">
+                  </div>
+                  <div>
+                    <label class="field-label" for="vc-gif-dur">Duration (sec, max 15)</label>
+                    <input id="vc-gif-dur" type="number" class="field-input" min="0.5" max="15" step="0.5" value="4">
+                  </div>
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <div>
+                    <label class="field-label" for="vc-gif-width">GIF Width (px)</label>
+                    <select id="vc-gif-width" class="field-select">
+                      <option value="240">240 px (Tiny)</option>
+                      <option value="320">320 px (Chat)</option>
+                      <option value="480" selected>480 px (Standard)</option>
+                      <option value="640">640 px (Sharp)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="vc-gif-fps">GIF FPS</label>
+                    <select id="vc-gif-fps" class="field-select">
+                      <option value="6">6 fps</option>
+                      <option value="10" selected>10 fps</option>
+                      <option value="12">12 fps</option>
+                      <option value="15">15 fps</option>
+                    </select>
+                  </div>
+                </div>
+                <button id="vc-make-gif-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Generate Animated GIF</button>
+                <div class="progress-track"><div id="vc-gif-progress" class="progress-fill"></div></div>
+
+                <div class="panel-label" style="margin: 6px 0 0; font-size: 0.74rem;"><span>VIDEO FRAME EXTRACTOR</span></div>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                  <button id="vc-grab-frame-btn" type="button" class="btn-chamfer btn-sm" disabled>Capture Playhead Frame</button>
+                  <button id="vc-grab-strip-btn" type="button" class="btn-chamfer btn-sm" disabled>Extract 6 Keyframes</button>
+                </div>
+              </div>
+
+              <div class="vc-panel chamfer-box">
+                <div id="vc-gif-status" class="json-status">Load a video to encode an offline looping GIF89a or extract full-resolution PNG frames.</div>
+                <img id="vc-gif-preview" class="vc-gif-preview" alt="Generated GIF preview" hidden>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                  <button id="vc-download-gif-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Download .gif</button>
+                </div>
+                <div id="vc-frames-grid" class="vc-frames-grid"></div>
+              </div>
+            </div>
+
+            <!-- TAB 4: SUBTITLE CONVERTER -->
+            <div id="vc-pane-subs" class="vc-panel chamfer-box" hidden>
+              <div style="display: flex; flex-wrap: wrap; align-items: end; gap: 10px;">
+                <input id="vc-sub-file" type="file" accept=".srt,.vtt,.ass,.ssa,.sbv,.txt" hidden>
+                <button id="vc-sub-upload-btn" type="button" class="btn-chamfer btn-sm">Load Subtitle File</button>
+                <div>
+                  <label class="field-label" for="vc-sub-target">Convert To</label>
+                  <select id="vc-sub-target" class="field-select">
+                    <option value="vtt">WebVTT (.vtt)</option>
+                    <option value="srt">SubRip (.srt)</option>
+                    <option value="txt">Plain Transcript (.txt)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="vc-sub-shift">Timing Shift (ms)</label>
+                  <input id="vc-sub-shift" type="number" class="field-input" step="100" value="0" style="width: 110px;">
+                </div>
+                <label class="check-inline" style="margin-bottom: 6px;">
+                  <input id="vc-sub-strip" type="checkbox">
+                  <span>Strip HTML / style tags</span>
+                </label>
+                <span id="vc-sub-meta" class="telemetry-chip chamfer-box">DETECTED <strong>NONE</strong></span>
+              </div>
+
+              <div class="vc-sub-grid">
+                <div>
+                  <label class="field-label" for="vc-sub-in">Source Subtitles (SRT, VTT, ASS/SSA, YouTube SBV)</label>
+                  <textarea id="vc-sub-in" class="field-textarea vc-sub-textarea" placeholder="Paste SRT, WebVTT, ASS/SSA, or YouTube SBV captions here..."></textarea>
+                </div>
+                <div>
+                  <label class="field-label" for="vc-sub-out">Converted Output</label>
+                  <textarea id="vc-sub-out" class="field-textarea vc-sub-textarea" readonly placeholder="Converted captions appear here instantly..."></textarea>
+                </div>
+              </div>
+
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end;">
+                <button id="vc-sub-sample-btn" type="button" class="btn-chamfer btn-sm">Load Sample</button>
+                <button id="vc-sub-copy-btn" type="button" class="btn-chamfer btn-sm" disabled>Copy Output</button>
+                <button id="vc-sub-download-btn" type="button" class="btn-chamfer btn-primary btn-sm" disabled>Download Subtitles</button>
+              </div>
+            </div>
+          </section>
+
         </main>
       </div>
     </div>
@@ -2851,6 +3798,22 @@
           shortcut: 'Alt+9',
           tags: ['xml', 'editor', 'format', 'beautify', 'validate', 'minify', 'tree', 'xpath', 'json', 'csv', 'yaml', 'escape'],
           description: 'Validate, beautify, minify, inspect XML tree, query paths, escape, and convert to JSON/CSV/YAML.'
+        }),
+        Object.freeze({
+          id: 'superres',
+          name: 'Super-Res 2×',
+          category: 'Imaging',
+          shortcut: 'Alt+0',
+          tags: ['super', 'resolution', 'superres', 'upscale', '2x', '3x', '4x', 'lunapic', 'lanczos', 'sharpen', 'denoise', 'image', 'photo'],
+          description: 'Offline 2×/3×/4× Super Resolution upscaler with Lanczos-3, denoise, halo clamp, and split preview.'
+        }),
+        Object.freeze({
+          id: 'vconvert',
+          name: 'Video Converter',
+          category: 'Video',
+          shortcut: 'Alt+V',
+          tags: ['vidshift', 'video', 'convert', 'compress', 'mp4', 'webm', 'mov', 'mkv', 'gif', 'wav', 'audio', 'extract', 'subtitle', 'srt', 'vtt', 'ass', 'sbv', 'mute', 'resize', 'batch'],
+          description: 'Offline video converter, fit-to-size compressor, WAV/audio extractor, GIF89a maker, and subtitle converter.'
         })
       ]);
 
@@ -3236,6 +4199,729 @@
       window.StudioCore = StudioCore;
 
       /* =====================================================================
+       * 3B. SUPER-RES CORE — PURE DETERMINISTIC LANCZOS-3 + EDGE-SR DSP ENGINE
+       * ===================================================================== */
+      const SR_MAX_DIM = 4096;
+
+      function lanczos3Kernel(x) {
+        const ax = Math.abs(x);
+        if (ax < 1e-8) return 1;
+        if (ax >= 3) return 0;
+        const pix = Math.PI * ax;
+        const pix3 = pix / 3;
+        return (Math.sin(pix) / pix) * (Math.sin(pix3) / pix3);
+      }
+
+      function computeSuperResDims(srcW, srcH, scale, maxDim = SR_MAX_DIM) {
+        const sw = Math.max(1, Math.round(srcW || 1));
+        const sh = Math.max(1, Math.round(srcH || 1));
+        const s = Math.max(1, Math.min(4, Number(scale) || 2));
+        let outW = Math.round(sw * s);
+        let outH = Math.round(sh * s);
+        let capped = false;
+        if (outW > maxDim || outH > maxDim) {
+          const ratio = Math.min(maxDim / outW, maxDim / outH);
+          outW = Math.max(1, Math.round(outW * ratio));
+          outH = Math.max(1, Math.round(outH * ratio));
+          capped = true;
+        }
+        return { outW, outH, effectiveScale: outW / sw, capped };
+      }
+
+      function bilateralDenoise3x3(rgba, w, h, strength) {
+        const amt = Math.max(0, Math.min(1, Number(strength) || 0));
+        if (amt <= 0.001 || w < 3 || h < 3) return new Uint8ClampedArray(rgba);
+        const out = new Uint8ClampedArray(rgba.length);
+        const sigmaR = 14 + amt * 42;
+        const invTwoSigmaR2 = 1 / (2 * sigmaR * sigmaR);
+        const spatial = [0.6, 0.85, 0.6, 0.85, 1.0, 0.85, 0.6, 0.85, 0.6];
+
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const cIdx = (y * w + x) * 4;
+            const cr = rgba[cIdx];
+            const cg = rgba[cIdx + 1];
+            const cb = rgba[cIdx + 2];
+            let sumR = 0;
+            let sumG = 0;
+            let sumB = 0;
+            let sumW = 0;
+            let k = 0;
+            for (let dy = -1; dy <= 1; dy += 1) {
+              const ny = y + dy < 0 ? 0 : (y + dy >= h ? h - 1 : y + dy);
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const nx = x + dx < 0 ? 0 : (x + dx >= w ? w - 1 : x + dx);
+                const nIdx = (ny * w + nx) * 4;
+                const nr = rgba[nIdx];
+                const ng = rgba[nIdx + 1];
+                const nb = rgba[nIdx + 2];
+                const dr = nr - cr;
+                const dg = ng - cg;
+                const db = nb - cb;
+                const dist2 = dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114;
+                const wt = spatial[k] * Math.exp(-dist2 * invTwoSigmaR2);
+                sumR += nr * wt;
+                sumG += ng * wt;
+                sumB += nb * wt;
+                sumW += wt;
+                k += 1;
+              }
+            }
+            const invW = sumW > 0 ? 1 / sumW : 1;
+            const fr = sumR * invW;
+            const fg = sumG * invW;
+            const fb = sumB * invW;
+            out[cIdx] = Math.round(cr + (fr - cr) * amt);
+            out[cIdx + 1] = Math.round(cg + (fg - cg) * amt);
+            out[cIdx + 2] = Math.round(cb + (fb - cb) * amt);
+            out[cIdx + 3] = rgba[cIdx + 3];
+          }
+        }
+        return out;
+      }
+
+      function upscaleNearest(rgba, sw, sh, dw, dh) {
+        const out = new Uint8ClampedArray(dw * dh * 4);
+        const rx = sw / dw;
+        const ry = sh / dh;
+        for (let y = 0; y < dh; y += 1) {
+          const sy = Math.min(sh - 1, Math.floor((y + 0.5) * ry));
+          for (let x = 0; x < dw; x += 1) {
+            const sx = Math.min(sw - 1, Math.floor((x + 0.5) * rx));
+            const sIdx = (sy * sw + sx) * 4;
+            const dIdx = (y * dw + x) * 4;
+            out[dIdx] = rgba[sIdx];
+            out[dIdx + 1] = rgba[sIdx + 1];
+            out[dIdx + 2] = rgba[sIdx + 2];
+            out[dIdx + 3] = rgba[sIdx + 3];
+          }
+        }
+        return out;
+      }
+
+      function upscaleLanczos3(rgba, sw, sh, dw, dh) {
+        const a = 3;
+        // Horizontal pass -> Float32Array (dw x sh x 4)
+        const tmp = new Float32Array(dw * sh * 4);
+        const xRatio = sw / dw;
+        const xScale = xRatio > 1 ? xRatio : 1;
+        const xSupport = a * xScale;
+        const xMaxTaps = Math.ceil(xSupport * 2) + 2;
+        const xIdxBuf = new Int32Array(dw * xMaxTaps);
+        const xWtBuf = new Float32Array(dw * xMaxTaps);
+        const xTapCount = new Int32Array(dw);
+
+        for (let dx = 0; dx < dw; dx += 1) {
+          const center = (dx + 0.5) * xRatio - 0.5;
+          const left = Math.max(0, Math.floor(center - xSupport));
+          const right = Math.min(sw - 1, Math.ceil(center + xSupport));
+          let sum = 0;
+          let count = 0;
+          const base = dx * xMaxTaps;
+          for (let sx = left; sx <= right; sx += 1) {
+            const w = lanczos3Kernel((sx - center) / xScale);
+            if (Math.abs(w) > 1e-7) {
+              xIdxBuf[base + count] = sx;
+              xWtBuf[base + count] = w;
+              sum += w;
+              count += 1;
+            }
+          }
+          if (count === 0) {
+            xIdxBuf[base] = Math.max(0, Math.min(sw - 1, Math.round(center)));
+            xWtBuf[base] = 1;
+            count = 1;
+          } else if (sum !== 0) {
+            const inv = 1 / sum;
+            for (let t = 0; t < count; t += 1) xWtBuf[base + t] *= inv;
+          }
+          xTapCount[dx] = count;
+        }
+
+        for (let y = 0; y < sh; y += 1) {
+          const rowIn = y * sw;
+          const rowOut = y * dw;
+          for (let dx = 0; dx < dw; dx += 1) {
+            const base = dx * xMaxTaps;
+            const cnt = xTapCount[dx];
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            let al = 0;
+            for (let t = 0; t < cnt; t += 1) {
+              const sIdx = (rowIn + xIdxBuf[base + t]) * 4;
+              const wt = xWtBuf[base + t];
+              r += rgba[sIdx] * wt;
+              g += rgba[sIdx + 1] * wt;
+              b += rgba[sIdx + 2] * wt;
+              al += rgba[sIdx + 3] * wt;
+            }
+            const oIdx = (rowOut + dx) * 4;
+            tmp[oIdx] = r;
+            tmp[oIdx + 1] = g;
+            tmp[oIdx + 2] = b;
+            tmp[oIdx + 3] = al;
+          }
+        }
+
+        // Vertical pass -> Uint8ClampedArray (dw x dh x 4)
+        const out = new Uint8ClampedArray(dw * dh * 4);
+        const yRatio = sh / dh;
+        const yScale = yRatio > 1 ? yRatio : 1;
+        const ySupport = a * yScale;
+        const yMaxTaps = Math.ceil(ySupport * 2) + 2;
+        const yIdxBuf = new Int32Array(dh * yMaxTaps);
+        const yWtBuf = new Float32Array(dh * yMaxTaps);
+        const yTapCount = new Int32Array(dh);
+
+        for (let dy = 0; dy < dh; dy += 1) {
+          const center = (dy + 0.5) * yRatio - 0.5;
+          const top = Math.max(0, Math.floor(center - ySupport));
+          const bot = Math.min(sh - 1, Math.ceil(center + ySupport));
+          let sum = 0;
+          let count = 0;
+          const base = dy * yMaxTaps;
+          for (let sy = top; sy <= bot; sy += 1) {
+            const w = lanczos3Kernel((sy - center) / yScale);
+            if (Math.abs(w) > 1e-7) {
+              yIdxBuf[base + count] = sy;
+              yWtBuf[base + count] = w;
+              sum += w;
+              count += 1;
+            }
+          }
+          if (count === 0) {
+            yIdxBuf[base] = Math.max(0, Math.min(sh - 1, Math.round(center)));
+            yWtBuf[base] = 1;
+            count = 1;
+          } else if (sum !== 0) {
+            const inv = 1 / sum;
+            for (let t = 0; t < count; t += 1) yWtBuf[base + t] *= inv;
+          }
+          yTapCount[dy] = count;
+        }
+
+        for (let dy = 0; dy < dh; dy += 1) {
+          const base = dy * yMaxTaps;
+          const cnt = yTapCount[dy];
+          const rowOut = dy * dw;
+          for (let dx = 0; dx < dw; dx += 1) {
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            let al = 0;
+            for (let t = 0; t < cnt; t += 1) {
+              const sIdx = (yIdxBuf[base + t] * dw + dx) * 4;
+              const wt = yWtBuf[base + t];
+              r += tmp[sIdx] * wt;
+              g += tmp[sIdx + 1] * wt;
+              b += tmp[sIdx + 2] * wt;
+              al += tmp[sIdx + 3] * wt;
+            }
+            const oIdx = (rowOut + dx) * 4;
+            out[oIdx] = r < 0 ? 0 : (r > 255 ? 255 : Math.round(r));
+            out[oIdx + 1] = g < 0 ? 0 : (g > 255 ? 255 : Math.round(g));
+            out[oIdx + 2] = b < 0 ? 0 : (b > 255 ? 255 : Math.round(b));
+            out[oIdx + 3] = al < 0 ? 0 : (al > 255 ? 255 : Math.round(al));
+          }
+        }
+        return out;
+      }
+
+      function applySuperResDSP(rgba, w, h, opts = {}) {
+        const mode = opts.mode || 'edge-sr';
+        const detailPct = Math.max(0, Math.min(100, Number(opts.detail ?? 55)));
+        const haloClamp = opts.haloClamp !== false;
+        if (mode === 'pixel' || detailPct <= 0 || w < 3 || h < 3) {
+          return new Uint8ClampedArray(rgba);
+        }
+
+        const total = w * h;
+        const luma = new Float32Array(total);
+        for (let i = 0; i < total; i += 1) {
+          const p = i * 4;
+          luma[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+        }
+
+        const out = new Uint8ClampedArray(rgba.length);
+        const strength = (detailPct / 100) * (mode === 'anime' ? 1.55 : (mode === 'photo' ? 1.05 : 1.3));
+        const edgeThreshold = mode === 'anime' ? 14 : (mode === 'photo' ? 7 : 10);
+
+        for (let y = 0; y < h; y += 1) {
+          const ym1 = y > 0 ? y - 1 : 0;
+          const yp1 = y < h - 1 ? y + 1 : h - 1;
+          for (let x = 0; x < w; x += 1) {
+            const xm1 = x > 0 ? x - 1 : 0;
+            const xp1 = x < w - 1 ? x + 1 : w - 1;
+            const idx = y * w + x;
+            const p = idx * 4;
+
+            const lTL = luma[ym1 * w + xm1];
+            const lT  = luma[ym1 * w + x];
+            const lTR = luma[ym1 * w + xp1];
+            const lL  = luma[y * w + xm1];
+            const lC  = luma[idx];
+            const lR  = luma[y * w + xp1];
+            const lBL = luma[yp1 * w + xm1];
+            const lB  = luma[yp1 * w + x];
+            const lBR = luma[yp1 * w + xp1];
+
+            // Gaussian 3x3 blur on luma for unsharp residual
+            const blur = (lTL + lTR + lBL + lBR + 2 * (lT + lB + lL + lR) + 4 * lC) / 16;
+            const detail = lC - blur;
+
+            // Sobel gradient magnitude for edge-directed weighting
+            const gx = -lTL + lTR - 2 * lL + 2 * lR - lBL + lBR;
+            const gy = -lTL - 2 * lT - lTR + lBL + 2 * lB + lBR;
+            const grad = Math.sqrt(gx * gx + gy * gy) * 0.25;
+
+            let weight = 1;
+            if (mode === 'anime') {
+              weight = grad > edgeThreshold ? 1.25 : 0.25;
+            } else if (mode === 'edge-sr') {
+              const t = Math.min(1, Math.max(0, (grad - edgeThreshold * 0.5) / 36));
+              weight = 0.45 + 0.85 * t;
+            } else if (mode === 'photo') {
+              const t = Math.min(1, Math.max(0, (grad - edgeThreshold * 0.4) / 48));
+              weight = 0.6 + 0.55 * t;
+            }
+
+            let delta = detail * strength * weight;
+
+            if (haloClamp) {
+              const minL = Math.min(lTL, lT, lTR, lL, lC, lR, lBL, lB, lBR);
+              const maxL = Math.max(lTL, lT, lTR, lL, lC, lR, lBL, lB, lBR);
+              const targetL = lC + delta;
+              if (targetL < minL) delta = minL - lC;
+              else if (targetL > maxL) delta = maxL - lC;
+            }
+
+            const nr = rgba[p] + delta;
+            const ng = rgba[p + 1] + delta;
+            const nb = rgba[p + 2] + delta;
+            out[p] = nr < 0 ? 0 : (nr > 255 ? 255 : Math.round(nr));
+            out[p + 1] = ng < 0 ? 0 : (ng > 255 ? 255 : Math.round(ng));
+            out[p + 2] = nb < 0 ? 0 : (nb > 255 ? 255 : Math.round(nb));
+            out[p + 3] = rgba[p + 3];
+          }
+        }
+        return out;
+      }
+
+      const SuperResCore = Object.freeze({
+        SR_MAX_DIM,
+        lanczos3Kernel,
+        computeSuperResDims,
+        bilateralDenoise3x3,
+        upscaleNearest,
+        upscaleLanczos3,
+        applySuperResDSP
+      });
+      window.SuperResCore = SuperResCore;
+
+      /* =====================================================================
+       * 3E. VIDSHIFT CORE — PURE VIDEO/AUDIO/GIF89A/SUBTITLE CONVERSION ENGINE
+       * ===================================================================== */
+      const VIDSHIFT_FORMAT_PAIRS = Object.freeze([
+        Object.freeze({ id: 'mov-mp4', label: 'MOV→MP4', cat: 'video', tab: 'video', preset: { format: 'mp4', quality: 'balanced' }, tags: 'mov mp4 quicktime iphone mac' }),
+        Object.freeze({ id: 'mkv-mp4', label: 'MKV→MP4', cat: 'video', tab: 'video', preset: { format: 'mp4', quality: 'balanced' }, tags: 'mkv mp4 matroska' }),
+        Object.freeze({ id: 'webm-mp4', label: 'WEBM→MP4', cat: 'video', tab: 'video', preset: { format: 'mp4', quality: 'balanced' }, tags: 'webm mp4' }),
+        Object.freeze({ id: 'mp4-webm', label: 'MP4→WEBM', cat: 'video', tab: 'video', preset: { format: 'webm-vp9', quality: 'balanced' }, tags: 'mp4 webm vp9 opus' }),
+        Object.freeze({ id: 'compress-25', label: 'FIT 25MB', cat: 'video', tab: 'video', preset: { format: 'mp4', quality: 'fitsize', targetMB: 25 }, tags: 'compress shrink size 25mb email discord' }),
+        Object.freeze({ id: 'mute-vid', label: 'MUTE VIDEO', cat: 'video', tab: 'video', preset: { audioMode: 'mute' }, tags: 'mute strip audio silent' }),
+        Object.freeze({ id: 'vid-wav', label: 'VIDEO→WAV', cat: 'audio', tab: 'audio', preset: { audioFmt: 'wav' }, tags: 'mp4 wav audio extract pcm' }),
+        Object.freeze({ id: 'vid-opus', label: 'VIDEO→OPUS', cat: 'audio', tab: 'audio', preset: { audioFmt: 'webm' }, tags: 'mp4 opus webm audio extract' }),
+        Object.freeze({ id: 'vid-gif', label: 'VIDEO→GIF', cat: 'gif', tab: 'gif', preset: { gifFps: 10, gifWidth: 480 }, tags: 'mp4 gif animated loop' }),
+        Object.freeze({ id: 'vid-frames', label: 'FRAMES→PNG', cat: 'gif', tab: 'gif', preset: {}, tags: 'frame extractor png screenshot keyframe' }),
+        Object.freeze({ id: 'srt-vtt', label: 'SRT→VTT', cat: 'subtitle', tab: 'subs', preset: { subTarget: 'vtt' }, tags: 'srt vtt webvtt subtitle caption' }),
+        Object.freeze({ id: 'vtt-srt', label: 'VTT→SRT', cat: 'subtitle', tab: 'subs', preset: { subTarget: 'srt' }, tags: 'vtt srt subrip subtitle caption' }),
+        Object.freeze({ id: 'ass-srt', label: 'ASS→SRT', cat: 'subtitle', tab: 'subs', preset: { subTarget: 'srt', strip: true }, tags: 'ass ssa srt subtitle anime' }),
+        Object.freeze({ id: 'sbv-srt', label: 'SBV→SRT', cat: 'subtitle', tab: 'subs', preset: { subTarget: 'srt' }, tags: 'sbv youtube srt subtitle' }),
+        Object.freeze({ id: 'srt-txt', label: 'SRT→TXT', cat: 'subtitle', tab: 'subs', preset: { subTarget: 'txt', strip: true }, tags: 'srt txt transcript plain text' })
+      ]);
+
+      function filterFormatPairs(query, category) {
+        const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+        const cat = typeof category === 'string' ? category : 'all';
+        return VIDSHIFT_FORMAT_PAIRS.filter((p) => {
+          if (cat !== 'all' && p.cat !== cat) return false;
+          if (!q) return true;
+          return `${p.label} ${p.tags}`.toLowerCase().includes(q);
+        });
+      }
+
+      function computeScaledVideoDims(srcW, srcH, targetHeight) {
+        const w0 = Math.max(16, Math.round(Number(srcW) || 640));
+        const h0 = Math.max(16, Math.round(Number(srcH) || 360));
+        const th = Number(targetHeight) || 0;
+        let w = w0;
+        let h = h0;
+        if (th > 0 && h0 > th) {
+          h = th;
+          w = Math.round((w0 * th) / h0);
+        }
+        w = Math.max(16, w - (w % 2));
+        h = Math.max(16, h - (h % 2));
+        return { width: w, height: h };
+      }
+
+      function computeTargetBitrate(durationSec, targetMB, audioKbps) {
+        const dur = Math.max(0.5, Number(durationSec) || 1);
+        const mb = Math.max(0.5, Number(targetMB) || 25);
+        const aBps = Math.max(0, (Number(audioKbps) || 0) * 1000);
+        // Reserve 5% container overhead
+        const totalBits = mb * 1024 * 1024 * 8 * 0.95;
+        const rawVideoBps = Math.floor(totalBits / dur - aBps);
+        return Math.max(150000, Math.min(25000000, rawVideoBps));
+      }
+
+      function estimateOutputSizeBytes(durationSec, videoBps, audioBps) {
+        const dur = Math.max(0, Number(durationSec) || 0);
+        const totalBps = Math.max(0, (Number(videoBps) || 0) + (Number(audioBps) || 0));
+        return Math.round((dur * totalBps) / 8 * 1.04);
+      }
+
+      function formatBytesHuman(bytes) {
+        const b = Math.max(0, Number(bytes) || 0);
+        if (b < 1024) return `${b} B`;
+        if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+        return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+      }
+
+      function pickConverterMime(format, checkFn) {
+        const tester = typeof checkFn === 'function'
+          ? checkFn
+          : (m) => (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m));
+        const groups = {
+          mp4: ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4'],
+          'webm-vp9': ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm'],
+          'webm-vp8': ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8', 'video/webm'],
+          'audio-webm': ['audio/webm;codecs=opus', 'audio/webm']
+        };
+        const primary = groups[format] || groups['webm-vp9'];
+        for (const m of primary) {
+          if (tester(m)) {
+            const ext = m.startsWith('video/mp4') ? 'mp4' : 'webm';
+            return { mime: m, ext, fallbackUsed: false };
+          }
+        }
+        if (format === 'mp4') {
+          for (const m of groups['webm-vp9'].concat(groups['webm-vp8'])) {
+            if (tester(m)) return { mime: m, ext: 'webm', fallbackUsed: true };
+          }
+        }
+        return null;
+      }
+
+      function encodeWavPCM16(channels, sampleRate) {
+        const numCh = Math.max(1, Array.isArray(channels) ? channels.length : 1);
+        const sr = Math.max(8000, Math.round(Number(sampleRate) || 44100));
+        const numFrames = channels[0] ? channels[0].length : 0;
+        const dataBytes = numFrames * numCh * 2;
+        const buf = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buf);
+        const writeStr = (off, s) => {
+          for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+        };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM
+        view.setUint16(22, numCh, true);
+        view.setUint32(24, sr, true);
+        view.setUint32(28, sr * numCh * 2, true);
+        view.setUint16(32, numCh * 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataBytes, true);
+        let offset = 44;
+        for (let i = 0; i < numFrames; i++) {
+          for (let c = 0; c < numCh; c++) {
+            const sample = Math.max(-1, Math.min(1, channels[c][i] || 0));
+            view.setInt16(offset, sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767), true);
+            offset += 2;
+          }
+        }
+        return new Uint8Array(buf);
+      }
+
+      // Uniform 6x6x6 RGB cube (216) + 40 gray ramp = 256-entry deterministic GIF89a palette
+      function buildGif256Palette() {
+        const pal = new Uint8Array(256 * 3);
+        let idx = 0;
+        for (let r = 0; r < 6; r++) {
+          for (let g = 0; g < 6; g++) {
+            for (let b = 0; b < 6; b++) {
+              pal[idx++] = Math.round((r * 255) / 5);
+              pal[idx++] = Math.round((g * 255) / 5);
+              pal[idx++] = Math.round((b * 255) / 5);
+            }
+          }
+        }
+        for (let i = 0; i < 40; i++) {
+          const v = Math.round(((i + 1) * 255) / 41);
+          pal[idx++] = v;
+          pal[idx++] = v;
+          pal[idx++] = v;
+        }
+        return pal;
+      }
+
+      function quantizeRgbaToGifIndices(rgba, width, height) {
+        const n = width * height;
+        const out = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+          const r = rgba[i * 4];
+          const g = rgba[i * 4 + 1];
+          const b = rgba[i * 4 + 2];
+          // Use grayscale ramp when near-neutral for smoother dark/chrome gradients
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          if (maxC - minC <= 10 && maxC > 8 && maxC < 248) {
+            const lum = (r + g + b) / 3;
+            const gi = Math.max(0, Math.min(39, Math.round((lum * 41) / 255) - 1));
+            out[i] = 216 + gi;
+          } else {
+            const ri = Math.round((r * 5) / 255);
+            const gi = Math.round((g * 5) / 255);
+            const bi = Math.round((b * 5) / 255);
+            out[i] = ri * 36 + gi * 6 + bi;
+          }
+        }
+        return out;
+      }
+
+      function gifLzwCompress(indices, minCodeSize) {
+        const clearCode = 1 << minCodeSize;
+        const eoiCode = clearCode + 1;
+        let codeSize = minCodeSize + 1;
+        let nextCode = eoiCode + 1;
+        let dict = new Map();
+        const bytes = [];
+        let bitBuf = 0;
+        let bitCount = 0;
+        const emit = (code) => {
+          bitBuf |= (code << bitCount);
+          bitCount += codeSize;
+          while (bitCount >= 8) {
+            bytes.push(bitBuf & 0xff);
+            bitBuf >>= 8;
+            bitCount -= 8;
+          }
+        };
+        emit(clearCode);
+        if (indices.length > 0) {
+          let prefix = indices[0];
+          for (let i = 1; i < indices.length; i++) {
+            const k = indices[i];
+            const key = (prefix << 8) | k;
+            const found = dict.get(key);
+            if (found !== undefined) {
+              prefix = found;
+            } else {
+              emit(prefix);
+              if (nextCode < 4096) {
+                dict.set(key, nextCode++);
+                if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++;
+              } else {
+                emit(clearCode);
+                dict = new Map();
+                codeSize = minCodeSize + 1;
+                nextCode = eoiCode + 1;
+              }
+              prefix = k;
+            }
+          }
+          emit(prefix);
+        }
+        emit(eoiCode);
+        if (bitCount > 0) bytes.push(bitBuf & 0xff);
+        return bytes;
+      }
+
+      function encodeGif89a(frames, width, height, delayCs) {
+        const w = Math.max(1, Math.round(width));
+        const h = Math.max(1, Math.round(height));
+        const delay = Math.max(2, Math.round(Number(delayCs) || 10));
+        const pal = buildGif256Palette();
+        const out = [];
+        const pushBytes = (arr) => { for (let i = 0; i < arr.length; i++) out.push(arr[i]); };
+        const pushU16 = (v) => { out.push(v & 0xff, (v >> 8) & 0xff); };
+        // Header GIF89a
+        pushBytes([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+        // Logical Screen Descriptor
+        pushU16(w);
+        pushU16(h);
+        out.push(0xf7, 0x00, 0x00); // GCT flag=1, 8-bit color res, 256 entries
+        pushBytes(pal);
+        // NETSCAPE2.0 infinite loop extension
+        pushBytes([0x21, 0xff, 0x0b, 0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30, 0x03, 0x01, 0x00, 0x00, 0x00]);
+        for (let f = 0; f < frames.length; f++) {
+          // Graphic Control Extension
+          out.push(0x21, 0xf9, 0x04, 0x00);
+          pushU16(delay);
+          out.push(0x00, 0x00);
+          // Image Descriptor
+          out.push(0x2c);
+          pushU16(0); pushU16(0); pushU16(w); pushU16(h);
+          out.push(0x00);
+          // LZW Image Data
+          const minCodeSize = 8;
+          out.push(minCodeSize);
+          const idxBuf = quantizeRgbaToGifIndices(frames[f], w, h);
+          const compressed = gifLzwCompress(idxBuf, minCodeSize);
+          for (let p = 0; p < compressed.length; p += 255) {
+            const chunkLen = Math.min(255, compressed.length - p);
+            out.push(chunkLen);
+            for (let j = 0; j < chunkLen; j++) out.push(compressed[p + j]);
+          }
+          out.push(0x00);
+        }
+        out.push(0x3b); // Trailer
+        return new Uint8Array(out);
+      }
+
+      // Subtitle parser / converter (SRT, VTT, ASS/SSA, YouTube SBV -> SRT, VTT, TXT)
+      function parseSubtitleTime(raw) {
+        const s = String(raw || '').trim();
+        // H:MM:SS.cc (ASS) or HH:MM:SS,mmm or MM:SS.mmm
+        const m = s.match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/);
+        if (!m) return null;
+        const hrs = m[1] ? Number(m[1]) : 0;
+        const mins = Number(m[2]);
+        const secs = Number(m[3]);
+        let ms = 0;
+        if (m[4]) {
+          ms = m[4].length === 1 ? Number(m[4]) * 100 : m[4].length === 2 ? Number(m[4]) * 10 : Number(m[4]);
+        }
+        return ((hrs * 3600 + mins * 60 + secs) * 1000) + ms;
+      }
+
+      function formatSrtTime(ms) {
+        const clamped = Math.max(0, Math.round(Number(ms) || 0));
+        const hrs = Math.floor(clamped / 3600000);
+        const mins = Math.floor((clamped % 3600000) / 60000);
+        const secs = Math.floor((clamped % 60000) / 1000);
+        const rem = clamped % 1000;
+        return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(rem).padStart(3, '0')}`;
+      }
+
+      function formatVttTime(ms) {
+        return formatSrtTime(ms).replace(',', '.');
+      }
+
+      function detectSubtitleFormat(text) {
+        const s = String(text || '').replace(/^\uFEFF/, '').trim();
+        if (!s) return 'none';
+        if (/^WEBVTT\b/i.test(s)) return 'vtt';
+        if (/^\[Script Info\]/im.test(s) || /^Dialogue:/im.test(s)) return 'ass';
+        if (/^\d+:\d{2}:\d{2}\.\d{3},\d+:\d{2}:\d{2}\.\d{3}/m.test(s)) return 'sbv';
+        if (/-->/m.test(s)) return 'srt';
+        return 'txt';
+      }
+
+      function parseSubtitles(text, forcedFormat) {
+        const clean = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        const fmt = forcedFormat || detectSubtitleFormat(clean);
+        const cues = [];
+        if (fmt === 'ass') {
+          for (const line of clean.split('\n')) {
+            if (!/^Dialogue:/i.test(line)) continue;
+            const body = line.replace(/^Dialogue:\s*/i, '');
+            const parts = body.split(',');
+            if (parts.length < 10) continue;
+            const startMs = parseSubtitleTime(parts[1]);
+            const endMs = parseSubtitleTime(parts[2]);
+            const rawText = parts.slice(9).join(',')
+              .replace(/\\N/g, '\n')
+              .replace(/\\n/g, '\n')
+              .replace(/\\h/g, ' ')
+              .replace(/\{[^}]*\}/g, '')
+              .trim();
+            if (startMs !== null && endMs !== null && rawText) {
+              cues.push({ startMs, endMs, text: rawText });
+            }
+          }
+          return { format: 'ass', cues };
+        }
+        if (fmt === 'sbv') {
+          const blocks = clean.split(/\n{2,}/);
+          for (const b of blocks) {
+            const lines = b.trim().split('\n');
+            if (lines.length < 2) continue;
+            const tm = lines[0].match(/^(\d+:\d{2}:\d{2}\.\d{1,3})\s*,\s*(\d+:\d{2}:\d{2}\.\d{1,3})/);
+            if (!tm) continue;
+            const startMs = parseSubtitleTime(tm[1]);
+            const endMs = parseSubtitleTime(tm[2]);
+            const body = lines.slice(1).join('\n').trim();
+            if (startMs !== null && endMs !== null && body) cues.push({ startMs, endMs, text: body });
+          }
+          return { format: 'sbv', cues };
+        }
+        // SRT or WebVTT
+        const blocks = clean.split(/\n{2,}/);
+        for (const b of blocks) {
+          const lines = b.trim().split('\n').filter((l) => l.trim() !== '');
+          if (lines.length === 0) continue;
+          if (/^WEBVTT\b/i.test(lines[0]) || /^NOTE\b/i.test(lines[0])) continue;
+          const timeIdx = lines.findIndex((l) => l.includes('-->'));
+          if (timeIdx === -1) continue;
+          const tm = lines[timeIdx].match(/(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})/);
+          if (!tm) continue;
+          const startMs = parseSubtitleTime(tm[1]);
+          const endMs = parseSubtitleTime(tm[2]);
+          const body = lines.slice(timeIdx + 1).join('\n').trim();
+          if (startMs !== null && endMs !== null && body) {
+            cues.push({ startMs, endMs, text: body });
+          }
+        }
+        return { format: fmt, cues };
+      }
+
+      function convertSubtitles(text, targetFormat, opts = {}) {
+        const { format, cues } = parseSubtitles(text);
+        const shift = Math.round(Number(opts.shiftMs) || 0);
+        const strip = Boolean(opts.stripFormatting);
+        const cleanCue = (s) => (strip ? s.replace(/<[^>]+>/g, '').replace(/\{[^}]*\}/g, '') : s);
+        const shifted = cues.map((c) => ({
+          startMs: Math.max(0, c.startMs + shift),
+          endMs: Math.max(0, c.endMs + shift),
+          text: cleanCue(c.text)
+        }));
+        if (targetFormat === 'txt') {
+          return { detectedFormat: format, count: shifted.length, output: shifted.map((c) => c.text).join('\n\n') };
+        }
+        if (targetFormat === 'vtt') {
+          const body = shifted.map((c) => `${formatVttTime(c.startMs)} --> ${formatVttTime(c.endMs)}\n${c.text}`).join('\n\n');
+          return { detectedFormat: format, count: shifted.length, output: shifted.length ? `WEBVTT\n\n${body}\n` : '' };
+        }
+        // Default SRT
+        const body = shifted.map((c, i) => `${i + 1}\n${formatSrtTime(c.startMs)} --> ${formatSrtTime(c.endMs)}\n${c.text}`).join('\n\n');
+        return { detectedFormat: format, count: shifted.length, output: body ? `${body}\n` : '' };
+      }
+
+      const VidShiftCore = Object.freeze({
+        FORMAT_PAIRS: VIDSHIFT_FORMAT_PAIRS,
+        filterFormatPairs,
+        computeScaledVideoDims,
+        computeTargetBitrate,
+        estimateOutputSizeBytes,
+        formatBytesHuman,
+        pickConverterMime,
+        encodeWavPCM16,
+        encodeGif89a,
+        parseSubtitleTime,
+        formatSrtTime,
+        formatVttTime,
+        detectSubtitleFormat,
+        parseSubtitles,
+        convertSubtitles
+      });
+      window.VidShiftCore = VidShiftCore;
+
+      /* =====================================================================
        * 4. DOM BOOTSTRAP GUARD (FOR NON-DOM NODE UNIT TESTS)
        * ===================================================================== */
       if (typeof document === 'undefined' || !document.getElementById('tool-registry-list')) {
@@ -3248,7 +4934,8 @@
         exclude: 'cse_excludeSites',
         include: 'cse_includeSites',
         searchTab: 'cse_activeTab',
-        searchType: 'cse_searchType'
+        searchType: 'cse_searchType',
+        railCollapsed: '4ndr0suite_rail_collapsed'
       };
 
       const toastEl = document.getElementById('toast');
@@ -3343,7 +5030,8 @@
           vmerge: document.getElementById('view-vmerge'),
           vcrop: document.getElementById('view-vcrop'),
           md: document.getElementById('view-md'),
-          xml: document.getElementById('view-xml')
+          xml: document.getElementById('view-xml'),
+          superres: document.getElementById('view-superres')
         }
       };
 
@@ -3396,6 +5084,8 @@
         if (resolved === 'studio') {
           renderCollageCanvas();
           renderCropCanvas();
+        } else if (resolved === 'superres') {
+          applySrStageSizing();
         }
       }
 
@@ -3483,14 +5173,41 @@
           e.preventDefault();
           shellEls.filterInput.focus();
           shellEls.filterInput.select();
-        } else if (e.altKey && /^[1-9]$/.test(e.key)) {
-          const target = TOOL_REGISTRY[Number(e.key) - 1];
+        } else if (e.altKey && /^[0-9]$/.test(e.key)) {
+          const idx = e.key === '0' ? 9 : Number(e.key) - 1;
+          const target = TOOL_REGISTRY[idx];
           if (target) {
             e.preventDefault();
             activateTool(target.id, true);
           }
+        } else if (e.altKey && e.key.toLowerCase() === 'v') {
+          e.preventDefault();
+          activateTool('vconvert', true);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+          e.preventDefault();
+          setRailCollapsed(!railCollapsed);
         }
       });
+
+      const workstationEl = document.getElementById('suite-workstation');
+      const railExpandBtn = document.getElementById('rail-expand-btn');
+      const railInlineCollapseBtn = document.getElementById('rail-inline-collapse-btn');
+      let railCollapsed = storage.getItem(STORAGE_KEYS.railCollapsed) === '1';
+
+      function setRailCollapsed(collapsed) {
+        railCollapsed = Boolean(collapsed);
+        if (workstationEl) workstationEl.classList.toggle('rail-collapsed', railCollapsed);
+        if (railExpandBtn) {
+          railExpandBtn.setAttribute('aria-expanded', railCollapsed ? 'false' : 'true');
+        }
+        if (railInlineCollapseBtn) {
+          railInlineCollapseBtn.setAttribute('aria-expanded', railCollapsed ? 'false' : 'true');
+        }
+        storage.setItem(STORAGE_KEYS.railCollapsed, railCollapsed ? '1' : '0');
+      }
+      if (railExpandBtn) railExpandBtn.addEventListener('click', () => setRailCollapsed(false));
+      if (railInlineCollapseBtn) railInlineCollapseBtn.addEventListener('click', () => setRailCollapsed(true));
+      setRailCollapsed(railCollapsed);
 
       /* =====================================================================
        * 6. MODULE 1 WIRING — CUSTOM SEARCH ENGINE
@@ -4025,6 +5742,7 @@
         collageClearBtn: document.getElementById('collage-clear-btn'),
         tileInspector: document.getElementById('tile-inspector'),
         tileSendCropBtn: document.getElementById('tile-send-crop-btn'),
+        tileSendSrBtn: document.getElementById('tile-send-sr-btn'),
         tileFitSelect: document.getElementById('tile-fit-select'),
         tileRotSelect: document.getElementById('tile-rot-select'),
         tileZoomRange: document.getElementById('tile-zoom-range'),
@@ -4050,6 +5768,7 @@
         collageExportFmt: document.getElementById('collage-export-fmt'),
         collageExportQuality: document.getElementById('collage-export-quality'),
         collageQualityVal: document.getElementById('collage-quality-val'),
+        collageSendSrBtn: document.getElementById('collage-send-sr-btn'),
         collageCopyBtn: document.getElementById('collage-copy-btn'),
         collageDownloadBtn: document.getElementById('collage-download-btn'),
         cropDropzone: document.getElementById('crop-dropzone'),
@@ -4069,6 +5788,7 @@
         cropExportFmt: document.getElementById('crop-export-fmt'),
         cropExportQuality: document.getElementById('crop-export-quality'),
         cropQualityVal: document.getElementById('crop-quality-val'),
+        cropToSrBtn: document.getElementById('crop-to-sr-btn'),
         cropToCollageBtn: document.getElementById('crop-to-collage-btn'),
         cropDownloadBtn: document.getElementById('crop-download-btn')
       };
@@ -4148,6 +5868,7 @@
         studioEls.collageClearBtn.disabled = !hasItems;
         studioEls.collageDownloadBtn.disabled = !hasItems;
         studioEls.collageCopyBtn.disabled = !hasItems;
+        studioEls.collageSendSrBtn.disabled = !hasItems;
 
         if (!hasItems) { studioState.selectedTileIdx = -1; syncTileInspector(); return; }
         if (studioState.selectedTileIdx < 0 || studioState.selectedTileIdx >= studioState.items.length) {
@@ -4434,7 +6155,7 @@
           studioEls.cropResetBtn, studioEls.cropXInput, studioEls.cropYInput,
           studioEls.cropWInput, studioEls.cropHInput, studioEls.cropRotCcw,
           studioEls.cropRotCw, studioEls.cropFlipH, studioEls.cropFlipV,
-          studioEls.cropToCollageBtn, studioEls.cropDownloadBtn
+          studioEls.cropToSrBtn, studioEls.cropToCollageBtn, studioEls.cropDownloadBtn
         ].forEach((el) => { el.disabled = !enabled; });
       }
 
@@ -5428,9 +7149,7 @@
         vtrimEls.spanLabel.textContent = `Clip: ${formatTimecode(clamped.duration)}`;
       }
 
-      vtrimEls.uploadBtn.addEventListener('click', () => vtrimEls.fileInput.click());
-      vtrimEls.fileInput.addEventListener('change', async () => {
-        const file = vtrimEls.fileInput.files && vtrimEls.fileInput.files[0];
+      async function loadFileIntoVtrim(file) {
         if (!file) return;
         if (vtrimState.url) URL.revokeObjectURL(vtrimState.url);
         vtrimState.url = URL.createObjectURL(file);
@@ -5448,6 +7167,11 @@
         } catch (_err) {
           showToast('Could not decode video metadata.', 'error');
         }
+      }
+      vtrimEls.uploadBtn.addEventListener('click', () => vtrimEls.fileInput.click());
+      vtrimEls.fileInput.addEventListener('change', async () => {
+        const file = vtrimEls.fileInput.files && vtrimEls.fileInput.files[0];
+        if (file) await loadFileIntoVtrim(file);
         vtrimEls.fileInput.value = '';
       });
 
@@ -5644,12 +7368,15 @@
         });
       }
 
-      vmergeEls.addBtn.addEventListener('click', () => vmergeEls.fileInput.click());
-      vmergeEls.fileInput.addEventListener('change', async () => {
-        const files = Array.from(vmergeEls.fileInput.files || []);
+      async function addFilesToVmerge(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        let added = 0;
         for (const file of files) {
           const url = URL.createObjectURL(file);
           const probe = document.createElement('video');
+          probe.preload = 'metadata';
+          probe.muted = true;
           probe.src = url;
           try {
             await waitForVideoEvent(probe, 'loadedmetadata');
@@ -5660,13 +7387,19 @@
               width: probe.videoWidth || 1280,
               height: probe.videoHeight || 720
             });
+            added++;
           } catch (_err) {
             URL.revokeObjectURL(url);
             showToast(`Skipped unreadable video: ${file.name}`, 'error');
           }
         }
-        vmergeEls.fileInput.value = '';
         renderVmergeQueue();
+        if (added > 0) showToast(`Added ${added} clip${added === 1 ? '' : 's'} to Video Merger.`, 'success');
+      }
+      vmergeEls.addBtn.addEventListener('click', () => vmergeEls.fileInput.click());
+      vmergeEls.fileInput.addEventListener('change', async () => {
+        await addFilesToVmerge(vmergeEls.fileInput.files);
+        vmergeEls.fileInput.value = '';
       });
 
       vmergeEls.clearBtn.addEventListener('click', () => {
@@ -5837,9 +7570,7 @@
         }
       }
 
-      vcropEls.uploadBtn.addEventListener('click', () => vcropEls.fileInput.click());
-      vcropEls.fileInput.addEventListener('change', async () => {
-        const file = vcropEls.fileInput.files && vcropEls.fileInput.files[0];
+      async function loadFileIntoVcrop(file) {
         if (!file) return;
         if (vcropState.url) URL.revokeObjectURL(vcropState.url);
         vcropState.url = URL.createObjectURL(file);
@@ -5862,6 +7593,11 @@
         } catch (_err) {
           showToast('Could not load video for cropping.', 'error');
         }
+      }
+      vcropEls.uploadBtn.addEventListener('click', () => vcropEls.fileInput.click());
+      vcropEls.fileInput.addEventListener('change', async () => {
+        const file = vcropEls.fileInput.files && vcropEls.fileInput.files[0];
+        if (file) await loadFileIntoVcrop(file);
         vcropEls.fileInput.value = '';
       });
 
@@ -7791,6 +9527,1361 @@
         triggerBlobDownload(new Blob([xmlEls.output.value], { type: 'text/plain;charset=utf-8' }), `document.${ext}`);
         showToast(`Downloaded document.${ext}.`, 'success');
       });
+
+      /* =====================================================================
+       * 15D. MODULE 10 WIRING — SUPER-RES 2x UPSCALER & CROSS-STUDIO LAUNCHERS
+       * ===================================================================== */
+      const srEls = {
+        dropzone: document.getElementById('sr-dropzone'),
+        fileInput: document.getElementById('sr-file-input'),
+        fromCollageBtn: document.getElementById('sr-from-collage-btn'),
+        resetBtn: document.getElementById('sr-reset-btn'),
+        clearBtn: document.getElementById('sr-clear-btn'),
+        scaleBar: document.getElementById('sr-scale-bar'),
+        modeSelect: document.getElementById('sr-mode-select'),
+        detailRange: document.getElementById('sr-detail-range'),
+        detailVal: document.getElementById('sr-detail-val'),
+        denoiseRange: document.getElementById('sr-denoise-range'),
+        denoiseVal: document.getElementById('sr-denoise-val'),
+        haloClamp: document.getElementById('sr-halo-clamp'),
+        runBtn: document.getElementById('sr-run-btn'),
+        dimsReadout: document.getElementById('sr-dims-readout'),
+        viewBar: document.getElementById('sr-view-bar'),
+        zoomBar: document.getElementById('sr-zoom-bar'),
+        stageWrap: document.getElementById('sr-stage-wrap'),
+        emptyMsg: document.getElementById('sr-empty-msg'),
+        board: document.getElementById('sr-board'),
+        beforeCanvas: document.getElementById('sr-before-canvas'),
+        afterCanvas: document.getElementById('sr-after-canvas'),
+        hudBefore: document.getElementById('sr-hud-before'),
+        hudAfter: document.getElementById('sr-hud-after'),
+        divider: document.getElementById('sr-divider'),
+        busyOverlay: document.getElementById('sr-busy-overlay'),
+        exportFmt: document.getElementById('sr-export-fmt'),
+        exportQuality: document.getElementById('sr-export-quality'),
+        qualityVal: document.getElementById('sr-quality-val'),
+        toCollageBtn: document.getElementById('sr-to-collage-btn'),
+        toCropBtn: document.getElementById('sr-to-crop-btn'),
+        copyBtn: document.getElementById('sr-copy-btn'),
+        downloadBtn: document.getElementById('sr-download-btn')
+      };
+
+      const srState = {
+        srcImg: null,
+        srcName: '',
+        objectUrl: null,
+        scale: 2,
+        mode: 'edge-sr',
+        detail: 55,
+        denoise: 20,
+        haloClamp: true,
+        viewMode: 'split',
+        zoomMode: 'fit',
+        splitPct: 50,
+        draggingSplit: false,
+        hasOutput: false,
+        outW: 0,
+        outH: 0,
+        runToken: 0
+      };
+
+      function setSrControlsEnabled(hasSrc, hasOut) {
+        srEls.runBtn.disabled = !hasSrc;
+        srEls.clearBtn.disabled = !hasSrc;
+        srEls.toCollageBtn.disabled = !hasOut;
+        srEls.toCropBtn.disabled = !hasOut;
+        srEls.copyBtn.disabled = !hasOut;
+        srEls.downloadBtn.disabled = !hasOut;
+      }
+
+      function applySrStageSizing() {
+        if (!srState.hasOutput || srState.outW <= 0 || srState.outH <= 0) return;
+        srEls.board.dataset.pixelated = String(srState.mode === 'pixel' || srState.zoomMode === '200');
+        if (srState.zoomMode === 'fit') {
+          const wrapRect = srEls.stageWrap.getBoundingClientRect();
+          const availW = Math.max(240, (wrapRect.width || 720) - 28);
+          const availH = Math.max(240, (wrapRect.height || 460) - 28);
+          const ratio = Math.min(1, availW / srState.outW, availH / srState.outH);
+          srEls.board.style.width = `${Math.max(1, Math.round(srState.outW * ratio))}px`;
+          srEls.board.style.height = `${Math.max(1, Math.round(srState.outH * ratio))}px`;
+        } else {
+          const mult = srState.zoomMode === '200' ? 2 : 1;
+          srEls.board.style.width = `${Math.round(srState.outW * mult)}px`;
+          srEls.board.style.height = `${Math.round(srState.outH * mult)}px`;
+        }
+      }
+
+      function applySrSplitView() {
+        const pct = Math.max(0, Math.min(100, srState.splitPct));
+        srState.splitPct = pct;
+        if (srState.viewMode === 'before') {
+          srEls.beforeCanvas.style.clipPath = 'inset(0 0 0 0)';
+          srEls.divider.hidden = true;
+          srEls.hudBefore.hidden = false;
+          srEls.hudAfter.hidden = true;
+        } else if (srState.viewMode === 'after') {
+          srEls.beforeCanvas.style.clipPath = 'inset(0 100% 0 0)';
+          srEls.divider.hidden = true;
+          srEls.hudBefore.hidden = true;
+          srEls.hudAfter.hidden = false;
+        } else {
+          srEls.beforeCanvas.style.clipPath = `inset(0 ${(100 - pct).toFixed(2)}% 0 0)`;
+          srEls.divider.hidden = false;
+          srEls.divider.style.left = `${pct.toFixed(2)}%`;
+          srEls.divider.setAttribute('aria-valuenow', String(Math.round(pct)));
+          srEls.hudBefore.hidden = false;
+          srEls.hudAfter.hidden = false;
+        }
+      }
+
+      function runSuperResPipeline() {
+        if (!srState.srcImg) return;
+        const token = ++srState.runToken;
+        srEls.busyOverlay.hidden = false;
+
+        setTimeout(() => {
+          if (token !== srState.runToken || !srState.srcImg) return;
+          const t0 = performance.now();
+          const sw = srState.srcImg.naturalWidth || srState.srcImg.width;
+          const sh = srState.srcImg.naturalHeight || srState.srcImg.height;
+          const dims = computeSuperResDims(sw, sh, srState.scale, SR_MAX_DIM);
+
+          // Extract source RGBA
+          const srcCanvas = document.createElement('canvas');
+          srcCanvas.width = sw;
+          srcCanvas.height = sh;
+          const sctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+          sctx.drawImage(srState.srcImg, 0, 0, sw, sh);
+          let rgba = sctx.getImageData(0, 0, sw, sh).data;
+
+          // Pre-denoise (skip for pixel-art crisp)
+          if (srState.mode !== 'pixel' && srState.denoise > 0) {
+            rgba = bilateralDenoise3x3(rgba, sw, sh, srState.denoise / 100);
+          }
+
+          // Upscale pass
+          let upscaled = srState.mode === 'pixel'
+            ? upscaleNearest(rgba, sw, sh, dims.outW, dims.outH)
+            : upscaleLanczos3(rgba, sw, sh, dims.outW, dims.outH);
+
+          // Edge-directed detail & anti-ringing DSP
+          if (srState.mode !== 'pixel' && srState.detail > 0) {
+            upscaled = applySuperResDSP(upscaled, dims.outW, dims.outH, {
+              mode: srState.mode,
+              detail: srState.detail,
+              haloClamp: srState.haloClamp
+            });
+          }
+
+          // Paint AFTER canvas (true upscaled pixels)
+          srEls.afterCanvas.width = dims.outW;
+          srEls.afterCanvas.height = dims.outH;
+          const actx = srEls.afterCanvas.getContext('2d');
+          actx.putImageData(new ImageData(upscaled, dims.outW, dims.outH), 0, 0);
+
+          // Paint BEFORE canvas (standard bilinear comparison at same target dimensions)
+          srEls.beforeCanvas.width = dims.outW;
+          srEls.beforeCanvas.height = dims.outH;
+          const bctx = srEls.beforeCanvas.getContext('2d');
+          bctx.imageSmoothingEnabled = srState.mode !== 'pixel';
+          bctx.imageSmoothingQuality = 'low';
+          bctx.clearRect(0, 0, dims.outW, dims.outH);
+          bctx.drawImage(srState.srcImg, 0, 0, dims.outW, dims.outH);
+
+          const elapsed = Math.max(1, Math.round(performance.now() - t0));
+          srState.hasOutput = true;
+          srState.outW = dims.outW;
+          srState.outH = dims.outH;
+
+          srEls.emptyMsg.hidden = true;
+          srEls.board.hidden = false;
+          srEls.busyOverlay.hidden = true;
+          srEls.hudAfter.textContent = `AFTER (${dims.effectiveScale.toFixed(dims.capped ? 2 : 0)}× SR)`;
+          const capNote = dims.capped ? ' // CAPPED 4096' : '';
+          srEls.dimsReadout.textContent = `${sw}x${sh} → ${dims.outW}x${dims.outH} (${dims.effectiveScale.toFixed(2)}×) // ${srState.mode.toUpperCase()} // ${elapsed}ms${capNote}`;
+
+          setSrControlsEnabled(true, true);
+          applySrStageSizing();
+          applySrSplitView();
+        }, 16);
+      }
+
+      function loadImageIntoSuperRes(img, name, objectUrl) {
+        if (srState.objectUrl && srState.objectUrl !== objectUrl) {
+          URL.revokeObjectURL(srState.objectUrl);
+        }
+        srState.srcImg = img;
+        srState.srcName = name || 'image';
+        srState.objectUrl = objectUrl || null;
+        srState.hasOutput = false;
+        setSrControlsEnabled(true, false);
+        runSuperResPipeline();
+      }
+
+      async function loadSrFile(fileList) {
+        const file = Array.from(fileList || []).find((f) => f && f.type && f.type.startsWith('image/'));
+        if (!file) { showToast('Select an image file for Super-Res 2×.', 'error'); return; }
+        try {
+          const loaded = await loadImageFromFile(file);
+          loadImageIntoSuperRes(loaded.img, loaded.name, loaded.url);
+          showToast(`Upscaling "${loaded.name}" at ${srState.scale}×.`, 'success');
+        } catch (_err) {
+          showToast('Could not decode image.', 'error');
+        }
+      }
+
+      srEls.dropzone.addEventListener('click', () => srEls.fileInput.click());
+      srEls.dropzone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); srEls.fileInput.click(); } });
+      srEls.fileInput.addEventListener('change', () => { loadSrFile(srEls.fileInput.files); srEls.fileInput.value = ''; });
+      srEls.dropzone.addEventListener('dragover', (e) => { e.preventDefault(); srEls.dropzone.classList.add('is-dragover'); });
+      srEls.dropzone.addEventListener('dragleave', () => srEls.dropzone.classList.remove('is-dragover'));
+      srEls.dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        srEls.dropzone.classList.remove('is-dragover');
+        if (e.dataTransfer && e.dataTransfer.files) loadSrFile(e.dataTransfer.files);
+      });
+
+      window.addEventListener('paste', (e) => {
+        if (shellState.activeToolId !== 'superres' || !e.clipboardData || !e.clipboardData.files) return;
+        const imgs = Array.from(e.clipboardData.files).filter((f) => f.type && f.type.startsWith('image/'));
+        if (imgs.length > 0) loadSrFile(imgs);
+      });
+
+      srEls.scaleBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-sr-scale]');
+        if (!btn) return;
+        srState.scale = Number(btn.dataset.srScale) || 2;
+        srEls.scaleBar.querySelectorAll('button[data-sr-scale]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+        if (srState.srcImg) runSuperResPipeline();
+      });
+
+      srEls.modeSelect.addEventListener('change', () => {
+        srState.mode = srEls.modeSelect.value;
+        if (srState.srcImg) runSuperResPipeline();
+      });
+
+      srEls.detailRange.addEventListener('input', () => {
+        srState.detail = Number(srEls.detailRange.value) || 0;
+        srEls.detailVal.textContent = `${srState.detail}%`;
+      });
+
+      srEls.denoiseRange.addEventListener('input', () => {
+        srState.denoise = Number(srEls.denoiseRange.value) || 0;
+        srEls.denoiseVal.textContent = `${srState.denoise}%`;
+      });
+
+      srEls.haloClamp.addEventListener('change', () => {
+        srState.haloClamp = srEls.haloClamp.checked;
+        if (srState.srcImg) runSuperResPipeline();
+      });
+
+      srEls.runBtn.addEventListener('click', runSuperResPipeline);
+
+      srEls.viewBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-sr-view]');
+        if (!btn) return;
+        srState.viewMode = btn.dataset.srView;
+        srEls.viewBar.querySelectorAll('button[data-sr-view]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+        applySrSplitView();
+      });
+
+      srEls.zoomBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-sr-zoom]');
+        if (!btn) return;
+        srState.zoomMode = btn.dataset.srZoom;
+        srEls.zoomBar.querySelectorAll('button[data-sr-zoom]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+        applySrStageSizing();
+      });
+
+      function updateSplitFromPointer(clientX) {
+        const rect = srEls.board.getBoundingClientRect();
+        if (!rect.width) return;
+        srState.splitPct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+        applySrSplitView();
+      }
+
+      srEls.divider.addEventListener('pointerdown', (e) => {
+        srState.draggingSplit = true;
+        if (typeof srEls.divider.setPointerCapture === 'function') srEls.divider.setPointerCapture(e.pointerId);
+        updateSplitFromPointer(e.clientX);
+      });
+      srEls.divider.addEventListener('pointermove', (e) => {
+        if (!srState.draggingSplit) return;
+        updateSplitFromPointer(e.clientX);
+      });
+      const endSplitDrag = () => { srState.draggingSplit = false; };
+      srEls.divider.addEventListener('pointerup', endSplitDrag);
+      srEls.divider.addEventListener('pointercancel', endSplitDrag);
+      srEls.divider.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft') { e.preventDefault(); srState.splitPct = Math.max(0, srState.splitPct - 2); applySrSplitView(); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); srState.splitPct = Math.min(100, srState.splitPct + 2); applySrSplitView(); }
+      });
+
+      window.addEventListener('resize', () => {
+        if (shellState.activeToolId === 'superres' && srState.zoomMode === 'fit') applySrStageSizing();
+      });
+
+      srEls.resetBtn.addEventListener('click', () => {
+        srState.scale = 2;
+        srState.mode = 'edge-sr';
+        srState.detail = 55;
+        srState.denoise = 20;
+        srState.haloClamp = true;
+        srState.splitPct = 50;
+        srEls.scaleBar.querySelectorAll('button[data-sr-scale]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.srScale === '2')));
+        srEls.modeSelect.value = 'edge-sr';
+        srEls.detailRange.value = '55';
+        srEls.detailVal.textContent = '55%';
+        srEls.denoiseRange.value = '20';
+        srEls.denoiseVal.textContent = '20%';
+        srEls.haloClamp.checked = true;
+        if (srState.srcImg) runSuperResPipeline();
+        showToast('Reset Super-Res defaults.', 'info');
+      });
+
+      srEls.clearBtn.addEventListener('click', () => {
+        if (srState.objectUrl) URL.revokeObjectURL(srState.objectUrl);
+        srState.srcImg = null;
+        srState.srcName = '';
+        srState.objectUrl = null;
+        srState.hasOutput = false;
+        srState.outW = 0;
+        srState.outH = 0;
+        srEls.board.hidden = true;
+        srEls.emptyMsg.hidden = false;
+        srEls.busyOverlay.hidden = true;
+        srEls.dimsReadout.textContent = 'No image loaded';
+        setSrControlsEnabled(false, false);
+        showToast('Cleared Super-Res stage.', 'info');
+      });
+
+      srEls.exportQuality.addEventListener('input', () => {
+        srEls.qualityVal.textContent = `${srEls.exportQuality.value}%`;
+      });
+
+      srEls.downloadBtn.addEventListener('click', () => {
+        if (!srState.hasOutput) return;
+        const base = (srState.srcName || 'image').replace(/\.[^.]+$/, '');
+        triggerCanvasDownload(srEls.afterCanvas, srEls.exportFmt.value, Number(srEls.exportQuality.value) / 100, `${base}-${srState.scale}x-sr`);
+      });
+
+      srEls.copyBtn.addEventListener('click', () => {
+        if (!srState.hasOutput) return;
+        if (!navigator.clipboard || typeof window.ClipboardItem === 'undefined') {
+          showToast('Image clipboard unsupported; use Download.', 'error');
+          return;
+        }
+        srEls.afterCanvas.toBlob(async (blob) => {
+          if (!blob) { showToast('Failed to encode PNG.', 'error'); return; }
+          try {
+            await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': blob })]);
+            showToast('Copied upscaled PNG to clipboard.', 'success');
+          } catch (_err) {
+            showToast('Clipboard write blocked; use Download.', 'error');
+          }
+        }, 'image/png');
+      });
+
+      srEls.toCollageBtn.addEventListener('click', () => {
+        if (!srState.hasOutput) return;
+        const dataUrl = srEls.afterCanvas.toDataURL('image/png');
+        const img = new Image();
+        img.onload = () => {
+          studioState.items.push({
+            img, objectUrl: null, thumbUrl: dataUrl,
+            name: `${(srState.srcName || 'image').replace(/\.[^.]+$/, '')}-${srState.scale}x.png`,
+            fit: 'cover', rotation: 0, zoom: 1, panX: 0, panY: 0
+          });
+          studioState.selectedTileIdx = studioState.items.length - 1;
+          renderCollageQueue();
+          activateTool('studio', true);
+          switchStudioSubMode('collage');
+          showToast('Added upscaled image to Collage Maker.', 'success');
+        };
+        img.src = dataUrl;
+      });
+
+      srEls.toCropBtn.addEventListener('click', () => {
+        if (!srState.hasOutput) return;
+        const dataUrl = srEls.afterCanvas.toDataURL('image/png');
+        const img = new Image();
+        img.onload = () => {
+          loadImageIntoCropper(img, `${(srState.srcName || 'image').replace(/\.[^.]+$/, '')}-${srState.scale}x.png`);
+          activateTool('studio', true);
+          switchStudioSubMode('crop');
+          showToast('Sent upscaled image to Crop Studio.', 'success');
+        };
+        img.src = dataUrl;
+      });
+
+      function sendCollageCanvasToSuperRes() {
+        if (studioState.items.length === 0) {
+          showToast('Add images to Collage Maker first.', 'error');
+          return;
+        }
+        renderCollageCanvas();
+        const dataUrl = studioEls.collageCanvas.toDataURL('image/png');
+        const img = new Image();
+        img.onload = () => {
+          activateTool('superres', true);
+          loadImageIntoSuperRes(img, '4ndr0suite-collage.png', null);
+          showToast('Loaded collage into Super-Res 2×.', 'success');
+        };
+        img.src = dataUrl;
+      }
+
+      srEls.fromCollageBtn.addEventListener('click', sendCollageCanvasToSuperRes);
+      studioEls.collageSendSrBtn.addEventListener('click', sendCollageCanvasToSuperRes);
+
+      studioEls.tileSendSrBtn.addEventListener('click', () => {
+        const it = studioState.items[studioState.selectedTileIdx];
+        if (!it) return;
+        activateTool('superres', true);
+        loadImageIntoSuperRes(it.img, it.name, null);
+        showToast(`Loaded "${it.name}" into Super-Res 2×.`, 'success');
+      });
+
+      studioEls.cropToSrBtn.addEventListener('click', () => {
+        const out = buildCroppedCanvas();
+        if (!out) return;
+        const dataUrl = out.toDataURL('image/png');
+        const img = new Image();
+        img.onload = () => {
+          activateTool('superres', true);
+          loadImageIntoSuperRes(img, `${(studioState.crop.name || 'image').replace(/\.[^.]+$/, '')}-crop.png`, null);
+          showToast('Loaded cropped image into Super-Res 2×.', 'success');
+        };
+        img.src = dataUrl;
+      });
+
+
+      /* =====================================================================
+       * 15E. MODULE 11 WIRING — VIDSHIFT CONVERTER
+       * ===================================================================== */
+      const vcEls = {
+        fileInput: document.getElementById('vc-file-input'),
+        uploadBtn: document.getElementById('vc-upload-btn'),
+        resetBtn: document.getElementById('vc-reset-btn'),
+        hubCats: document.getElementById('vc-hub-cats'),
+        hubSearch: document.getElementById('vc-hub-search'),
+        pairGrid: document.getElementById('vc-pair-grid'),
+        subtabs: [...document.querySelectorAll('.vc-subtab')],
+        panes: {
+          video: document.getElementById('vc-pane-video'),
+          audio: document.getElementById('vc-pane-audio'),
+          gif: document.getElementById('vc-pane-gif'),
+          subs: document.getElementById('vc-pane-subs')
+        },
+        dropzone: document.getElementById('vc-dropzone'),
+        formatSelect: document.getElementById('vc-format-select'),
+        qualitySelect: document.getElementById('vc-quality-select'),
+        fitsizeRow: document.getElementById('vc-fitsize-row'),
+        targetMb: document.getElementById('vc-target-mb'),
+        resSelect: document.getElementById('vc-res-select'),
+        fpsSelect: document.getElementById('vc-fps-select'),
+        audioMode: document.getElementById('vc-audio-mode'),
+        gainRange: document.getElementById('vc-gain-range'),
+        gainVal: document.getElementById('vc-gain-val'),
+        estSize: document.getElementById('vc-est-size'),
+        estBitrate: document.getElementById('vc-est-bitrate'),
+        estDims: document.getElementById('vc-est-dims'),
+        convertBtn: document.getElementById('vc-convert-btn'),
+        batchBtn: document.getElementById('vc-batch-btn'),
+        cancelBtn: document.getElementById('vc-cancel-btn'),
+        queueCount: document.getElementById('vc-queue-count'),
+        batchList: document.getElementById('vc-batch-list'),
+        meta: document.getElementById('vc-meta'),
+        video: document.getElementById('vc-video'),
+        progress: document.getElementById('vc-progress'),
+        resultBar: document.getElementById('vc-result-bar'),
+        resultMeta: document.getElementById('vc-result-meta'),
+        downloadBtn: document.getElementById('vc-download-btn'),
+        sendTrimBtn: document.getElementById('vc-send-trim-btn'),
+        sendCropBtn: document.getElementById('vc-send-crop-btn'),
+        // Audio tab
+        audioFmt: document.getElementById('vc-audio-fmt'),
+        wavRate: document.getElementById('vc-wav-rate'),
+        wavCh: document.getElementById('vc-wav-ch'),
+        audioGain: document.getElementById('vc-audio-gain'),
+        audioGainVal: document.getElementById('vc-audio-gain-val'),
+        extractAudioBtn: document.getElementById('vc-extract-audio-btn'),
+        audioStatus: document.getElementById('vc-audio-status'),
+        audioPlayer: document.getElementById('vc-audio-player'),
+        downloadAudioBtn: document.getElementById('vc-download-audio-btn'),
+        // GIF & Frames tab
+        gifStart: document.getElementById('vc-gif-start'),
+        gifDur: document.getElementById('vc-gif-dur'),
+        gifWidth: document.getElementById('vc-gif-width'),
+        gifFps: document.getElementById('vc-gif-fps'),
+        makeGifBtn: document.getElementById('vc-make-gif-btn'),
+        gifProgress: document.getElementById('vc-gif-progress'),
+        grabFrameBtn: document.getElementById('vc-grab-frame-btn'),
+        grabStripBtn: document.getElementById('vc-grab-strip-btn'),
+        gifStatus: document.getElementById('vc-gif-status'),
+        gifPreview: document.getElementById('vc-gif-preview'),
+        downloadGifBtn: document.getElementById('vc-download-gif-btn'),
+        framesGrid: document.getElementById('vc-frames-grid'),
+        // Subtitle tab
+        subFile: document.getElementById('vc-sub-file'),
+        subUploadBtn: document.getElementById('vc-sub-upload-btn'),
+        subTarget: document.getElementById('vc-sub-target'),
+        subShift: document.getElementById('vc-sub-shift'),
+        subStrip: document.getElementById('vc-sub-strip'),
+        subMeta: document.getElementById('vc-sub-meta'),
+        subIn: document.getElementById('vc-sub-in'),
+        subOut: document.getElementById('vc-sub-out'),
+        subSampleBtn: document.getElementById('vc-sub-sample-btn'),
+        subCopyBtn: document.getElementById('vc-sub-copy-btn'),
+        subDownloadBtn: document.getElementById('vc-sub-download-btn')
+      };
+
+      const vcState = {
+        hubCat: 'all',
+        hubQuery: '',
+        activePairId: null,
+        activeTab: 'video',
+        queue: [], // { id, file, url, name, size, duration, width, height, status, outBlob, outName }
+        activeId: null,
+        busy: false,
+        cancelRef: { cancelled: false },
+        audioBlob: null,
+        audioUrl: null,
+        audioName: '',
+        gifBlob: null,
+        gifUrl: null,
+        gifName: '',
+        subSourceName: 'subtitles'
+      };
+
+      function getActiveVcItem() {
+        return vcState.queue.find((item) => item.id === vcState.activeId) || null;
+      }
+
+      function setVcTab(tab) {
+        vcState.activeTab = tab;
+        vcEls.subtabs.forEach((btn) => {
+          const on = btn.dataset.vcTab === tab;
+          btn.classList.toggle('active', on);
+          btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        Object.entries(vcEls.panes).forEach(([k, el]) => {
+          el.hidden = k !== tab;
+        });
+      }
+
+      function renderVcPairHub() {
+        const pairs = filterFormatPairs(vcState.hubQuery, vcState.hubCat);
+        vcEls.pairGrid.innerHTML = '';
+        if (!pairs.length) {
+          const span = document.createElement('span');
+          span.style.cssText = 'font-family:var(--font-mono);font-size:0.74rem;color:var(--ink-muted);';
+          span.textContent = 'No matching format pair. Try MKV, WAV, GIF, or SRT.';
+          vcEls.pairGrid.appendChild(span);
+          return;
+        }
+        pairs.forEach((p) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'vc-pair-chip' + (vcState.activePairId === p.id ? ' active' : '');
+          btn.textContent = p.label;
+          btn.addEventListener('click', () => {
+            vcState.activePairId = p.id;
+            setVcTab(p.tab);
+            if (p.preset.format) vcEls.formatSelect.value = p.preset.format;
+            if (p.preset.quality) vcEls.qualitySelect.value = p.preset.quality;
+            if (p.preset.targetMB) vcEls.targetMb.value = String(p.preset.targetMB);
+            if (p.preset.audioMode) vcEls.audioMode.value = p.preset.audioMode;
+            if (p.preset.audioFmt) vcEls.audioFmt.value = p.preset.audioFmt;
+            if (p.preset.gifFps) vcEls.gifFps.value = String(p.preset.gifFps);
+            if (p.preset.gifWidth) vcEls.gifWidth.value = String(p.preset.gifWidth);
+            if (p.preset.subTarget) vcEls.subTarget.value = p.preset.subTarget;
+            if (typeof p.preset.strip === 'boolean') vcEls.subStrip.checked = p.preset.strip;
+            syncVcEstimates();
+            runVcSubtitleConvert();
+            renderVcPairHub();
+            showToast(`Preset armed: ${p.label}`, 'info');
+          });
+          vcEls.pairGrid.appendChild(btn);
+        });
+      }
+
+      function computeActiveVideoBitrate(durationSec) {
+        const mode = vcEls.qualitySelect.value;
+        const audioKbps = vcEls.audioMode.value === 'mute' ? 0 : 128;
+        if (mode === 'fitsize') {
+          return computeTargetBitrate(durationSec, Number(vcEls.targetMb.value) || 25, audioKbps);
+        }
+        if (mode === 'high') return 8000000;
+        if (mode === 'strong') return 1500000;
+        return 4000000;
+      }
+
+      function syncVcEstimates() {
+        vcEls.fitsizeRow.hidden = vcEls.qualitySelect.value !== 'fitsize';
+        vcEls.gainVal.textContent = `${vcEls.gainRange.value}%`;
+        vcEls.audioGainVal.textContent = `${vcEls.audioGain.value}%`;
+        const item = getActiveVcItem();
+        if (!item) {
+          vcEls.estSize.textContent = '—';
+          vcEls.estBitrate.textContent = '—';
+          vcEls.estDims.textContent = '—';
+          return;
+        }
+        const vBps = computeActiveVideoBitrate(item.duration);
+        const aBps = vcEls.audioMode.value === 'mute' ? 0 : 128000;
+        const est = estimateOutputSizeBytes(item.duration, vBps, aBps);
+        const dims = computeScaledVideoDims(item.width, item.height, Number(vcEls.resSelect.value));
+        vcEls.estSize.textContent = formatBytesHuman(est);
+        vcEls.estBitrate.textContent = `${(vBps / 1000000).toFixed(2)} Mbps`;
+        vcEls.estDims.textContent = `${dims.width}×${dims.height}`;
+      }
+
+      function renderVcQueue() {
+        vcEls.queueCount.textContent = `${vcState.queue.length} FILE${vcState.queue.length === 1 ? '' : 'S'}`;
+        vcEls.batchBtn.textContent = `Convert All (${vcState.queue.length})`;
+        const hasActive = Boolean(getActiveVcItem());
+        vcEls.convertBtn.disabled = vcState.busy || !hasActive;
+        vcEls.batchBtn.disabled = vcState.busy || vcState.queue.length === 0;
+        vcEls.extractAudioBtn.disabled = vcState.busy || !hasActive;
+        vcEls.makeGifBtn.disabled = vcState.busy || !hasActive;
+        vcEls.grabFrameBtn.disabled = vcState.busy || !hasActive;
+        vcEls.grabStripBtn.disabled = vcState.busy || !hasActive;
+
+        vcEls.batchList.innerHTML = '';
+        if (!vcState.queue.length) {
+          const li = document.createElement('li');
+          li.className = 'vc-batch-item';
+          li.style.color = 'var(--ink-muted)';
+          li.textContent = 'Queue empty. Drop or add one or more videos.';
+          vcEls.batchList.appendChild(li);
+          return;
+        }
+        vcState.queue.forEach((item) => {
+          const li = document.createElement('li');
+          li.className = 'vc-batch-item' + (item.id === vcState.activeId ? ' active' : '');
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'vc-batch-name';
+          nameSpan.textContent = `${item.name} (${formatBytesHuman(item.size)})`;
+          nameSpan.style.cursor = 'pointer';
+          nameSpan.addEventListener('click', () => selectVcItem(item.id));
+          const statSpan = document.createElement('span');
+          statSpan.style.color = item.status === 'DONE' ? 'var(--success)' : item.status === 'ERROR' ? 'var(--danger)' : 'var(--emitter)';
+          statSpan.textContent = item.status;
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'btn-chamfer btn-sm';
+          rmBtn.textContent = '×';
+          rmBtn.title = 'Remove from queue';
+          rmBtn.disabled = vcState.busy;
+          rmBtn.addEventListener('click', () => {
+            URL.revokeObjectURL(item.url);
+            vcState.queue = vcState.queue.filter((q) => q.id !== item.id);
+            if (vcState.activeId === item.id) {
+              vcState.activeId = vcState.queue[0] ? vcState.queue[0].id : null;
+              if (vcState.activeId) selectVcItem(vcState.activeId);
+              else {
+                vcEls.video.removeAttribute('src');
+                vcEls.video.load();
+                vcEls.meta.textContent = 'No video loaded. Local conversion runs in-browser with zero upload and no watermark.';
+                vcEls.resultBar.hidden = true;
+              }
+            }
+            renderVcQueue();
+            syncVcEstimates();
+          });
+          li.append(nameSpan, statSpan, rmBtn);
+          vcEls.batchList.appendChild(li);
+        });
+      }
+
+      function selectVcItem(id) {
+        const item = vcState.queue.find((q) => q.id === id);
+        if (!item) return;
+        vcState.activeId = item.id;
+        vcEls.video.src = item.url;
+        vcEls.meta.textContent = `${item.name} — ${item.width}×${item.height} | ${formatTimecode(item.duration)} | ${formatBytesHuman(item.size)}`;
+        vcEls.audioStatus.textContent = `Source ready: ${item.name} (${formatTimecode(item.duration)})`;
+        vcEls.gifStatus.textContent = `Source ready: ${item.name} (${item.width}×${item.height}, ${formatTimecode(item.duration)})`;
+        vcEls.gifStart.value = '0';
+        vcEls.gifDur.value = String(Math.min(4, Math.max(0.5, Number(item.duration.toFixed(1)))));
+        if (item.outBlob) {
+          vcEls.resultBar.hidden = false;
+          vcEls.resultMeta.textContent = `READY: ${item.outName} (${formatBytesHuman(item.outBlob.size)})`;
+        } else {
+          vcEls.resultBar.hidden = true;
+        }
+        renderVcQueue();
+        syncVcEstimates();
+      }
+
+      async function probeVideoFile(file) {
+        const url = URL.createObjectURL(file);
+        const probe = document.createElement('video');
+        probe.preload = 'metadata';
+        probe.muted = true;
+        probe.src = url;
+        try {
+          await waitForVideoEvent(probe, 'loadedmetadata');
+          return {
+            id: `vc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            file,
+            url,
+            name: file.name,
+            size: file.size,
+            duration: Number.isFinite(probe.duration) ? probe.duration : 0,
+            width: probe.videoWidth || 640,
+            height: probe.videoHeight || 360,
+            status: 'QUEUED',
+            outBlob: null,
+            outName: ''
+          };
+        } catch (err) {
+          URL.revokeObjectURL(url);
+          throw err;
+        }
+      }
+
+      async function addVcFiles(fileList) {
+        const files = [...(fileList || [])];
+        if (!files.length) return;
+        let added = 0;
+        for (const f of files) {
+          try {
+            const item = await probeVideoFile(f);
+            vcState.queue.push(item);
+            if (!vcState.activeId) selectVcItem(item.id);
+            added++;
+          } catch (_err) {
+            showToast(`Browser could not decode metadata for ${f.name}.`, 'error');
+          }
+        }
+        if (added > 0) {
+          renderVcQueue();
+          syncVcEstimates();
+          showToast(`Added ${added} video${added === 1 ? '' : 's'} to Video Converter queue.`, 'success');
+        }
+      }
+
+      async function convertVcItem(item) {
+        const picked = pickConverterMime(vcEls.formatSelect.value);
+        if (!picked) throw new Error('MediaRecorder video encoding is not supported in this browser.');
+        const dims = computeScaledVideoDims(item.width, item.height, Number(vcEls.resSelect.value));
+        const fps = Number(vcEls.fpsSelect.value) || 30;
+        const vBps = computeActiveVideoBitrate(item.duration);
+        const muteAudio = vcEls.audioMode.value === 'mute';
+        const gainScalar = (Number(vcEls.gainRange.value) || 100) / 100;
+
+        const workVideo = document.createElement('video');
+        workVideo.src = item.url;
+        workVideo.playsInline = true;
+        workVideo.muted = muteAudio;
+        await waitForVideoEvent(workVideo, 'loadedmetadata');
+
+        const canvas = document.createElement('canvas');
+        canvas.width = dims.width;
+        canvas.height = dims.height;
+        const ctx = canvas.getContext('2d');
+        const canvasStream = canvas.captureStream(fps);
+
+        let audioCtx = null;
+        let combinedStream = canvasStream;
+        if (!muteAudio && typeof AudioContext !== 'undefined') {
+          try {
+            audioCtx = new AudioContext();
+            const srcNode = audioCtx.createMediaElementSource(workVideo);
+            const gainNode = audioCtx.createGain();
+            gainNode.gain.value = gainScalar;
+            const destNode = audioCtx.createMediaStreamDestination();
+            srcNode.connect(gainNode);
+            gainNode.connect(destNode);
+            combinedStream = new MediaStream([...canvasStream.getVideoTracks(), ...destNode.stream.getAudioTracks()]);
+          } catch (_err) {
+            // Fall back to video-only if audio graph fails
+          }
+        }
+
+        const chunks = [];
+        const recorder = new MediaRecorder(combinedStream, { mimeType: picked.mime, videoBitsPerSecond: vBps });
+        recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+        const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
+
+        recorder.start(250);
+        try {
+          workVideo.currentTime = 0;
+          await workVideo.play();
+          await new Promise((resolve) => {
+            const draw = () => {
+              if (vcState.cancelRef.cancelled || workVideo.ended || workVideo.paused) {
+                resolve();
+                return;
+              }
+              ctx.drawImage(workVideo, 0, 0, dims.width, dims.height);
+              const pct = item.duration > 0 ? Math.min(100, (workVideo.currentTime / item.duration) * 100) : 0;
+              vcEls.progress.style.width = `${pct.toFixed(1)}%`;
+              requestAnimationFrame(draw);
+            };
+            requestAnimationFrame(draw);
+          });
+          workVideo.pause();
+        } finally {
+          if (recorder.state !== 'inactive') recorder.stop();
+          await stopped;
+          if (audioCtx) {
+            try { await audioCtx.close(); } catch (_err) {}
+          }
+        }
+
+        if (vcState.cancelRef.cancelled) return null;
+        const blob = new Blob(chunks, { type: picked.mime });
+        const base = item.name.replace(/\.[^.]+$/, '');
+        const outName = `${base}_converted.${picked.ext}`;
+        item.outBlob = blob;
+        item.outName = outName;
+        item.status = 'DONE';
+        return { blob, outName, fallbackUsed: picked.fallbackUsed };
+      }
+
+      async function runVcConversion(batchMode) {
+        const targets = batchMode ? [...vcState.queue] : (getActiveVcItem() ? [getActiveVcItem()] : []);
+        if (!targets.length || vcState.busy) return;
+        vcState.busy = true;
+        vcState.cancelRef = { cancelled: false };
+        vcEls.cancelBtn.hidden = false;
+        vcEls.progress.style.width = '0%';
+        renderVcQueue();
+        try {
+          let doneCount = 0;
+          let usedFallback = false;
+          for (const item of targets) {
+            if (vcState.cancelRef.cancelled) break;
+            item.status = 'CONVERTING';
+            renderVcQueue();
+            try {
+              const res = await convertVcItem(item);
+              if (res) {
+                doneCount++;
+                if (res.fallbackUsed) usedFallback = true;
+                if (batchMode && targets.length > 1) {
+                  triggerBlobDownload(res.blob, res.outName);
+                }
+              }
+            } catch (err) {
+              item.status = 'ERROR';
+              showToast(`${item.name}: ${err.message}`, 'error');
+            }
+            renderVcQueue();
+          }
+          const active = getActiveVcItem();
+          if (active && active.outBlob) {
+            vcEls.resultBar.hidden = false;
+            vcEls.resultMeta.textContent = `READY: ${active.outName} (${formatBytesHuman(active.outBlob.size)})${usedFallback ? ' [WebM fallback]' : ''}`;
+          }
+          if (vcState.cancelRef.cancelled) {
+            showToast('Conversion cancelled.', 'info');
+          } else if (doneCount > 0) {
+            showToast(`Converted ${doneCount} file${doneCount === 1 ? '' : 's'} locally.${usedFallback ? ' Browser recorded WebM fallback.' : ''}`, 'success');
+          }
+        } finally {
+          vcState.busy = false;
+          vcEls.cancelBtn.hidden = true;
+          vcEls.progress.style.width = '100%';
+          renderVcQueue();
+        }
+      }
+
+      // Extract Audio (WAV PCM-16 instant via decodeAudioData, or WebM Opus via MediaRecorder)
+      async function runVcExtractAudio() {
+        const item = getActiveVcItem();
+        if (!item || vcState.busy) return;
+        vcState.busy = true;
+        renderVcQueue();
+        vcEls.audioStatus.textContent = `Decoding audio track from ${item.name}...`;
+        try {
+          const fmt = vcEls.audioFmt.value;
+          const gainScalar = (Number(vcEls.audioGain.value) || 100) / 100;
+          const base = item.name.replace(/\.[^.]+$/, '');
+          if (fmt === 'wav') {
+            const arrBuf = await item.file.arrayBuffer();
+            const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
+            let audioBuf;
+            try {
+              audioBuf = await decodeCtx.decodeAudioData(arrBuf.slice(0));
+            } finally {
+              try { await decodeCtx.close(); } catch (_err) {}
+            }
+            const targetRate = Number(vcEls.wavRate.value) || 44100;
+            const targetCh = Number(vcEls.wavCh.value) || 2;
+            const lengthFrames = Math.max(1, Math.ceil(audioBuf.duration * targetRate));
+            const offline = new OfflineAudioContext(targetCh, lengthFrames, targetRate);
+            const src = offline.createBufferSource();
+            src.buffer = audioBuf;
+            const gain = offline.createGain();
+            gain.gain.value = gainScalar;
+            src.connect(gain);
+            gain.connect(offline.destination);
+            src.start(0);
+            const rendered = await offline.startRendering();
+            const chArrays = [];
+            for (let c = 0; c < rendered.numberOfChannels; c++) chArrays.push(rendered.getChannelData(c));
+            const wavBytes = encodeWavPCM16(chArrays, rendered.sampleRate);
+            const blob = new Blob([wavBytes], { type: 'audio/wav' });
+            if (vcState.audioUrl) URL.revokeObjectURL(vcState.audioUrl);
+            vcState.audioBlob = blob;
+            vcState.audioUrl = URL.createObjectURL(blob);
+            vcState.audioName = `${base}_audio.wav`;
+            vcEls.audioPlayer.src = vcState.audioUrl;
+            vcEls.audioPlayer.hidden = false;
+            vcEls.downloadAudioBtn.disabled = false;
+            vcEls.audioStatus.textContent = `Extracted ${vcState.audioName} — ${rendered.sampleRate} Hz, ${targetCh}ch PCM16 (${formatBytesHuman(blob.size)})`;
+            showToast('WAV audio extracted locally.', 'success');
+          } else {
+            const picked = pickConverterMime('audio-webm');
+            if (!picked) throw new Error('Audio-only WebM MediaRecorder is not supported in this browser.');
+            const workVideo = document.createElement('video');
+            workVideo.src = item.url;
+            workVideo.playsInline = true;
+            await waitForVideoEvent(workVideo, 'loadedmetadata');
+            const audioCtx = new AudioContext();
+            const src = audioCtx.createMediaElementSource(workVideo);
+            const gain = audioCtx.createGain();
+            gain.gain.value = gainScalar;
+            const dest = audioCtx.createMediaStreamDestination();
+            src.connect(gain);
+            gain.connect(dest);
+            const chunks = [];
+            const rec = new MediaRecorder(dest.stream, { mimeType: picked.mime });
+            rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+            const stopped = new Promise((r) => { rec.onstop = r; });
+            rec.start(250);
+            try {
+              await workVideo.play();
+              await waitForVideoEvent(workVideo, 'ended');
+            } finally {
+              if (rec.state !== 'inactive') rec.stop();
+              await stopped;
+              try { await audioCtx.close(); } catch (_err) {}
+            }
+            const blob = new Blob(chunks, { type: picked.mime });
+            if (vcState.audioUrl) URL.revokeObjectURL(vcState.audioUrl);
+            vcState.audioBlob = blob;
+            vcState.audioUrl = URL.createObjectURL(blob);
+            vcState.audioName = `${base}_audio.webm`;
+            vcEls.audioPlayer.src = vcState.audioUrl;
+            vcEls.audioPlayer.hidden = false;
+            vcEls.downloadAudioBtn.disabled = false;
+            vcEls.audioStatus.textContent = `Extracted ${vcState.audioName} (${formatBytesHuman(blob.size)})`;
+            showToast('WebM Opus audio extracted locally.', 'success');
+          }
+        } catch (err) {
+          vcEls.audioStatus.textContent = `Audio extraction error: ${err.message}`;
+          showToast(`Audio extraction failed: ${err.message}`, 'error');
+        } finally {
+          vcState.busy = false;
+          renderVcQueue();
+        }
+      }
+
+      // Video -> Animated GIF89a (pure offline JS)
+      async function runVcMakeGif() {
+        const item = getActiveVcItem();
+        if (!item || vcState.busy) return;
+        vcState.busy = true;
+        renderVcQueue();
+        vcEls.gifProgress.style.width = '0%';
+        try {
+          const start = Math.max(0, Math.min(item.duration, Number(vcEls.gifStart.value) || 0));
+          const dur = Math.max(0.4, Math.min(15, Number(vcEls.gifDur.value) || 4, Math.max(0.4, item.duration - start)));
+          const fps = Math.max(4, Math.min(15, Number(vcEls.gifFps.value) || 10));
+          const targetW = Math.max(120, Math.min(640, Number(vcEls.gifWidth.value) || 480));
+          const targetH = Math.max(60, Math.round((item.height * targetW) / item.width));
+          const totalFrames = Math.max(2, Math.min(180, Math.floor(dur * fps)));
+
+          const workVideo = document.createElement('video');
+          workVideo.src = item.url;
+          workVideo.muted = true;
+          workVideo.playsInline = true;
+          await waitForVideoEvent(workVideo, 'loadedmetadata');
+
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          const frames = [];
+
+          vcEls.gifStatus.textContent = `Capturing ${totalFrames} frames (${targetW}×${targetH} @ ${fps} fps)...`;
+          for (let i = 0; i < totalFrames; i++) {
+            const t = Math.min(item.duration - 0.02, start + i / fps);
+            workVideo.currentTime = Math.max(0, t);
+            await waitForVideoEvent(workVideo, 'seeked');
+            ctx.drawImage(workVideo, 0, 0, targetW, targetH);
+            frames.push(ctx.getImageData(0, 0, targetW, targetH).data);
+            vcEls.gifProgress.style.width = `${(((i + 1) / totalFrames) * 85).toFixed(1)}%`;
+          }
+
+          vcEls.gifStatus.textContent = `Encoding GIF89a (${totalFrames} frames)...`;
+          const gifBytes = encodeGif89a(frames, targetW, targetH, Math.round(100 / fps));
+          const blob = new Blob([gifBytes], { type: 'image/gif' });
+          if (vcState.gifUrl) URL.revokeObjectURL(vcState.gifUrl);
+          vcState.gifBlob = blob;
+          vcState.gifUrl = URL.createObjectURL(blob);
+          vcState.gifName = `${item.name.replace(/\.[^.]+$/, '')}.gif`;
+          vcEls.gifPreview.src = vcState.gifUrl;
+          vcEls.gifPreview.hidden = false;
+          vcEls.downloadGifBtn.disabled = false;
+          vcEls.gifProgress.style.width = '100%';
+          vcEls.gifStatus.textContent = `Encoded ${vcState.gifName} — ${targetW}×${targetH} | ${totalFrames} frames | ${formatBytesHuman(blob.size)}`;
+          showToast('Animated GIF89a generated locally.', 'success');
+        } catch (err) {
+          vcEls.gifStatus.textContent = `GIF error: ${err.message}`;
+          showToast(`GIF generation failed: ${err.message}`, 'error');
+        } finally {
+          vcState.busy = false;
+          renderVcQueue();
+        }
+      }
+
+      // Frame Extractor (single or 6-keyframe strip) + Send to Super-Res 2x
+      async function extractVcFrames(count) {
+        const item = getActiveVcItem();
+        if (!item || vcState.busy) return;
+        vcState.busy = true;
+        renderVcQueue();
+        vcEls.framesGrid.innerHTML = '';
+        try {
+          const workVideo = document.createElement('video');
+          workVideo.src = item.url;
+          workVideo.muted = true;
+          workVideo.playsInline = true;
+          await waitForVideoEvent(workVideo, 'loadedmetadata');
+          const canvas = document.createElement('canvas');
+          canvas.width = item.width;
+          canvas.height = item.height;
+          const ctx = canvas.getContext('2d');
+          const times = count === 1
+            ? [Math.min(item.duration, Math.max(0, vcEls.video.currentTime || 0))]
+            : Array.from({ length: count }, (_, i) => (item.duration * (i + 0.5)) / count);
+
+          for (let i = 0; i < times.length; i++) {
+            workVideo.currentTime = Math.max(0, Math.min(item.duration - 0.02, times[i]));
+            await waitForVideoEvent(workVideo, 'seeked');
+            ctx.drawImage(workVideo, 0, 0, item.width, item.height);
+            const dataUrl = canvas.toDataURL('image/png');
+            const label = formatTimecode(times[i]);
+            const fname = `${item.name.replace(/\.[^.]+$/, '')}_frame_${i + 1}.png`;
+            const card = document.createElement('div');
+            card.className = 'vc-frame-card';
+            const imgEl = document.createElement('img');
+            imgEl.src = dataUrl;
+            imgEl.alt = `Frame at ${label}`;
+            const meta = document.createElement('div');
+            meta.style.cssText = 'font-family:var(--font-mono);font-size:0.68rem;color:var(--ink-muted);';
+            meta.textContent = label;
+            const acts = document.createElement('div');
+            acts.style.cssText = 'display:flex;gap:4px;';
+            const dl = document.createElement('button');
+            dl.type = 'button';
+            dl.className = 'btn-chamfer btn-sm';
+            dl.style.flex = '1';
+            dl.textContent = 'PNG';
+            dl.addEventListener('click', () => {
+              const a = document.createElement('a');
+              a.href = dataUrl;
+              a.download = fname;
+              a.click();
+            });
+            const srBtn = document.createElement('button');
+            srBtn.type = 'button';
+            srBtn.className = 'btn-chamfer btn-primary btn-sm';
+            srBtn.style.flex = '1';
+            srBtn.textContent = '2× SR';
+            srBtn.addEventListener('click', () => {
+              const img = new Image();
+              img.onload = () => {
+                activateTool('superres', true);
+                loadImageIntoSuperRes(img, fname, null);
+                showToast(`Sent frame (${label}) to Super-Res 2×.`, 'success');
+              };
+              img.src = dataUrl;
+            });
+            acts.append(dl, srBtn);
+            card.append(imgEl, meta, acts);
+            vcEls.framesGrid.appendChild(card);
+          }
+          showToast(`Extracted ${times.length} PNG frame${times.length === 1 ? '' : 's'}.`, 'success');
+        } catch (err) {
+          showToast(`Frame extraction failed: ${err.message}`, 'error');
+        } finally {
+          vcState.busy = false;
+          renderVcQueue();
+        }
+      }
+
+      // Subtitle Converter
+      function runVcSubtitleConvert() {
+        const src = vcEls.subIn.value;
+        if (!src.trim()) {
+          vcEls.subOut.value = '';
+          vcEls.subMeta.innerHTML = 'DETECTED <strong>NONE</strong>';
+          vcEls.subCopyBtn.disabled = true;
+          vcEls.subDownloadBtn.disabled = true;
+          return;
+        }
+        const res = convertSubtitles(src, vcEls.subTarget.value, {
+          shiftMs: Number(vcEls.subShift.value) || 0,
+          stripFormatting: vcEls.subStrip.checked
+        });
+        vcEls.subOut.value = res.output;
+        vcEls.subMeta.innerHTML = `DETECTED <strong>${res.detectedFormat.toUpperCase()} &bull; ${res.count} CUES</strong>`;
+        const hasOut = Boolean(res.output);
+        vcEls.subCopyBtn.disabled = !hasOut;
+        vcEls.subDownloadBtn.disabled = !hasOut;
+      }
+
+      // Event Listeners
+      vcEls.uploadBtn.addEventListener('click', () => vcEls.fileInput.click());
+      function extractDroppedFiles(e) {
+        const dt = e && e.dataTransfer;
+        if (!dt) return [];
+        if (dt.files && dt.files.length > 0) return Array.from(dt.files);
+        if (dt.items && dt.items.length > 0) {
+          const out = [];
+          for (const item of Array.from(dt.items)) {
+            if (item.kind === 'file') {
+              const f = item.getAsFile();
+              if (f) out.push(f);
+            }
+          }
+          return out;
+        }
+        return [];
+      }
+
+      function hasDraggedFiles(e) {
+        const dt = e && e.dataTransfer;
+        if (!dt) return false;
+        if (dt.types && Array.from(dt.types).includes('Files')) return true;
+        return Boolean(dt.files && dt.files.length > 0);
+      }
+
+      function bindFileDropTarget(el, onFiles, activeClass = 'is-dragover') {
+        if (!el) return;
+        let depth = 0;
+        el.addEventListener('dragenter', (e) => {
+          if (!hasDraggedFiles(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          depth++;
+          el.classList.add(activeClass);
+        });
+        el.addEventListener('dragover', (e) => {
+          if (!hasDraggedFiles(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          el.classList.add(activeClass);
+        });
+        el.addEventListener('dragleave', (e) => {
+          if (!hasDraggedFiles(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          depth = Math.max(0, depth - 1);
+          if (depth === 0) el.classList.remove(activeClass);
+        });
+        el.addEventListener('drop', (e) => {
+          if (!hasDraggedFiles(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          depth = 0;
+          el.classList.remove(activeClass);
+          const files = extractDroppedFiles(e);
+          if (files.length > 0) onFiles(files);
+        });
+      }
+
+      // Prevent accidental browser navigation when dropping files anywhere in the window
+      window.addEventListener('dragover', (e) => {
+        if (hasDraggedFiles(e)) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        }
+      });
+      window.addEventListener('drop', (e) => {
+        if (hasDraggedFiles(e)) e.preventDefault();
+      });
+
+      // Wire all 4 Video modules (both dedicated dropzones and entire module sections)
+      const vtrimDropzone = document.getElementById('vtrim-dropzone');
+      const vmergeDropzone = document.getElementById('vmerge-dropzone');
+      const vcropDropzone = document.getElementById('vcrop-dropzone');
+
+      if (vtrimDropzone) {
+        vtrimDropzone.addEventListener('click', () => vtrimEls.fileInput.click());
+        vtrimDropzone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); vtrimEls.fileInput.click(); } });
+        bindFileDropTarget(vtrimDropzone, (files) => loadFileIntoVtrim(files[0]), 'is-dragover');
+      }
+      bindFileDropTarget(document.getElementById('view-vtrim'), (files) => loadFileIntoVtrim(files[0]), 'is-dragover');
+
+      if (vmergeDropzone) {
+        vmergeDropzone.addEventListener('click', () => vmergeEls.fileInput.click());
+        vmergeDropzone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); vmergeEls.fileInput.click(); } });
+        bindFileDropTarget(vmergeDropzone, (files) => addFilesToVmerge(files), 'is-dragover');
+      }
+      bindFileDropTarget(document.getElementById('view-vmerge'), (files) => addFilesToVmerge(files), 'is-dragover');
+
+      if (vcropDropzone) {
+        vcropDropzone.addEventListener('click', () => vcropEls.fileInput.click());
+        vcropDropzone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); vcropEls.fileInput.click(); } });
+        bindFileDropTarget(vcropDropzone, (files) => loadFileIntoVcrop(files[0]), 'is-dragover');
+      }
+      bindFileDropTarget(document.getElementById('view-vcrop'), (files) => loadFileIntoVcrop(files[0]), 'is-dragover');
+
+      async function handleVcDroppedFiles(files) {
+        const subRe = /\.(srt|vtt|ass|ssa|sbv|txt)$/i;
+        const subFile = files.find((f) => subRe.test(f.name));
+        if (subFile && (vcState.activeTab === 'subs' || files.every((f) => subRe.test(f.name)))) {
+          setVcTab('subs');
+          vcState.subSourceName = subFile.name.replace(/\.[^.]+$/, '');
+          vcEls.subIn.value = await subFile.text();
+          runVcSubtitleConvert();
+          showToast(`Loaded subtitle file: ${subFile.name}`, 'success');
+          return;
+        }
+        await addVcFiles(files);
+      }
+
+      vcEls.dropzone.addEventListener('click', () => vcEls.fileInput.click());
+      vcEls.dropzone.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); vcEls.fileInput.click(); }
+      });
+      bindFileDropTarget(vcEls.dropzone, handleVcDroppedFiles, 'drag-over');
+      bindFileDropTarget(document.getElementById('view-vconvert'), handleVcDroppedFiles, 'is-dragover');
+      vcEls.fileInput.addEventListener('change', async () => {
+        await addVcFiles(vcEls.fileInput.files);
+        vcEls.fileInput.value = '';
+      });
+
+      vcEls.hubCats.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-vc-cat]');
+        if (!btn) return;
+        vcState.hubCat = btn.dataset.vcCat;
+        vcEls.hubCats.querySelectorAll('.cat-pill').forEach((b) => b.classList.toggle('active', b === btn));
+        renderVcPairHub();
+      });
+      vcEls.hubSearch.addEventListener('input', () => {
+        vcState.hubQuery = vcEls.hubSearch.value;
+        renderVcPairHub();
+      });
+      vcEls.subtabs.forEach((btn) => btn.addEventListener('click', () => setVcTab(btn.dataset.vcTab)));
+
+      [vcEls.formatSelect, vcEls.qualitySelect, vcEls.targetMb, vcEls.resSelect, vcEls.fpsSelect, vcEls.audioMode, vcEls.gainRange, vcEls.audioGain].forEach((el) => {
+        el.addEventListener('input', syncVcEstimates);
+        el.addEventListener('change', syncVcEstimates);
+      });
+      document.querySelectorAll('.vc-mb-preset').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vcEls.qualitySelect.value = 'fitsize';
+          vcEls.targetMb.value = btn.dataset.mb;
+          syncVcEstimates();
+        });
+      });
+
+      vcEls.convertBtn.addEventListener('click', () => runVcConversion(false));
+      vcEls.batchBtn.addEventListener('click', () => runVcConversion(true));
+      vcEls.cancelBtn.addEventListener('click', () => { vcState.cancelRef.cancelled = true; });
+      vcEls.downloadBtn.addEventListener('click', () => {
+        const item = getActiveVcItem();
+        if (item && item.outBlob) triggerBlobDownload(item.outBlob, item.outName);
+      });
+      vcEls.sendTrimBtn.addEventListener('click', async () => {
+        const item = getActiveVcItem();
+        if (!item) return;
+        const f = item.outBlob ? new File([item.outBlob], item.outName, { type: item.outBlob.type }) : item.file;
+        activateTool('vtrim', true);
+        await loadFileIntoVtrim(f);
+        showToast(`Loaded ${f.name} into Video Trimmer.`, 'success');
+      });
+      vcEls.sendCropBtn.addEventListener('click', async () => {
+        const item = getActiveVcItem();
+        if (!item) return;
+        const f = item.outBlob ? new File([item.outBlob], item.outName, { type: item.outBlob.type }) : item.file;
+        activateTool('vcrop', true);
+        await loadFileIntoVcrop(f);
+        showToast(`Loaded ${f.name} into Video Cropper.`, 'success');
+      });
+
+      vcEls.extractAudioBtn.addEventListener('click', runVcExtractAudio);
+      vcEls.downloadAudioBtn.addEventListener('click', () => {
+        if (vcState.audioBlob) triggerBlobDownload(vcState.audioBlob, vcState.audioName);
+      });
+
+      vcEls.makeGifBtn.addEventListener('click', runVcMakeGif);
+      vcEls.downloadGifBtn.addEventListener('click', () => {
+        if (vcState.gifBlob) triggerBlobDownload(vcState.gifBlob, vcState.gifName);
+      });
+      vcEls.grabFrameBtn.addEventListener('click', () => extractVcFrames(1));
+      vcEls.grabStripBtn.addEventListener('click', () => extractVcFrames(6));
+
+      vcEls.subUploadBtn.addEventListener('click', () => vcEls.subFile.click());
+      vcEls.subFile.addEventListener('change', async () => {
+        const f = vcEls.subFile.files && vcEls.subFile.files[0];
+        if (!f) return;
+        vcState.subSourceName = f.name.replace(/\.[^.]+$/, '');
+        vcEls.subIn.value = await f.text();
+        runVcSubtitleConvert();
+        vcEls.subFile.value = '';
+      });
+      [vcEls.subIn, vcEls.subTarget, vcEls.subShift, vcEls.subStrip].forEach((el) => {
+        el.addEventListener('input', runVcSubtitleConvert);
+        el.addEventListener('change', runVcSubtitleConvert);
+      });
+      vcEls.subSampleBtn.addEventListener('click', () => {
+        vcState.subSourceName = 'sample_captions';
+        vcEls.subIn.value = '1\n00:00:01,000 --> 00:00:03,500\n<i>4NDR0SUITE</i> local subtitle engine.\n\n2\n00:00:04,000 --> 00:00:06,250\nZero upload. Instant SRT, VTT, ASS, and SBV conversion.';
+        runVcSubtitleConvert();
+      });
+      vcEls.subCopyBtn.addEventListener('click', async () => {
+        if (!vcEls.subOut.value) return;
+        try {
+          await navigator.clipboard.writeText(vcEls.subOut.value);
+          showToast('Converted subtitles copied.', 'success');
+        } catch (_err) {
+          showToast('Clipboard write blocked.', 'error');
+        }
+      });
+      vcEls.subDownloadBtn.addEventListener('click', () => {
+        if (!vcEls.subOut.value) return;
+        const ext = vcEls.subTarget.value;
+        const blob = new Blob([vcEls.subOut.value], { type: 'text/plain;charset=utf-8' });
+        triggerBlobDownload(blob, `${vcState.subSourceName}.${ext}`);
+      });
+
+      vcEls.resetBtn.addEventListener('click', () => {
+        vcState.cancelRef.cancelled = true;
+        vcState.queue.forEach((q) => URL.revokeObjectURL(q.url));
+        vcState.queue = [];
+        vcState.activeId = null;
+        vcEls.video.removeAttribute('src');
+        vcEls.video.load();
+        vcEls.meta.textContent = 'No video loaded. Local conversion runs in-browser with zero upload and no watermark.';
+        vcEls.progress.style.width = '0%';
+        vcEls.resultBar.hidden = true;
+        if (vcState.audioUrl) URL.revokeObjectURL(vcState.audioUrl);
+        vcState.audioBlob = null; vcState.audioUrl = null;
+        vcEls.audioPlayer.hidden = true; vcEls.downloadAudioBtn.disabled = true;
+        if (vcState.gifUrl) URL.revokeObjectURL(vcState.gifUrl);
+        vcState.gifBlob = null; vcState.gifUrl = null;
+        vcEls.gifPreview.hidden = true; vcEls.downloadGifBtn.disabled = true;
+        vcEls.framesGrid.innerHTML = '';
+        vcEls.subIn.value = ''; vcEls.subOut.value = '';
+        runVcSubtitleConvert();
+        renderVcQueue();
+        syncVcEstimates();
+        showToast('Video Converter reset.', 'info');
+      });
+
+      renderVcPairHub();
+      renderVcQueue();
+      syncVcEstimates();
 
       /* =====================================================================
        * 16. INITIALIZE SUITE
