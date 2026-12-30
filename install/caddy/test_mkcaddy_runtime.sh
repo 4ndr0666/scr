@@ -16,6 +16,7 @@ fail_case() { printf '[FAIL] %s\n' "$1"; ((++fail)); }
 # 1. Password rotation under set -C succeeds atomically
 t1="$TMP_ROOT/t1"
 mkdir -p "$t1"
+# shellcheck disable=SC2016
 printf '$2b$12$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$t1/.svp_auth.hash"
 set +e
 sh "$MKCADDY" -n -V -p svp-gateway -W "RotatedPass123!" "$t1" >/dev/null 2>&1
@@ -113,6 +114,7 @@ else
 fi
 
 # 8. md_viewer/Caddyfile hardened to spec
+# shellcheck disable=SC2016
 if grep -q 'admin off' "$MD_CADDYFILE" \
    && grep -q 'bind 127.0.0.1' "$MD_CADDYFILE" \
    && grep -q 'hide ' "$MD_CADDYFILE" \
@@ -152,6 +154,94 @@ if [[ "$rc10" -eq 0 ]] && [[ ! -f "$t10/svp-ui/index.html" ]]; then
     pass_case "-N skips custom WebUI deployment and proxies native SVPlayer WebUI"
 else
     fail_case "-N did not skip custom WebUI deployment (rc=$rc10)"
+fi
+
+# 11. dispatch_caddy run #2 idempotency under set -C (noclobber)
+t11="$TMP_ROOT/t11"
+mkdir -p "$t11/bin" "$t11/out" "$t11/cache/svp"
+cat > "$t11/bin/caddy" <<'CADDY_MOCK'
+#!/usr/bin/env sh
+case "${1:-}" in
+    validate) exit 0 ;;
+    run) sleep 30 ;;
+    *) exit 0 ;;
+esac
+CADDY_MOCK
+cat > "$t11/bin/curl" <<'CURL_MOCK'
+#!/usr/bin/env sh
+printf '200'
+CURL_MOCK
+chmod +x "$t11/bin/caddy" "$t11/bin/curl"
+printf 'stale-log\n' > "$t11/cache/svp/caddy-3011.log"
+printf 'stale-cfg\n' > "$t11/cache/svp/caddy-3011.cfg"
+set +e
+PATH="$t11/bin:$PATH" XDG_CACHE_HOME="$t11/cache" CADDY_BIN="$t11/bin/caddy" \
+    sh "$MKCADDY" -n -V -R -p file-browser -a :3011 "$t11/out" >/dev/null 2>&1
+rc11_a=$?
+PATH="$t11/bin:$PATH" XDG_CACHE_HOME="$t11/cache" CADDY_BIN="$t11/bin/caddy" \
+    sh "$MKCADDY" -n -V -R -p file-browser -a :3011 "$t11/out" >/dev/null 2>&1
+rc11_b=$?
+set -e
+t11_pid="$(cat "$t11/cache/svp/caddy-3011.pid" 2>/dev/null || true)"
+if [[ -n "$t11_pid" ]]; then kill "$t11_pid" 2>/dev/null || true; fi
+if [[ "$rc11_a" -eq 0 ]] && [[ "$rc11_b" -eq 0 ]] && [[ -n "$t11_pid" ]] && grep -q 'Caddyfile' "$t11/cache/svp/caddy-3011.cfg"; then
+    pass_case "dispatch_caddy run #2 succeeds under set -C without noclobber failure"
+else
+    fail_case "dispatch_caddy run #2 failed under set -C (rc1=$rc11_a rc2=$rc11_b)"
+fi
+
+# 12. dispatch_caddy probes SITE_BIND host and cleans up zombie PID on health-check failure
+t12="$TMP_ROOT/t12"
+mkdir -p "$t12/bin" "$t12/out" "$t12/cache/svp"
+cat > "$t12/bin/caddy" <<'CADDY_MOCK'
+#!/usr/bin/env sh
+case "${1:-}" in
+    validate) exit 0 ;;
+    run) sleep 30 ;;
+    *) exit 0 ;;
+esac
+CADDY_MOCK
+cat > "$t12/bin/curl" <<CURL_MOCK
+#!/usr/bin/env sh
+for arg in "\$@"; do
+    case "\$arg" in
+        http://*) printf '%s\n' "\$arg" >> "$t12/urls.log" ;;
+    esac
+done
+printf '000'
+CURL_MOCK
+chmod +x "$t12/bin/caddy" "$t12/bin/curl"
+set +e
+PATH="$t12/bin:$PATH" XDG_CACHE_HOME="$t12/cache" CADDY_BIN="$t12/bin/caddy" \
+    sh "$MKCADDY" -n -V -R -p file-browser -a :3012 -b 192.0.2.55 "$t12/out" >/dev/null 2>&1
+rc12=$?
+set -e
+if [[ "$rc12" -ne 0 ]] \
+   && grep -q 'http://192.0.2.55:3012/' "$t12/urls.log" \
+   && [[ ! -e "$t12/cache/svp/caddy-3012.pid" ]]; then
+    pass_case "dispatch_caddy probes SITE_BIND IP and removes PID file on health-check failure"
+else
+    fail_case "dispatch_caddy bind-aware probe or failure cleanup failed (rc=$rc12)"
+fi
+
+# 13. svp-gateway @atv_media includes extended media globs, .m3u/.m3u8 MIME headers, and deduplicated remote_ip
+t13="$TMP_ROOT/t13"
+mkdir -p "$t13"
+set +e
+sh "$MKCADDY" -n -V -p svp-gateway -u 127.0.0.1:80 -W "MimePass123!" "$t13" >/dev/null 2>&1
+rc13=$?
+set -e
+t13_rip_line="$(grep 'remote_ip ' "$t13/Caddyfile" || true)"
+t13_dup_count="$(printf '%s\n' "$t13_rip_line" | tr ' ' '\n' | grep -c '^127\.0\.0\.1$' || true)"
+if [[ "$rc13" -eq 0 ]] \
+   && grep -q 'Content-Type "audio/x-mpegurl; charset=utf-8"' "$t13/Caddyfile" \
+   && grep -q 'Content-Type "application/vnd.apple.mpegurl"' "$t13/Caddyfile" \
+   && grep -q '\*.webm' "$t13/Caddyfile" \
+   && grep -q '\*.vtt' "$t13/Caddyfile" \
+   && [[ "$t13_dup_count" -eq 1 ]]; then
+    pass_case "svp-gateway emits .m3u/.m3u8 MIME headers, extended media globs, and deduplicated remote_ip"
+else
+    fail_case "svp-gateway MIME/glob/dedup check failed (rc=$rc13 dup=$t13_dup_count)"
 fi
 
 printf 'mkcaddy v3.4.0 runtime proof: %d passed, %d failed\n' "$pass" "$fail"

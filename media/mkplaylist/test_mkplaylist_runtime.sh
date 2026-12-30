@@ -154,5 +154,58 @@ else
     fail_case "mpv-playlistmanager .m3u ingestion check failed"
 fi
 
+# 10. SVP_HOST and SVP_CADDY_PORT env alignment + *.m3u8 MIME header
+t10="$TMP_ROOT/t10"
+mkdir -p "$t10"
+touch "$t10/stream.mp4"
+set +e
+SVP_HOST="http://192.0.2.211" SVP_CADDY_PORT="3456" \
+    sh "$MKPLAYLIST" -n -V -c "$t10" >/dev/null 2>&1
+rc10=$?
+set -e
+if [[ "$rc10" -eq 0 ]] \
+   && grep -q '^:3456 {' "$t10/Caddyfile" \
+   && grep -q 'reverse_proxy 192.0.2.211:80' "$t10/Caddyfile" \
+   && grep -q 'Content-Type "application/vnd.apple.mpegurl"' "$t10/Caddyfile"; then
+    pass_case "SVP_HOST/SVP_CADDY_PORT env defaults and *.m3u8 MIME header applied"
+else
+    fail_case "SVP_HOST/SVP_CADDY_PORT or *.m3u8 MIME check failed (rc=$rc10)"
+fi
+
+# 11. -S bind-aware health-check probes -b IP and cleans up PID on failure
+t11="$TMP_ROOT/t11"
+mkdir -p "$t11/bin" "$t11/media" "$t11/cache/svp"
+touch "$t11/media/clip.mp4"
+cat > "$t11/bin/caddy" <<'CADDY_MOCK'
+#!/usr/bin/env sh
+case "${1:-}" in
+    adapt|validate) exit 0 ;;
+    run) sleep 30 ;;
+    *) exit 0 ;;
+esac
+CADDY_MOCK
+cat > "$t11/bin/curl" <<CURL_MOCK
+#!/usr/bin/env sh
+for arg in "\$@"; do
+    case "\$arg" in
+        http://*) printf '%s\n' "\$arg" >> "$t11/urls.log" ;;
+    esac
+done
+exit 7
+CURL_MOCK
+chmod +x "$t11/bin/caddy" "$t11/bin/curl"
+set +e
+PATH="$t11/bin:$PATH" XDG_CACHE_HOME="$t11/cache" CADDY_BIN="$t11/bin/caddy" \
+    sh "$MKPLAYLIST" -n -V -S -a :3021 -b 192.0.2.66 -u http://192.0.2.66:3021 "$t11/media" >/dev/null 2>&1
+rc11=$?
+set -e
+if [[ "$rc11" -ne 0 ]] \
+   && grep -q 'http://192.0.2.66:3021/playlist.m3u' "$t11/urls.log" \
+   && [[ ! -e "$t11/cache/svp/caddy-3021.pid" ]]; then
+    pass_case "-S probes -b bind IP and removes PID file on health-check failure"
+else
+    fail_case "-S bind-aware health-check or failure cleanup failed (rc=$rc11)"
+fi
+
 printf 'mkplaylist v3.4.0 runtime proof: %d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
