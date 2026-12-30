@@ -250,6 +250,7 @@ mkdir -p "$t10/mkc" "$t10/mkp"
 touch "$t10/mkp/movie.mp4"
 sh "$MKCADDY" -n -V -p svp-gateway -u 192.0.2.211:80 -W "ParityPass123!" "$t10/mkc" >/dev/null 2>&1
 SVP_HOST="http://192.0.2.211" sh "$MKPLAYLIST" -n -V -c "$t10/mkp" >/dev/null 2>&1
+# shellcheck disable=SC2016
 if grep -q '^:3000 {' "$t10/mkc/Caddyfile" \
    && grep -q '^:3000 {' "$t10/mkp/Caddyfile" \
    && grep -q 'handle /r/\*' "$t10/mkc/Caddyfile" \

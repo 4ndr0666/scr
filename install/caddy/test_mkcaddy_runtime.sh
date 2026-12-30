@@ -16,6 +16,7 @@ fail_case() { printf '[FAIL] %s\n' "$1"; ((++fail)); }
 # 1. Password rotation under set -C succeeds atomically
 t1="$TMP_ROOT/t1"
 mkdir -p "$t1"
+# shellcheck disable=SC2016
 printf '$2b$12$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$t1/.svp_auth.hash"
 set +e
 sh "$MKCADDY" -n -V -p svp-gateway -W "RotatedPass123!" "$t1" >/dev/null 2>&1
@@ -113,6 +114,7 @@ else
 fi
 
 # 8. md_viewer/Caddyfile hardened to spec
+# shellcheck disable=SC2016
 if grep -q 'admin off' "$MD_CADDYFILE" \
    && grep -q 'bind 127.0.0.1' "$MD_CADDYFILE" \
    && grep -q 'hide ' "$MD_CADDYFILE" \
