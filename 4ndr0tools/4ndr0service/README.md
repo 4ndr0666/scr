@@ -1070,6 +1070,7 @@ bash test/node_nvm_runtime.sh
 bash test/parallel_runtime.sh
 bash test/path_resolution_runtime.sh
 bash test/prunesys_runtime.sh
+bash test/prunesys_perl_runtime.sh
 bash test/purge_runtime.sh
 bash test/run_bounded_runtime.sh
 bash test/settings_runtime.sh
@@ -1077,6 +1078,16 @@ bash test/source_safety_runtime.sh
 bash test/verify_environment_runtime.sh
 bash test/pipx_inventory_runtime.sh
 ```
+
+
+### `prunesys` Perl Stale-ABI & CPAN Sanitation (Arch Linux)
+
+`prunesys` includes a dry-run-by-default Arch Linux Perl ABI & CPAN `site_perl`/manpage sanitation pass (`--perl-only`, `--dry-run`, `--apply` / `--perl-apply`, `--help`):
+
+- **Dynamic ABI derivation**: derives active ABI from `LC_ALL=C perl -MConfig -e 'print $Config{archlib}'` normalized via `realpath -m`, failing closed on unexpected paths; skips cleanly (`rc=0`) if `perl`, `pacman`, or `/usr/lib/perl5` is absent.
+- **Package-owned stale ABI holds**: never auto-removes or auto-rebuilds pacman/AUR packages; reports `Install Reason`, `Required By`, `Optional For`, a Wayland-safe rebuild command (`env -u WAYLAND_DISPLAY <paru|yay> -S --rebuild <pkg>`), and `sudo pacman -Rns <pkg>` only when both `Required By` and `Optional For` are `None`.
+- **Manifest-before-delete & strict confinement**: reads all `*/.packlist` files before any unlink, confines targets strictly to `site_perl`, `$stale_dir`, `man1/*.1p*`, and `man3/*.3pm*` (rejecting `..`, out-of-scope paths, and symlinked-parent escapes), verifies ownership in chunks via `pacman -Qo`, and preserves `$stale_dir` on any partial failure so run #2 retries cleanly.
+- **Env toggles**: `PRUNESYS_PERL_PRUNE=1` (enable/disable), `PRUNESYS_PERL_APPLY=0` (dry-run default; `1` or `--apply` requires root), `PRUNESYS_PERL_FORCE_STALE=0` (`1` overrides non-metadata file holds), `PRUNESYS_PERL_PURGE_SITE_ORPHANS=0` (`1` purges unowned `site_perl`/man orphans absent from active `.packlist`s when zero stale dirs are held).
 
 ## 17.3 Shell syntax checks
 
