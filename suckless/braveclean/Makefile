@@ -1,30 +1,35 @@
-# Ψ-4ndr0666 Production Build System
-# Artifact: braveclean (Browser Sanitizer)
-# Version: 2.2.2 (Superset Release, hardened)
+CC       ?= cc
+PREFIX   ?= /usr/local
+BINDIR   ?= $(PREFIX)/bin
+DESTDIR  ?=
+CFLAGS   := -Wall -Wextra -Werror -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=500 -O3
+SANFLAGS := -Wall -Wextra -Werror -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=500 -fsanitize=address,undefined -g -O1
+LDFLAGS  := -lsqlite3
+TARGET   := braveclean
 
-CC = cc
-CFLAGS = -Wall -Wextra -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=500 -O3 -march=native
-LDFLAGS = -lsqlite3
-TARGET = braveclean
-SRC = braveclean.c
-PREFIX = /usr/local/bin
-
-.PHONY: all clean install uninstall
+.PHONY: all install uninstall asan test test-asan clean
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $(TARGET) $(SRC) $(LDFLAGS)
-	@echo "[+] Build complete: $(TARGET)"
-
-clean:
-	rm -f $(TARGET)
-	@echo "[+] Cleaned build artifacts."
+$(TARGET): braveclean.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 install: $(TARGET)
-	install -m 755 $(TARGET) $(PREFIX)/$(TARGET)
-	@echo "[+] Installed $(TARGET) to $(PREFIX)"
+	install -Dm755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
 
 uninstall:
-	rm -f $(PREFIX)/$(TARGET)
-	@echo "[+] Uninstalled $(TARGET)"
+	rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)"
+
+$(TARGET)-asan: braveclean.c
+	$(CC) $(SANFLAGS) $< -o $@ $(LDFLAGS)
+
+asan: $(TARGET)-asan
+
+test: $(TARGET)
+	python3 test_braveclean.py ./$(TARGET)
+
+test-asan: $(TARGET)-asan
+	python3 test_braveclean.py ./$(TARGET)-asan
+
+clean:
+	rm -f $(TARGET) $(TARGET)-asan

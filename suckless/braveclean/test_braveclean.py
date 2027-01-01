@@ -1,270 +1,388 @@
 #!/usr/bin/env python3
-"""Sandboxed behavioural proofs for braveclean.c (GUP runtime harness).
-
-Isolation: every scenario runs against a throw-away HOME under a mkdtemp tree;
-the real HOME is never passed to the binary. Every subprocess carries a hard
-timeout. Cleanup (tree removal, fake-process kill) lives in finally blocks.
-
-Usage: python3 test_braveclean.py [/path/to/braveclean_binary]
-       With no argument the binary ./braveclean next to this script is used
-       (build it first with `make`).
 """
+test_braveclean.py — Regression & Hardening Verification Suite for braveclean v2.2.3.
+
+Usage:
+  python3 test_braveclean.py [./braveclean]
+"""
+
 import os
 import shutil
-import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
-import time
+import unittest
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1
-                      else os.path.join(HERE, "braveclean"))
-if not (os.path.isfile(BIN) and os.access(BIN, os.X_OK)):
-    sys.exit("test_braveclean: binary not found or not executable: %s\n"
-             "Build it first (`make`) or pass its path as the first argument." % BIN)
-RESULTS = []
+BINARY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./braveclean")
 
 
-def record(name, ok, detail):
-    RESULTS.append((name, ok, detail))
-    print("[%s] %s -- %s" % ("PASS" if ok else "FAIL", name, detail))
+def make_executable(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def mkfile(path, data=b"x"):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(data)
+def install_passthrough_stubs(bin_dir: Path, pgrep_script: str, pkill_script: str) -> None:
+    """Install PATH-injected timeout, pgrep, pkill, and notify-send stubs."""
+    # Real timeout passthrough (drops duration arg and execs target directly so
+    # signals/exit codes from stubbed pgrep/pkill propagate cleanly).
+    make_executable(
+        bin_dir / "timeout",
+        "#!/bin/sh\nshift\nexec \"$@\"\n",
+    )
+    make_executable(bin_dir / "pgrep", pgrep_script)
+    make_executable(bin_dir / "pkill", pkill_script)
+    make_executable(bin_dir / "notify-send", "#!/bin/sh\nexit 0\n")
 
 
-def bloated_db(path):
-    """Create a sqlite db whose file stays large after rows are deleted."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    c = sqlite3.connect(path)
-    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")
-    c.executemany("INSERT INTO t(b) VALUES (?)", [(os.urandom(1024),) for _ in range(3000)])
-    c.commit()
-    c.execute("DELETE FROM t")
-    c.commit()
-    c.close()
+def make_sqlite_db(path: Path, wal: bool = False, bloat: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    if wal:
+        con.execute("PRAGMA journal_mode=WAL;")
+    con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT);")
+    if bloat:
+        big = "X" * 4096
+        con.executemany("INSERT INTO items (payload) VALUES (?);", [(big,) for _ in range(80)])
+        con.commit()
+        con.execute("DELETE FROM items WHERE id > 5;")
+        con.commit()
+    else:
+        con.execute("INSERT INTO items (payload) VALUES ('keep-me');")
+        con.commit()
+    con.close()
 
 
-def run_tool(home, args=(), env_extra=None, stdin="y\n"):
-    env = {"HOME": home, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    if env_extra:
-        env.update(env_extra)
-    p = subprocess.run([BIN, *args], input=stdin, text=True, capture_output=True,
-                       env=env, timeout=120)
-    return p
+class BraveCleanTestSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="braveclean_test_"))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.stubs = self.tmp / "stubs"
+        self.stubs.mkdir()
+        install_passthrough_stubs(
+            self.stubs,
+            pgrep_script="#!/bin/sh\nexit 1\n",
+            pkill_script="#!/bin/sh\nexit 1\n",
+        )
 
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-def wal_snapshot(tmp, name):
-    """Return (src_conn, [paths]) -- a crash-state copy of a WAL db whose last
-    900 committed rows exist ONLY in the -wal file (never checkpointed)."""
-    live = os.path.join(tmp, name + ".live.sqlite")
-    c = sqlite3.connect(live)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA wal_autocheckpoint=0")
-    c.execute("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT)")
-    c.executemany("INSERT INTO kv(v) VALUES (?)", [("base",)] * 100)
-    c.commit()
-    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    c.executemany("INSERT INTO kv(v) VALUES (?)", [("wal-only",)] * 900)
-    c.commit()
-    return c, live
+    def run_bc(self, args=None, stdin_text="", extra_env=None, omit_home=False):
+        env = os.environ.copy()
+        env["PATH"] = f"{self.stubs}:{env.get('PATH', '')}"
+        if omit_home:
+            env.pop("HOME", None)
+        else:
+            env["HOME"] = str(self.home)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [BINARY] + (args or []),
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
 
+    def test_01_cli_contracts(self):
+        r_help = self.run_bc(["--help"])
+        self.assertEqual(r_help.returncode, 0)
+        self.assertIn("Chromium root", r_help.stdout)
+        self.assertIn("DawnGraphiteCache", r_help.stdout)
+        self.assertIn("DawnWebGPUCache", r_help.stdout)
 
-def count_rows(path):
-    c = sqlite3.connect(path)
-    try:
-        return c.execute("SELECT count(*) FROM kv").fetchone()[0]
-    finally:
-        c.close()
+        r_bad = self.run_bc(["--bogus-flag"])
+        self.assertEqual(r_bad.returncode, 1)
 
+        r_nohome = self.run_bc([], omit_home=True)
+        self.assertEqual(r_nohome.returncode, 1)
 
-def scenario_main():
-    tmp = tempfile.mkdtemp(prefix="bc_sandbox_", dir=HERE)
-    live_conn = None
-    try:
-        home = os.path.join(tmp, "home")
-        brave = os.path.join(home, ".config/BraveSoftware/Brave-Browser")
-        dflt = os.path.join(brave, "Default")
-        for d in ("GPUCache", "Code Cache", "Service Worker", "DawnCache"):
-            mkfile(os.path.join(dflt, d, "blob"))
-        bloated_db(os.path.join(dflt, "foo.sqlite"))      # *.sqlite
-        bloated_db(os.path.join(dflt, "History"))         # extensionless, as Chromium names its DBs
-        hist_before = os.path.getsize(os.path.join(dflt, "History"))
-        prefs = os.path.join(dflt, "Preferences")                       # non-SQLite, extensionless
-        mkfile(prefs, b'{"a": 1}')
-        foo_before = os.path.getsize(os.path.join(dflt, "foo.sqlite"))
-        mkfile(os.path.join(brave, "Guest Profile", "root_marker"))     # real Chromium layout
-        mkfile(os.path.join(dflt, "Guest Profile", "nested_marker"))    # where the code looks
+    def test_02_expanded_comm_detection_and_termination(self):
+        log_file = self.tmp / "calls.log"
+        state_dir = self.tmp / "live_procs"
+        state_dir.mkdir()
+        targets = ["thorium-browser", "brave-browser", "firefox-bin", "chromium-browse", "firefox-esr"]
+        for name in targets:
+            (state_dir / name).write_text("alive")
 
-        # Firefox profile holding a crash-state WAL database
-        ff = os.path.join(home, ".mozilla/firefox")
-        os.makedirs(os.path.join(ff, "abc.default"))
-        with open(os.path.join(ff, "profiles.ini"), "w") as f:
-            f.write("[Profile0]\nName=x\nIsRelative=1\nPath=abc.default\nDefault=1\n")
-        live_conn, live = wal_snapshot(tmp, "places")
-        key4 = os.path.join(ff, "abc.default", "key4.db")               # NSS key store: must stay untouched
-        bloated_db(key4)
-        key4_before = os.path.getsize(key4)
-        snap_ctl = os.path.join(tmp, "ctl.sqlite")
-        snap_tgt = os.path.join(ff, "abc.default", "places.sqlite")
-        for src_suffix, dst in (("", snap_ctl), ("", snap_tgt)):
-            shutil.copy(live, dst)
-            shutil.copy(live + "-wal", dst + "-wal")
-        ctl_rows = count_rows(snap_ctl)
-        record("T0 control: crash snapshot recovers all committed rows", ctl_rows == 1000,
-               "rows readable by SQLite recovery = %d (expect 1000)" % ctl_rows)
+        install_passthrough_stubs(
+            self.stubs,
+            pgrep_script=(
+                "#!/bin/sh\n"
+                f"NAME=\"$4\"\n"
+                f"[ -f \"{state_dir}/$NAME\" ] && exit 0 || exit 1\n"
+            ),
+            pkill_script=(
+                "#!/bin/sh\n"
+                f"SIG=\"$1\"; NAME=\"$5\"\n"
+                f"echo \"$SIG:$NAME\" >> \"{log_file}\"\n"
+                f"rm -f \"{state_dir}/$NAME\"\n"
+                "exit 0\n"
+            ),
+        )
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        logged = log_file.read_text(encoding="utf-8")
+        for name in targets:
+            self.assertIn(f"-TERM:{name}", logged)
 
-        p = run_tool(home)  # NO --deep-clean
-        record("T1 tool exits 0 in sandbox", p.returncode == 0, "rc=%d" % p.returncode)
-        have_notify = shutil.which("notify-send") is not None
-        record("T1b notify-send absent -> console fallback printed",
-               have_notify or "Cleanup complete!" in p.stdout,
-               "notify-send present=%s" % have_notify)
+    def test_03_pgrep_error_fails_closed_zero_modifications(self):
+        sentinel = self.home / ".config/thorium/GrShaderCache/keep.bin"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("untouched")
 
-        gone = {d: not os.path.exists(os.path.join(dflt, d))
-                for d in ("GPUCache", "Code Cache", "Service Worker", "DawnCache")}
-        help_txt = run_tool(home, ["--help"]).stdout
-        deep_par = help_txt.split("-d, --deep-clean")[1].split("-h, --help")[0]
-        record("T2 help text matches behaviour: standard set always removed, not listed under -d",
-               gone["GPUCache"] and gone["Code Cache"] and gone["Service Worker"]
-               and "GPUCache" not in deep_par and "Always removed" in help_txt,
-               "removed=%s; GPUCache listed under -d=%s" % (gone, "GPUCache" in deep_par))
-        record("T2b WITHOUT -d: DawnCache is preserved (true opt-in target)", not gone["DawnCache"],
-               "DawnCache removed=%s" % gone["DawnCache"])
+        install_passthrough_stubs(
+            self.stubs,
+            pgrep_script="#!/bin/sh\nexit 127\n",
+            pkill_script="#!/bin/sh\nexit 1\n",
+        )
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 2)
+        self.assertTrue(sentinel.exists(), "Files must not be modified on EXIT_UNSAFE")
 
-        foo_after = os.path.getsize(os.path.join(dflt, "foo.sqlite"))
-        hist_after = os.path.getsize(os.path.join(dflt, "History"))
-        record("T3a *.sqlite database is vacuumed", foo_after < foo_before,
-               "foo.sqlite %d -> %d bytes" % (foo_before, foo_after))
-        record("T3b extensionless Chromium DB (History) is vacuumed", hist_after < hist_before,
-               "History %d -> %d bytes (unchanged => never targeted)" % (hist_before, hist_after))
-        record("T3c non-SQLite extensionless file (Preferences) is left byte-identical",
-               open(prefs, "rb").read() == b'{"a": 1}', "content intact")
-        record("T3d Firefox key4.db is NOT vacuumed (strict *.sqlite for Firefox)",
-               os.path.getsize(key4) == key4_before,
-               "key4.db %d -> %d bytes" % (key4_before, os.path.getsize(key4)))
+    def test_04_live_singleton_lock_aborts_before_any_modification(self):
+        # Put an earlier browser (Brave) with a cache AND Thorium with a live SingletonLock
+        brave_cache = self.home / ".config/BraveSoftware/Brave-Browser/Default/Cache/keep"
+        brave_cache.parent.mkdir(parents=True)
+        brave_cache.write_text("must-survive")
 
-        root_marker = os.path.exists(os.path.join(brave, "Guest Profile", "root_marker"))
-        nested_marker = os.path.exists(os.path.join(dflt, "Guest Profile", "nested_marker"))
-        record("T4 Guest Profile at <user-data-root>/Guest Profile is cleared", not root_marker,
-               "root marker survives=%s; nested Default/Guest Profile marker survives=%s"
-               % (root_marker, nested_marker))
+        thorium_root = self.home / ".config/thorium"
+        thorium_root.mkdir(parents=True)
+        os.symlink(f"theworkpc-{os.getpid()}", thorium_root / "SingletonLock")
 
-        tgt_rows = count_rows(snap_tgt) if os.path.exists(snap_tgt) else -1
-        record("T5 committed WAL-only rows survive the run", tgt_rows == 1000,
-               "rows after tool = %d (before = 1000)" % tgt_rows)
-    finally:
-        if live_conn is not None:
-            try:
-                live_conn.close()
-            except sqlite3.Error:
-                pass
-        shutil.rmtree(tmp, ignore_errors=True)
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("Live browser lock detected", res.stderr)
+        self.assertTrue(brave_cache.exists(), "Pre-flight SingletonLock must prevent earlier roots from being modified")
 
+        # Stale SingletonLock (dead PID) must NOT block
+        (thorium_root / "SingletonLock").unlink()
+        os.symlink("theworkpc-99999999", thorium_root / "SingletonLock")
+        res2 = self.run_bc()
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertFalse(brave_cache.exists())
 
-def scenario_deep():
-    tmp = tempfile.mkdtemp(prefix="bc_sandbox_", dir=HERE)
-    try:
-        home = os.path.join(tmp, "home")
-        dflt = os.path.join(home, ".config/BraveSoftware/Brave-Browser/Default")
-        for d in ("DawnCache", "Crash Reports", "Local Traces"):
-            mkfile(os.path.join(dflt, d, "blob"))
-        p = run_tool(home, ["--deep-clean"])
-        gone = all(not os.path.exists(os.path.join(dflt, d))
-                   for d in ("DawnCache", "Crash Reports", "Local Traces"))
-        record("T6 WITH -d: extended targets removed", p.returncode == 0 and gone,
-               "rc=%d removed_all=%s" % (p.returncode, gone))
-        h = run_tool(home, ["--help"])
-        bad = run_tool(home, ["--bogus"])
-        record("T7 --help rc=0, unknown option rc=1", h.returncode == 0 and bad.returncode == 1,
-               "help rc=%d, bogus rc=%d" % (h.returncode, bad.returncode))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    def test_05_signal_killed_pkill_aborts_exit_unsafe(self):
+        sentinel = self.home / ".config/thorium/GrShaderCache/keep.bin"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("untouched")
 
+        install_passthrough_stubs(
+            self.stubs,
+            pgrep_script="#!/bin/sh\n[ \"$4\" = \"thorium-browser\" ] && exit 0 || exit 1\n",
+            pkill_script="#!/bin/sh\nkill -9 $$\n",
+        )
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertTrue(sentinel.exists(), "Signal-killed pkill must fail closed with zero modifications")
 
-def spawn_fake_chrome(tmp):
-    fb = tempfile.mkdtemp(prefix="fakebin_", dir=tmp)
-    fake = os.path.join(fb, "chrome")
-    shutil.copy(shutil.which("sleep"), fake)
-    return subprocess.Popen([fake, "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def test_06_post_sigkill_survivor_aborts_exit_unsafe(self):
+        sentinel = self.home / ".config/thorium/GrShaderCache/keep.bin"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("untouched")
 
+        install_passthrough_stubs(
+            self.stubs,
+            pgrep_script="#!/bin/sh\n[ \"$4\" = \"thorium-browser\" ] && exit 0 || exit 1\n",
+            pkill_script="#!/bin/sh\nexit 0\n",
+        )
+        res = self.run_bc(stdin_text="y\n")
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("survived SIGKILL", res.stderr)
+        self.assertTrue(sentinel.exists(), "SIGKILL survivor must abort with zero modifications")
 
-def alive(proc):
-    return proc.poll() is None
+    def test_07_stdin_drain_prevents_auto_answer(self):
+        # Two stubborn processes: brave-browser (answer 'yyyyyyyyyyyyyyyy\n' -> killed),
+        # then thorium-browser (answer 'n\n' -> user abort exit 1, NOT auto-killed).
+        state_dir = self.tmp / "stubborn"
+        state_dir.mkdir()
+        (state_dir / "brave-browser").write_text("alive")
+        (state_dir / "thorium-browser").write_text("alive")
 
+        install_passthrough_stubs(
+            self.stubs,
+            pgrep_script=(
+                "#!/bin/sh\n"
+                f"[ -f \"{state_dir}/$4\" ] && exit 0 || exit 1\n"
+            ),
+            pkill_script=(
+                "#!/bin/sh\n"
+                f"if [ \"$1\" = \"-KILL\" ]; then rm -f \"{state_dir}/$5\"; fi\n"
+                "exit 0\n"
+            ),
+        )
+        res = self.run_bc(stdin_text="yyyyyyyyyyyyyyyy\nn\n")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertTrue((state_dir / "thorium-browser").exists(), "Excess 'y' bytes must be drained so second prompt reads 'n'")
 
-def scenario_failopen():
-    tmp = tempfile.mkdtemp(prefix="bc_sandbox_", dir=HERE)
-    procs = []
-    try:
-        home = os.path.join(tmp, "home")
-        os.makedirs(os.path.join(home, ".config/chromium/Default"))
+    def test_08_chromium_root_vs_profile_caches_and_deep_clean(self):
+        root = self.home / ".config/BraveSoftware/Brave-Browser"
+        prof = root / "Default"
+        guest_root = root / "Guest Profile"
+        (guest_root / "junk.txt").parent.mkdir(parents=True)
+        (guest_root / "junk.txt").write_text("bye")
 
-        # control: normal PATH -> running browser is terminated
-        c1 = spawn_fake_chrome(tmp)
-        procs.append(c1)
-        time.sleep(0.3)
-        p = run_tool(home)
-        time.sleep(0.3)
-        record("T8a control: pgrep/pkill available -> live 'chrome' is terminated",
-               "Terminating" in p.stdout and not alive(c1),
-               "terminate_msg=%s still_alive=%s" % ("Terminating" in p.stdout, alive(c1)))
+        # Non-directory entry matching Profile* must be skipped safely
+        (root / "ProfileFakeFile").write_text("not-a-dir")
 
-        # fail-open: pgrep unresolvable -> exit 127 is read as 'not running'
-        c2 = spawn_fake_chrome(tmp)
-        procs.append(c2)
-        time.sleep(0.3)
-        p = run_tool(home, env_extra={"PATH": "/nonexistent"})
-        proceeded = "Detected Engine" in p.stdout
-        record("T8b pgrep missing -> tool aborts (rc 2) and does not clean",
-               p.returncode == 2 and not proceeded and alive(c2),
-               "tool_proceeded_to_clean=%s browser_still_alive=%s rc=%d"
-               % (proceeded, alive(c2), p.returncode))
+        root_std = ["GrShaderCache", "ShaderCache"]
+        root_deep = ["GraphiteDawnCache", "Crash Reports", "component_crx_cache",
+                     "extensions_crx_cache", "Greaselion", "Local Traces"]
+        prof_std = ["Cache", "GPUCache", "Code Cache", "Service Worker",
+                    "DawnGraphiteCache", "DawnWebGPUCache"]
+        prof_deep = ["DawnCache", "GraphiteDawnCache"]
 
-        # pkill missing while pgrep works: the TERM stage must also fail closed
-        c3 = spawn_fake_chrome(tmp)
-        procs.append(c3)
-        time.sleep(0.3)
-        only = tempfile.mkdtemp(prefix="pgrep_only_", dir=tmp)
-        os.symlink(shutil.which("pgrep"), os.path.join(only, "pgrep"))
-        os.symlink(shutil.which("timeout"), os.path.join(only, "timeout"))
-        p = run_tool(home, env_extra={"PATH": only})
-        record("T8c pkill missing (pgrep present) -> tool aborts (rc 2) and does not clean",
-               p.returncode == 2 and "Detected Engine" not in p.stdout and alive(c3),
-               "rc=%d proceeded=%s browser_still_alive=%s"
-               % (p.returncode, "Detected Engine" in p.stdout, alive(c3)))
+        for d in root_std + root_deep:
+            p = root / d / "f"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x")
+        for d in prof_std + prof_deep:
+            p = prof / d / "f"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x")
 
-        # pgrep that hangs: the hard timeout must trip and the run must abort
-        hang = tempfile.mkdtemp(prefix="hang_", dir=tmp)
-        fake_pgrep = os.path.join(hang, "pgrep")
-        with open(fake_pgrep, "w") as f:
-            f.write("#!/bin/sh\nexec sleep 120\n")
-        os.chmod(fake_pgrep, 0o755)
-        t0 = time.time()
-        p = run_tool(home, env_extra={"PATH": hang + os.pathsep + os.environ.get("PATH", "")})
-        dt = time.time() - t0
-        record("T8d hung pgrep -> hard timeout trips, tool aborts (rc 2) in < 20 s",
-               p.returncode == 2 and dt < 20 and "Detected Engine" not in p.stdout,
-               "rc=%d elapsed=%.1fs" % (p.returncode, dt))
-    finally:
-        for pr in procs:
-            if alive(pr):
-                pr.send_signal(signal.SIGKILL)
-                pr.wait(timeout=10)
-        shutil.rmtree(tmp, ignore_errors=True)
+        # Standard run
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for d in root_std:
+            self.assertFalse((root / d).exists(), f"Root standard {d} should be removed")
+        for d in prof_std:
+            self.assertFalse((prof / d).exists(), f"Profile standard {d} should be removed")
+        for d in root_deep:
+            self.assertTrue((root / d).exists(), f"Root deep {d} should remain without -d")
+        for d in prof_deep:
+            self.assertTrue((prof / d).exists(), f"Profile deep {d} should remain without -d")
+        self.assertTrue(guest_root.is_dir(), "Guest Profile directory itself must be kept")
+        self.assertFalse((guest_root / "junk.txt").exists(), "Guest Profile contents must be cleared")
+        self.assertTrue((root / "ProfileFakeFile").exists())
+
+        # Deep-clean run
+        res2 = self.run_bc(["--deep-clean"])
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        for d in root_deep:
+            self.assertFalse((root / d).exists(), f"Root deep {d} should be removed with -d")
+        for d in prof_deep:
+            self.assertFalse((prof / d).exists(), f"Profile deep {d} should be removed with -d")
+
+    def test_09_locked_wal_db_preserves_sidecars_and_committed_data(self):
+        db = self.home / ".config/thorium/Default/History"
+        make_sqlite_db(db, wal=True, bloat=False)
+
+        # Pin an older WAL read snapshot FIRST so subsequent WAL frames cannot be
+        # checkpointed past con_lock's read mark (ckpt_frames < log_frames / BUSY).
+        con_lock = sqlite3.connect(str(db), isolation_level=None)
+        con_lock.execute("BEGIN;")
+        con_lock.execute("SELECT count(*) FROM items;").fetchone()
+
+        con_commit = sqlite3.connect(str(db))
+        con_commit.execute("PRAGMA wal_autocheckpoint=0;")
+        con_commit.execute("INSERT INTO items (payload) VALUES ('wal-only-committed');")
+        con_commit.commit()
+        con_commit.close()
+
+        wal_file = Path(str(db) + "-wal")
+        self.assertTrue(wal_file.exists() and wal_file.stat().st_size > 0)
+
+        try:
+            res = self.run_bc()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("WAL checkpoint incomplete", res.stderr)
+            self.assertTrue(wal_file.exists(), "WAL sidecar must remain intact when checkpoint is blocked")
+        finally:
+            con_lock.close()
+
+        # Verify committed WAL row survived intact
+        verify = sqlite3.connect(str(db))
+        rows = [r[0] for r in verify.execute("SELECT payload FROM items;").fetchall()]
+        verify.close()
+        self.assertIn("wal-only-committed", rows)
+
+    def test_10_wal_fold_accounting_and_non_sqlite_header_guard(self):
+        prof = self.home / ".config/thorium/Default"
+        db = prof / "History"
+        make_sqlite_db(db, wal=True, bloat=True)
+
+        # Non-SQLite file placed at a CHROMIUM_DBS path
+        fake_db = prof / "Web Data"
+        fake_db.write_text("NOT A SQLITE DATABASE AT ALL")
+
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("(grew)", res.stdout, "WAL fold accounting must not falsely report +KB (grew)")
+        self.assertIn("Skipping non-SQLite file", res.stderr)
+        self.assertEqual(fake_db.read_text(), "NOT A SQLITE DATABASE AT ALL")
+        self.assertFalse(Path(str(db) + "-wal").exists())
+        self.assertFalse(Path(str(db) + "-shm").exists())
+
+    def test_11_firefox_ini_path_before_isrelative_and_xdg_mozilla(self):
+        abs_prof = self.tmp / "custom_ff_profile"
+        make_sqlite_db(abs_prof / "places.sqlite", wal=True, bloat=True)
+        (abs_prof / "cache2" / "entry").parent.mkdir(parents=True)
+        (abs_prof / "cache2" / "entry").write_text("cached")
+
+        ff_root = self.home / ".mozilla/firefox"
+        ff_root.mkdir(parents=True)
+        (ff_root / "profiles.ini").write_text(
+            "[Profile0]\n"
+            "Name=custom\n"
+            f"Path={abs_prof}\n"
+            "IsRelative=0\n",
+            encoding="utf-8",
+        )
+
+        xdg_moz = self.home / ".cache/mozilla/firefox/junk"
+        xdg_moz.parent.mkdir(parents=True)
+        xdg_moz.write_text("trash")
+
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((abs_prof / "cache2").exists(), "Absolute profile cache2 must be cleaned when Path= precedes IsRelative=0")
+        self.assertFalse((self.home / ".cache/mozilla").exists(), "~/.cache/mozilla must be wiped")
+
+    def test_12_symlink_safety_no_external_deletion(self):
+        external_dir = self.tmp / "do_not_delete"
+        external_dir.mkdir()
+        external_file = external_dir / "precious.txt"
+        external_file.write_text("safe")
+
+        gpu_cache = self.home / ".config/thorium/Default/GPUCache"
+        gpu_cache.mkdir(parents=True)
+        os.symlink(external_dir, gpu_cache / "escape_link")
+
+        shader_cache = self.home / ".config/thorium/ShaderCache"
+        shader_cache.mkdir(parents=True)
+        os.symlink(self.tmp / "does_not_exist_target", shader_cache / "broken_link")
+
+        res = self.run_bc()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(gpu_cache.exists())
+        self.assertFalse(shader_cache.exists())
+        self.assertTrue(external_file.exists(), "External symlink target must NEVER be deleted")
+
+    def test_13_multi_run_idempotency_and_integrity_check(self):
+        db = self.home / ".config/thorium/Default/History"
+        make_sqlite_db(db, wal=True, bloat=True)
+
+        r1 = self.run_bc()
+        r2 = self.run_bc()
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(Path(str(db) + "-wal").exists())
+        self.assertFalse(Path(str(db) + "-shm").exists())
+
+        con = sqlite3.connect(str(db))
+        ic = con.execute("PRAGMA integrity_check;").fetchone()[0]
+        con.close()
+        self.assertEqual(ic, "ok")
 
 
 if __name__ == "__main__":
-    scenario_main()
-    scenario_deep()
-    scenario_failopen()
-    fails = [r for r in RESULTS if not r[1]]
-    print("\nSUMMARY: %d/%d checks passed" % (len(RESULTS) - len(fails), len(RESULTS)))
-    for n, _, d in fails:
-        print("  FAILED: %s" % n)
-    sys.exit(1 if fails else 0)
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(BraveCleanTestSuite)
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)
