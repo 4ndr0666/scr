@@ -1,0 +1,3515 @@
+#!/usr/bin/env python3
+"""cflagctl — Enumerate, audit, diff, and manage Thorium/Chromium flags across all 3 layers."""
+
+import argparse
+import base64
+from datetime import datetime, timezone
+import fnmatch
+import hashlib
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_HANDSHAKE_BYTES = 65536
+
+
+def _xdg_dir(var: str, fallback: Path) -> Path:
+    val = os.environ.get(var, "").strip()
+    return Path(val) if val else fallback
+
+
+CACHE_ROOT = _xdg_dir("XDG_CACHE_HOME", Path.home() / ".cache") / "cflagctl"
+CONFIG_ROOT = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config")
+STATE_ROOT = _xdg_dir("XDG_STATE_HOME", Path.home() / ".local" / "state") / "cflagctl"
+STATE_BACKUP_ROOT = STATE_ROOT / "backups"
+INTENT_PATH_DEFAULT = CONFIG_ROOT / "cflagctl" / "intent.json"
+LEDGER_PATH_DEFAULT = STATE_ROOT / "decisions.json"
+
+INTENT_SCHEMA = "cflagctl-intent/v1"
+LEDGER_SCHEMA = "cflagctl-decisions/v1"
+
+POSTURE_OPTIONS: dict[str, tuple[str, ...]] = {
+    "display_server": ("wayland", "x11", "unmanaged"),
+    "gpu_mode": ("disabled", "software", "hardware", "unmanaged"),
+    "mv2_extensions": ("required", "optional", "unmanaged"),
+    "autofill_passwords": ("disabled", "enabled", "unmanaged"),
+    "cast_media": ("disabled", "enabled", "unmanaged"),
+    "on_device_ai": ("disabled", "enabled", "unmanaged"),
+    "hardware_apis": ("disabled", "enabled", "unmanaged"),
+    "enterprise_supervised": ("disabled", "enabled", "unmanaged"),
+    "force_dark_ui": ("enabled", "disabled", "unmanaged"),
+}
+
+POSTURE_METADATA: dict[str, dict] = {
+    "display_server": {
+        "summary": "Which Linux display protocol you run Thorium/Chromium on.",
+        "choices": {
+            "wayland": "Expects Wayland scaling/session/input flags Enabled and ozone-platform-hint=Wayland.",
+            "x11": "Expects Wayland-only flags Disabled and ozone-platform-hint=X11.",
+            "unmanaged": "No automated goal alignment; decide each display flag manually.",
+        },
+    },
+    "gpu_mode": {
+        "summary": "Whether GPU hardware acceleration is disabled, software-rendered, or hardware-accelerated.",
+        "choices": {
+            "disabled": "Expects GPU raster/DRDC/zero-copy/VAAPI/Viz flags Disabled (no GPU acceleration).",
+            "software": "Expects GPU raster/DRDC/zero-copy/VAAPI/Viz flags Disabled (SwiftShader/software path).",
+            "hardware": "Expects GPU raster/DRDC/zero-copy/VAAPI/Viz flags Enabled.",
+            "unmanaged": "No automated goal alignment; decide each GPU flag manually.",
+        },
+    },
+    "mv2_extensions": {
+        "summary": "Whether you rely on legacy Manifest V2 extensions (e.g. uBlock Origin MV2, older userscript managers).",
+        "choices": {
+            "required": "Expects allow-legacy-mv2-extensions Enabled and MV2 deprecation warnings/blocks Disabled.",
+            "optional": "No strict MV2 requirement; leaves MV2 flags UNCLASSIFIED for manual review.",
+            "unmanaged": "No automated goal alignment; decide each MV2 flag manually.",
+        },
+    },
+    "autofill_passwords": {
+        "summary": "Whether browser-managed password saving, payment/CVC autofill, and retail coupons should be off.",
+        "choices": {
+            "disabled": "Expects built-in autofill, card/CVC storage, password manager UI, and coupon flags Disabled (e.g. using an external password manager).",
+            "enabled": "Expects built-in autofill and password manager features Enabled.",
+            "unmanaged": "No automated goal alignment; decide each autofill/password flag manually.",
+        },
+    },
+    "cast_media": {
+        "summary": "Whether Chromecast/DIAL device discovery, tab mirroring, and Cast hardware encoders should be off.",
+        "choices": {
+            "disabled": "Expects Cast streaming, DIAL discovery, mirroring, and PulseAudio loopback flags Disabled.",
+            "enabled": "Expects Cast streaming and mirroring flags Enabled.",
+            "unmanaged": "No automated goal alignment; decide each Cast flag manually.",
+        },
+    },
+    "on_device_ai": {
+        "summary": "Whether Chromium's built-in Gemini Nano on-device prompt/writer/rewriter/summarizer APIs should be off.",
+        "choices": {
+            "disabled": "Expects all *-gemini-nano on-device AI API flags Disabled.",
+            "enabled": "Expects on-device Gemini Nano API flags Enabled.",
+            "unmanaged": "No automated goal alignment; decide each AI API flag manually.",
+        },
+    },
+    "hardware_apis": {
+        "summary": "Whether websites should be blocked from accessing local Bluetooth, USB devices, and desktop screenshot sharing.",
+        "choices": {
+            "disabled": "Expects WebBluetooth, WebUSB device detection, and desktop screenshot sharing Disabled.",
+            "enabled": "Expects WebBluetooth/WebUSB/screenshot sharing Enabled (for web hardware tools/flashers).",
+            "unmanaged": "No automated goal alignment; decide each hardware API flag manually.",
+        },
+    },
+    "enterprise_supervised": {
+        "summary": "Whether enterprise management badging/telemetry, parental/supervised-user UI, and guest menu promos should be off.",
+        "choices": {
+            "disabled": "Expects enterprise profile badging, enterprise extension telemetry, supervised-profile UI, and guest-profile menu tweaks Disabled (personal unmanaged desktop).",
+            "enabled": "Expects enterprise/supervised profile features Enabled (managed fleet or parental controls).",
+            "unmanaged": "No automated goal alignment; decide each enterprise/supervised flag manually.",
+        },
+    },
+    "force_dark_ui": {
+        "summary": "Whether Chromium should force dark rendering onto web pages that do not provide a native dark theme.",
+        "choices": {
+            "enabled": "Expects enable-force-dark and force-dark-mode Enabled.",
+            "disabled": "Expects forced dark mode flags Disabled (rely on site CSS or an extension like Dark Reader).",
+            "unmanaged": "No automated goal alignment; decide each dark-mode flag manually.",
+        },
+    },
+}
+
+
+def _patterns_for_posture(key: str) -> list[str]:
+    pats: list[str] = []
+    for domain, patterns, _ in _POSTURE_MATCHERS:
+        if domain == key:
+            pats.extend(patterns)
+    return pats
+
+VALID_VERDICTS = ("KEEP", "REVERT", "SET", "DEFER")
+
+# Inspectable domain posture matchers (glob patterns -> posture key, expected polarity)
+# Polarity maps posture value -> expected state ("enabled" | "disabled" | "wayland" | "x11")
+_POSTURE_MATCHERS: list[tuple[str, tuple[str, ...], dict[str, str]]] = [
+    (
+        "display_server",
+        ("wayland-*",),
+        {"wayland": "enabled", "x11": "disabled"},
+    ),
+    (
+        "display_server",
+        ("ozone-platform-hint",),
+        {"wayland": "contains:wayland", "x11": "contains:x11"},
+    ),
+    (
+        "gpu_mode",
+        (
+            "enable-drdc",
+            "zero-copy-rbp-partial-raster-with-gpu-compositor",
+            "vaapi-on-nvidia-gpus",
+            "trees-in-viz",
+            "sync-point-graph-validation",
+            "enable-gpu-rasterization",
+            "enable-zero-copy",
+            "ignore-gpu-blocklist",
+        ),
+        {"disabled": "disabled", "software": "disabled", "hardware": "enabled"},
+    ),
+    (
+        "mv2_extensions",
+        ("allow-legacy-mv2-extensions",),
+        {"required": "enabled"},
+    ),
+    (
+        "mv2_extensions",
+        ("extension-manifest-v2-deprecation-*",),
+        {"required": "disabled"},
+    ),
+    (
+        "autofill_passwords",
+        (
+            "autofill-*",
+            "enable-autofill-*",
+            "password-*",
+            "pwm-*",
+            "save-passwords-*",
+            "three-button-password-*",
+            "improved-password-*",
+            "enable-pending-mode-passwords-*",
+            "fill-on-account-select",
+            "mark-all-credentials-as-leaked",
+            "web-authentication-passkey-upgrade",
+            "enable-retail-coupons",
+        ),
+        {"disabled": "disabled", "enabled": "enabled"},
+    ),
+    (
+        "cast_media",
+        (
+            "cast-*",
+            "enable-cast-*",
+            "allow-all-sites-to-initiate-mirroring",
+            "media-route-dial-provider",
+            "pulseaudio-loopback-for-cast",
+        ),
+        {"disabled": "disabled", "enabled": "enabled"},
+    ),
+    (
+        "on_device_ai",
+        (
+            "*-gemini-nano*",
+            "prompt-api-for-gemini-nano*",
+            "rewriter-api-for-gemini-nano",
+            "summarization-api-for-gemini-nano",
+            "writer-api-for-gemini-nano",
+        ),
+        {"disabled": "disabled", "enabled": "enabled"},
+    ),
+    (
+        "hardware_apis",
+        (
+            "enable-web-bluetooth*",
+            "enable-webusb-*",
+            "sharing-desktop-screenshots",
+        ),
+        {"disabled": "disabled", "enabled": "enabled"},
+    ),
+    (
+        "enterprise_supervised",
+        (
+            "enable-enterprise-*",
+            "extension-telemetry-for-enterprise",
+            "supervised-profile-*",
+            "enable-improved-guest-profile-menu",
+        ),
+        {"disabled": "disabled", "enabled": "enabled"},
+    ),
+    (
+        "force_dark_ui",
+        (
+            "enable-force-dark",
+            "force-dark-mode",
+        ),
+        {"enabled": "enabled", "disabled": "disabled"},
+    ),
+]
+
+BROWSERS = {
+    "thorium": {
+        "bins": ["/opt/thorium-browser/thorium", "/opt/thorium-browser/thorium-browser", "thorium-browser"],
+        "profile": CONFIG_ROOT / "thorium",
+        "system_confs": [Path("/etc/thorium-flags.conf")],
+        "confs": [
+            CONFIG_ROOT / "thorium-flags.conf",
+            CONFIG_ROOT / "thorium" / "thorium-flags.conf",
+        ],
+        "comms": {"thorium", "thorium-browser"},
+    },
+    "chromium": {
+        "bins": ["/usr/lib/chromium/chromium", "chromium"],
+        "profile": CONFIG_ROOT / "chromium",
+        "system_confs": [Path("/etc/chromium-flags.conf")],
+        "confs": [CONFIG_ROOT / "chromium-flags.conf"],
+        "comms": {"chromium", "chromium-browse"},
+    },
+    "brave": {
+        "bins": ["/opt/brave-bin/brave", "brave", "brave-browser"],
+        "profile": CONFIG_ROOT / "BraveSoftware" / "Brave-Browser",
+        "system_confs": [Path("/etc/brave-flags.conf")],
+        "confs": [CONFIG_ROOT / "brave-flags.conf"],
+        "comms": {"brave", "brave-browser"},
+    },
+    "chrome": {
+        "bins": ["/opt/google/chrome/chrome", "google-chrome-stable", "google-chrome"],
+        "profile": CONFIG_ROOT / "google-chrome",
+        "system_confs": [Path("/etc/chrome-flags.conf")],
+        "confs": [CONFIG_ROOT / "chrome-flags.conf"],
+        "comms": {"chrome"},
+    },
+}
+
+TRANSIENT_BARE_FLAGS = {
+    "--remote-debugging-pipe",
+    "--enable-crashpad",
+    "--restart",
+    "--restore-last-session",
+    "--no-startup-window",
+}
+
+TRANSIENT_VALUE_FLAGS = {
+    "--user-data-dir",
+    "--profile-directory",
+    "--remote-debugging-port",
+    "--crashpad-handler-pid",
+}
+
+JS_FETCH_FLAGS = """
+(async () => {
+  const mod = await import('chrome://resources/js/cr.js');
+  return await mod.sendWithPromise('requestExperimentalFeatures');
+})()
+"""
+
+
+class _CLIParser(argparse.ArgumentParser):
+    """Exit with status 1 on usage/argument errors so exit 2 stays reserved for safety aborts."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+
+def fail_unsafe(msg: str) -> None:
+    print(f"ABORT (exit 2): {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+# ─── MINIMAL STDLIB RFC 6455 WEBSOCKET CLIENT (LOOPBACK CDP) ─────────────────
+
+class CDPClient:
+    def __init__(self, ws_url: str, timeout: float = 15.0):
+        m = re.match(r"^ws://(\[[^\]]+\]|[^:/]+):(\d+)(/.*)?$", ws_url)
+        if not m:
+            raise ValueError(f"Unsupported WebSocket URL: {ws_url}")
+        raw_host, port, path = m.group(1), int(m.group(2)), m.group(3) or "/"
+        connect_host = raw_host[1:-1] if raw_host.startswith("[") else raw_host
+        self._timeout = timeout
+        self._closed = False
+        self.sock = socket.create_connection((connect_host, port), timeout=timeout)
+        self._buf = bytearray()
+        self._id = 0
+        self._events: list[dict] = []
+        try:
+            self._handshake(raw_host, port, path)
+        except Exception:
+            self.sock.close()
+            self._closed = True
+            raise
+
+    def __enter__(self) -> "CDPClient":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._send_frame(0x8, b"")
+        except OSError:
+            pass
+        self.sock.close()
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("CDP socket closed unexpectedly")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _handshake(self, host_hdr: str, port: int, path: str) -> None:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_hdr}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        while b"\r\n\r\n" not in self._buf:
+            if len(self._buf) > _MAX_HANDSHAKE_BYTES:
+                raise RuntimeError("WebSocket handshake header exceeded limit")
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("EOF during WebSocket handshake")
+            self._buf.extend(chunk)
+        idx = self._buf.index(b"\r\n\r\n")
+        header = bytes(self._buf[:idx]).decode("latin1")
+        del self._buf[: idx + 4]
+        lines = header.splitlines()
+        status_line = lines[0] if lines else ""
+        if " 101 " not in f" {status_line} ":
+            raise RuntimeError(f"WebSocket upgrade failed: {status_line}")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        accept = headers.get("sec-websocket-accept")
+        if accept != expected_accept:
+            raise RuntimeError("WebSocket handshake Sec-WebSocket-Accept missing or mismatch")
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        frame = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(payload)
+        if n < 126:
+            frame.append(0x80 | n)
+        elif n < 65536:
+            frame.append(0x80 | 126)
+            frame.extend(struct.pack("!H", n))
+        else:
+            frame.append(0x80 | 127)
+            frame.extend(struct.pack("!Q", n))
+        mask = os.urandom(4)
+        frame.extend(mask)
+        frame.extend(bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+        self.sock.sendall(frame)
+
+    def _recv_message(self) -> str:
+        chunks: list[bytes] = []
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = (b0 >> 7) & 1
+            opcode = b0 & 0x0F
+            masked = (b1 >> 7) & 1
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else None
+            data = self._read_exact(length)
+            if mask:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x9:  # Ping -> Pong (valid mid-fragment per RFC 6455)
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise EOFError("CDP peer closed WebSocket")
+            if opcode == 0x0 and not chunks:
+                raise RuntimeError("Unexpected WebSocket continuation frame")
+            if opcode in (0x1, 0x2) and chunks:
+                raise RuntimeError("Interleaved WebSocket data frame during fragmentation")
+            if opcode not in (0x0, 0x1, 0x2):
+                raise RuntimeError(f"Unsupported WebSocket opcode: 0x{opcode:x}")
+            chunks.append(data)
+            if fin:
+                return b"".join(chunks).decode("utf-8")
+
+    def call(self, method: str, params=None, session_id: str | None = None) -> dict:
+        self._id += 1
+        req_id = self._id
+        msg = {"id": req_id, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self._send_frame(0x1, json.dumps(msg).encode("utf-8"))
+        while True:
+            raw = json.loads(self._recv_message())
+            if raw.get("id") == req_id:
+                if "error" in raw:
+                    raise RuntimeError(f"CDP {method} error: {raw['error']}")
+                return raw.get("result", {})
+            self._events.append(raw)
+
+    def wait_event(
+        self, method: str, session_id: str | None = None, timeout: float = 15.0
+    ) -> dict:
+        deadline = time.monotonic() + timeout
+        for i, ev in enumerate(self._events):
+            if ev.get("method") == method and (
+                session_id is None or ev.get("sessionId") == session_id
+            ):
+                return self._events.pop(i)
+        prev_timeout = self.sock.gettimeout()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.sock.settimeout(remaining)
+                try:
+                    ev = json.loads(self._recv_message())
+                except (TimeoutError, socket.timeout):
+                    break
+                if ev.get("method") == method and (
+                    session_id is None or ev.get("sessionId") == session_id
+                ):
+                    return ev
+                self._events.append(ev)
+        finally:
+            if not self._closed:
+                try:
+                    self.sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+        raise TimeoutError(f"Timed out waiting for CDP event {method}")
+
+
+# ─── BINARY & CATALOG EXTRACTION ─────────────────────────────────────────────
+
+def _is_elf_binary(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def resolve_binary(browser_key: str, override: str | None) -> Path:
+    candidates = [override] if override else BROWSERS[browser_key]["bins"]
+    fallback: Path | None = None
+    for c in candidates:
+        if not c:
+            continue
+        p = Path(c) if "/" in c else Path(shutil.which(c) or "")
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            continue
+        resolved = p.resolve()
+        if _is_elf_binary(resolved):
+            return resolved
+        if fallback is None:
+            fallback = resolved
+    if fallback is not None:
+        print(
+            f"[warn] '{fallback}' is not an ELF binary (likely a launcher wrapper); "
+            "headless sync may inherit *-flags.conf switches.",
+            file=sys.stderr,
+        )
+        return fallback
+    sys.exit(f"error: executable binary not found for '{browser_key}' (pass --bin)")
+
+
+def catalog_cache_path(binary: Path) -> Path:
+    st = binary.stat()
+    fp = hashlib.sha256(
+        f"{binary}|{st.st_mtime_ns}|{st.st_size}".encode()
+    ).hexdigest()[:16]
+    return CACHE_ROOT / f"catalog-{binary.name}-{fp}.json"
+
+
+def _terminate_proc_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    for sig, wait_s in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 3.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        except OSError:
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            else:
+                proc.kill()
+        try:
+            proc.wait(timeout=wait_s)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def extract_catalog(binary: Path) -> dict:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cflagctl-sync."))
+    cmd = [
+        str(binary),
+        "--headless=new",
+        f"--user-data-dir={tmp_dir}",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "about:blank",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    ws_q: queue.Queue[str] = queue.Queue()
+    stderr_tail: list[str] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                stderr_tail.append(line.rstrip())
+                if len(stderr_tail) > 25:
+                    stderr_tail.pop(0)
+                m = re.search(r"DevTools listening on (ws://\S+)", line)
+                if m:
+                    ws_q.put(m.group(1))
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_drain_stderr, daemon=True)
+    t.start()
+
+    try:
+        ws_url = None
+        deadline = time.monotonic() + 15.0
+        active_port_file = tmp_dir / "DevToolsActivePort"
+        while time.monotonic() < deadline and not ws_url:
+            try:
+                ws_url = ws_q.get_nowait()
+                break
+            except queue.Empty:
+                pass
+            if active_port_file.is_file():
+                lines = active_port_file.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                if len(lines) >= 2 and lines[0].isdigit():
+                    ws_url = f"ws://127.0.0.1:{lines[0]}{lines[1]}"
+                    break
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"Headless {binary.name} exited early ({proc.returncode}):\n"
+                    + "\n".join(stderr_tail[-8:])
+                )
+            time.sleep(0.05)
+
+        if not ws_url:
+            raise TimeoutError("Timed out waiting for DevTools WebSocket URL")
+
+        with CDPClient(ws_url, timeout=15.0) as cdp:
+            tid = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+            sid = cdp.call(
+                "Target.attachToTarget", {"targetId": tid, "flatten": True}
+            )["sessionId"]
+            cdp.call("Page.enable", session_id=sid)
+            cdp.call("Page.navigate", {"url": "chrome://flags"}, session_id=sid)
+            cdp.wait_event("Page.loadEventFired", session_id=sid, timeout=15.0)
+            ev = cdp.call(
+                "Runtime.evaluate",
+                {"expression": JS_FETCH_FLAGS, "awaitPromise": True, "returnByValue": True},
+                session_id=sid,
+            )
+            if "exceptionDetails" in ev:
+                raise RuntimeError(f"chrome://flags eval failed: {ev['exceptionDetails']}")
+            data = ev.get("result", {}).get("value")
+            if not isinstance(data, dict):
+                raise RuntimeError("chrome://flags returned unexpected non-object payload")
+
+        data["_meta"] = {
+            "binary": str(binary),
+            "synced_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        return data
+    finally:
+        _terminate_proc_group(proc)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        t.join(timeout=1.0)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def load_catalog(binary: Path, force_sync: bool = False) -> dict:
+    cpath = catalog_cache_path(binary)
+    if not force_sync and cpath.is_file():
+        try:
+            cached = json.loads(cpath.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and isinstance(cached.get("supportedFeatures"), list):
+                return cached
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[warn] corrupt catalog cache '{cpath}' ({e}); re-syncing", file=sys.stderr)
+    print(f"[sync] querying chrome://flags from {binary} ...", file=sys.stderr)
+    data = extract_catalog(binary)
+    write_text_atomic(cpath, json.dumps(data, separators=(",", ":")), preserve_mode=False)
+    return data
+
+
+def build_index(catalog: dict):
+    by_name: dict[str, dict] = {}
+    by_raw: dict[str, tuple[dict, int | None, str]] = {}
+    for feat in catalog.get("supportedFeatures", []):
+        name = feat["internal_name"]
+        by_name[name] = feat
+        opts = feat.get("options") or []
+        if opts:
+            for idx, opt in enumerate(opts):
+                by_raw[opt["internal_name"]] = (feat, idx, opt["description"])
+        else:
+            by_raw[name] = (feat, None, "Enabled")
+    unsupported = {f["internal_name"]: f for f in catalog.get("unsupportedFeatures", [])}
+    return by_name, by_raw, unsupported
+
+
+# ─── LAYER 1 (LOCAL STATE), LAYER 2 (FLAGS.CONF), LAYER 3 (/PROC) ────────────
+
+def read_local_state(profile: Path) -> dict:
+    ls = profile / "Local State"
+    if not ls.is_file():
+        return {}
+    try:
+        data = json.loads(ls.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        fail_unsafe(f"cannot parse '{ls}': {e}")
+    if not isinstance(data, dict):
+        fail_unsafe(f"'{ls}' root JSON is not an object")
+    if "browser" in data:
+        browser = data.get("browser")
+        if not isinstance(browser, dict):
+            fail_unsafe(f"'{ls}' 'browser' field is not a JSON object")
+        labs = browser.get("enabled_labs_experiments")
+        if labs is not None:
+            if not isinstance(labs, list) or not all(isinstance(x, str) for x in labs):
+                fail_unsafe(f"'{ls}' 'browser.enabled_labs_experiments' must be a list of strings")
+        origins = browser.get("origin_list_flags")
+        if origins is not None and not isinstance(origins, dict):
+            fail_unsafe(f"'{ls}' 'browser.origin_list_flags' is not a JSON object")
+    return data
+
+
+def parse_conf_files(paths: list[Path]) -> tuple[list[tuple[Path, list[str]]], list[str]]:
+    found = []
+    warnings = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as e:
+            warnings.append(f"{p}: unreadable ({e})")
+            continue
+        tokens: list[str] = []
+        for lineno, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                tokens.extend(shlex.split(line))
+            except ValueError as e:
+                warnings.append(f"{p}:{lineno}: malformed shell quoting ({e}); line skipped")
+        found.append((p, tokens))
+        for switch in ("--disable-features=", "--enable-features="):
+            hits = [t for t in tokens if t.startswith(switch)]
+            if len(hits) > 1:
+                warnings.append(
+                    f"{p}: {len(hits)} repeated {switch} entries — Chromium uses "
+                    "last-one-wins; earlier entries are silently dropped!"
+                )
+    return found, warnings
+
+
+def _extract_udd_from_args(args: list[str]) -> str | None:
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--user-data-dir="):
+            return a.split("=", 1)[1]
+        if a == "--user-data-dir" and i + 1 < len(args):
+            return args[i + 1]
+        i += 1
+    return None
+
+
+def _read_proc_ppid(proc_path: str) -> int:
+    try:
+        for line in Path(proc_path, "status").read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if line.startswith("PPid:"):
+                val = line.split(":", 1)[1].strip()
+                return int(val) if val.isdigit() else 0
+    except OSError:
+        pass
+    return 0
+
+
+def _singleton_lock_pid(profile: Path) -> int | None:
+    lock = profile / "SingletonLock"
+    if not lock.is_symlink():
+        return None
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return None
+    pid_str = target.rsplit("-", 1)[-1]
+    return int(pid_str) if pid_str.isdigit() else None
+
+
+def scan_live_processes(
+    comms: set[str], profile: Path, default_profile: Path
+) -> list[tuple[int, str, list[str]]]:
+    uid = os.getuid()
+    target_profile = profile.expanduser().resolve()
+    default_resolved = default_profile.expanduser().resolve()
+    lock_pid = _singleton_lock_pid(target_profile)
+    all_comm_pids: set[int] = set()
+    candidates: list[tuple[int, str, list[str], int]] = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            comm = Path(entry.path, "comm").read_text(
+                encoding="utf-8", errors="replace"
+            ).strip()
+            if comm not in comms:
+                continue
+            pid = int(entry.name)
+            all_comm_pids.add(pid)
+            raw_cmd = Path(entry.path, "cmdline").read_bytes().split(b"\x00")
+            args = [a.decode("utf-8", errors="replace") for a in raw_cmd if a]
+            pargs = args[1:]
+            udd = _extract_udd_from_args(pargs)
+            if udd:
+                udd_p = Path(udd).expanduser()
+                if not udd_p.is_absolute():
+                    effective = (Path(entry.path, "cwd").resolve() / udd_p).resolve()
+                else:
+                    effective = udd_p.resolve()
+            else:
+                effective = default_resolved
+            if effective != target_profile:
+                continue
+            ppid = _read_proc_ppid(entry.path)
+            candidates.append((pid, comm, pargs, ppid))
+        except OSError:
+            continue
+
+    if lock_pid is not None:
+        locked = [
+            (pid, comm, pargs)
+            for pid, comm, pargs, _ in candidates
+            if pid == lock_pid and not _is_chromium_child_process(pargs)
+        ]
+        if locked:
+            return locked
+
+    return [
+        (pid, comm, pargs)
+        for pid, comm, pargs, ppid in candidates
+        if not _is_chromium_child_process(pargs) and ppid not in all_comm_pids
+    ]
+
+
+def assert_profile_closed(
+    profile: Path, comms: set[str], default_profile: Path
+) -> None:
+    lock = profile / "SingletonLock"
+    if lock.exists() and not lock.is_symlink():
+        fail_unsafe(f"Unexpected non-symlink SingletonLock at '{lock}'. Refusing to modify profile.")
+    if lock.is_symlink():
+        try:
+            target = os.readlink(lock)
+        except OSError as e:
+            fail_unsafe(f"cannot read '{lock}': {e}")
+        pid_str = target.rsplit("-", 1)[-1]
+        if pid_str.isdigit():
+            pid = int(pid_str)
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass  # stale SingletonLock
+            except PermissionError:
+                fail_unsafe(
+                    f"profile '{profile}' SingletonLock PID {pid} is alive (owned by another user)."
+                )
+            else:
+                try:
+                    comm = Path(f"/proc/{pid}/comm").read_text(
+                        encoding="utf-8", errors="replace"
+                    ).strip()
+                except OSError:
+                    fail_unsafe(
+                        f"profile '{profile}' SingletonLock PID {pid} is alive (comm unreadable)."
+                    )
+                known = comms | {"chrome", "chromium", "thorium", "brave"}
+                if any(c in comm for c in known):
+                    fail_unsafe(
+                        f"profile '{profile}' is locked by live PID {pid} ({comm}). "
+                        "Chromium overwrites Local State on exit; close that browser first."
+                    )
+
+    live = scan_live_processes(comms, profile, default_profile)
+    if live:
+        pids = ", ".join(f"{p}({c})" for p, c, _ in live)
+        fail_unsafe(
+            f"live browser process detected ({pids}) for profile '{profile}'. "
+            "Close the browser before mutating profile files."
+        )
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        dfd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def backup_file(src: Path, browser_key: str, subdir: str = "") -> Path:
+    try:
+        bdir = STATE_BACKUP_ROOT / browser_key / subdir if subdir else STATE_BACKUP_ROOT / browser_key
+        bdir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        bak = bdir / f"{src.name}.{stamp}"
+        seq = 1
+        while bak.exists():
+            bak = bdir / f"{src.name}.{stamp}.{seq}"
+            seq += 1
+        shutil.copy2(src, bak)
+        _fsync_dir(bdir)
+        return bak
+    except OSError as e:
+        fail_unsafe(f"Failed to create backup of '{src}': {e}")
+
+
+def write_text_atomic(
+    dst: Path, content: str, preserve_mode: bool = True, default_mode: int = 0o600
+) -> None:
+    tmp: Path | None = None
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        mode = dst.stat().st_mode & 0o777 if preserve_mode and dst.exists() else default_mode
+        fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.tmp.")
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+        _fsync_dir(dst.parent)
+    except OSError as e:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        fail_unsafe(f"Failed to atomically write '{dst}': {e}")
+    except Exception:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def write_local_state_atomic(profile: Path, browser_key: str, state: dict) -> Path | None:
+    ls = profile / "Local State"
+    bak = backup_file(ls, browser_key) if ls.is_file() else None
+    payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    write_text_atomic(ls, payload, preserve_mode=True, default_mode=0o600)
+    return bak
+
+
+# ─── FLAG RESOLUTION & MUTATION ──────────────────────────────────────────────
+
+def resolve_desired(feat: dict, value: str) -> tuple[str | None, str]:
+    v = value.strip()
+    vl = v.lower()
+    opts = feat.get("options") or []
+
+    if vl == "default":
+        return None, "Default"
+
+    if not opts:
+        if vl in ("enabled", "enable", "1", "@1", "true", "on"):
+            return feat["internal_name"], "Enabled"
+        if vl in ("disabled", "disable", "0", "@0", "false", "off"):
+            return None, "Default"
+        raise ValueError(
+            f"Single-toggle flag '{feat['internal_name']}' expects Enabled or Default, got '{value}'"
+        )
+
+    idx_match = re.fullmatch(r"@?(\d+)", v)
+    if idx_match:
+        idx = int(idx_match.group(1))
+        if idx >= len(opts):
+            choices = ", ".join(f"@{i}={o['description']}" for i, o in enumerate(opts))
+            raise ValueError(
+                f"Index @{idx} out of range for '{feat['internal_name']}'. Valid: {choices}"
+            )
+        return (
+            (None, "Default")
+            if idx == 0
+            else (opts[idx]["internal_name"], opts[idx]["description"])
+        )
+
+    exact = [(i, o) for i, o in enumerate(opts) if o["description"].lower() == vl]
+    if len(exact) == 1:
+        idx, opt = exact[0]
+        return (None, "Default") if idx == 0 else (opt["internal_name"], opt["description"])
+
+    choices = ", ".join(f"@{i}={o['description']!r}" for i, o in enumerate(opts))
+    raise ValueError(
+        f"Ambiguous or unknown value '{value}' for '{feat['internal_name']}'. Valid: {choices}"
+    )
+
+
+def current_labs_map(
+    ls: dict, by_raw: dict, unsupported: dict
+) -> tuple[dict[str, dict], list[str]]:
+    raw_list = ls.get("browser", {}).get("enabled_labs_experiments", []) or []
+    active: dict[str, dict] = {}
+    stale: list[str] = []
+    for raw in raw_list:
+        if raw in by_raw:
+            feat, idx, label = by_raw[raw]
+            active[feat["internal_name"]] = {
+                "raw": raw,
+                "index": idx,
+                "label": label,
+                "name": feat["name"],
+            }
+        else:
+            base = raw.split("@", 1)[0]
+            tag = "UNSUPPORTED" if base in unsupported else "STALE/EXPIRED"
+            stale.append(f"{raw} [{tag}]")
+    return active, stale
+
+
+def apply_changes(
+    ls: dict,
+    by_name: dict,
+    changes: dict[str, str],
+    replace_all: bool = False,
+    prune_stale: bool = False,
+    by_raw: dict | None = None,
+) -> tuple[list[str], list[str]]:
+    old_list = list(ls.get("browser", {}).get("enabled_labs_experiments", []) or [])
+    old_map: dict[str, str] = {raw.split("@", 1)[0]: raw for raw in old_list}
+    new_map: dict[str, str] = {}
+    summary: list[str] = []
+
+    if not replace_all:
+        for raw in old_list:
+            base = raw.split("@", 1)[0]
+            is_stale = (raw not in by_raw) if by_raw is not None else (base not in by_name)
+            if prune_stale and is_stale:
+                summary.append(f"  - {base}: {raw} -> (pruned stale)")
+                continue
+            new_map[base] = raw
+    else:
+        for raw in old_list:
+            base = raw.split("@", 1)[0]
+            if base not in changes:
+                summary.append(f"  - {base}: {raw} -> Default")
+
+    for flag_name, desired_val in changes.items():
+        if flag_name not in by_name:
+            raise ValueError(f"Unknown flag for this binary: '{flag_name}'")
+        raw_entry, label = resolve_desired(by_name[flag_name], desired_val)
+        prev = old_map.get(flag_name) if replace_all else new_map.get(flag_name)
+        if raw_entry is None:
+            new_map.pop(flag_name, None)
+            if prev is not None:
+                summary.append(f"  - {flag_name}: {prev} -> Default")
+        else:
+            new_map[flag_name] = raw_entry
+            if prev != raw_entry:
+                summary.append(
+                    f"  ~ {flag_name}: {prev or 'Default'} -> {raw_entry} ({label})"
+                )
+
+    return sorted(new_map.values()), summary
+
+
+def extract_user_cli_flags(raw_args: list[str]) -> list[str]:
+    """Strip Local State lab switches (--flag-switches-begin..end) and transient flags."""
+    cleaned: list[str] = []
+    enable_feats: list[str] = []
+    disable_feats: list[str] = []
+    in_labs = False
+
+    i = 0
+    while i < len(raw_args):
+        a = raw_args[i]
+        i += 1
+        if a == "--flag-switches-begin":
+            in_labs = True
+            continue
+        if a == "--flag-switches-end":
+            in_labs = False
+            continue
+        if a == "--" and not in_labs:
+            break
+        if in_labs or not a.startswith("--"):
+            continue
+        if a in TRANSIENT_BARE_FLAGS:
+            continue
+        if a in TRANSIENT_VALUE_FLAGS:
+            if i < len(raw_args) and not raw_args[i].startswith("--"):
+                i += 1
+            continue
+        if any(a.startswith(f"{vf}=") for vf in TRANSIENT_VALUE_FLAGS):
+            continue
+        if a == "--enable-features":
+            if i < len(raw_args) and not raw_args[i].startswith("--"):
+                enable_feats.extend(f for f in raw_args[i].split(",") if f)
+                i += 1
+            continue
+        if a == "--disable-features":
+            if i < len(raw_args) and not raw_args[i].startswith("--"):
+                disable_feats.extend(f for f in raw_args[i].split(",") if f)
+                i += 1
+            continue
+        if a.startswith("--enable-features="):
+            enable_feats.extend(f for f in a.split("=", 1)[1].split(",") if f)
+            continue
+        if a.startswith("--disable-features="):
+            disable_feats.extend(f for f in a.split("=", 1)[1].split(",") if f)
+            continue
+        if a not in cleaned:
+            cleaned.append(a)
+
+    if enable_feats:
+        cleaned.append("--enable-features=" + ",".join(dict.fromkeys(enable_feats)))
+    if disable_feats:
+        cleaned.append("--disable-features=" + ",".join(dict.fromkeys(disable_feats)))
+    return cleaned
+
+
+
+def _extract_feature_sets(tokens: list[str]) -> tuple[set[str], set[str], list[str]]:
+    """Return (enabled_features, disabled_features, non_feature_flags)."""
+    enabled: set[str] = set()
+    disabled: set[str] = set()
+    other: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if tok == "--enable-features":
+            if i < len(tokens) and not tokens[i].startswith("--"):
+                enabled.update(f.split(":", 1)[0] for f in tokens[i].split(",") if f)
+                i += 1
+            continue
+        if tok == "--disable-features":
+            if i < len(tokens) and not tokens[i].startswith("--"):
+                disabled.update(f.split(":", 1)[0] for f in tokens[i].split(",") if f)
+                i += 1
+            continue
+        if tok.startswith("--enable-features="):
+            enabled.update(f.split(":", 1)[0] for f in tok.split("=", 1)[1].split(",") if f)
+            continue
+        if tok.startswith("--disable-features="):
+            disabled.update(f.split(":", 1)[0] for f in tok.split("=", 1)[1].split(",") if f)
+            continue
+        if tok.startswith("--") and tok not in other:
+            other.append(tok)
+    return enabled, disabled, other
+
+
+_CHROMIUM_HELPER_EXACT = frozenset({"--type", "--crashpad-handler"})
+_CHROMIUM_HELPER_PREFIXES = (
+    "--type=",
+    "--crashpad-handler=",
+    "--utility-sub-type=",
+    "--renderer-client-id=",
+    "--service-sandbox-type=",
+)
+
+
+def _is_chromium_child_process(pargs: list[str]) -> bool:
+    return any(
+        a in _CHROMIUM_HELPER_EXACT or a.startswith(_CHROMIUM_HELPER_PREFIXES)
+        for a in pargs
+    )
+
+
+def detect_conflicts(
+    active_labs: dict,
+    confs: list[tuple[Path, list[str]]],
+    live_processes: list[tuple[int, str, list[str]]],
+    local_state_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Deterministic, read-only cross-layer conflict audit across Layers 1, 2, and 3."""
+    findings: list[dict[str, str]] = []
+
+    all_conf_tokens: list[str] = []
+    for _, toks in confs:
+        all_conf_tokens.extend(toks)
+    conf_en, conf_dis, conf_other = _extract_feature_sets(all_conf_tokens)
+    overlap_conf = sorted(conf_en & conf_dis)
+    if overlap_conf:
+        findings.append(
+            {
+                "code": "FEATURE_OVERLAP_CONF",
+                "severity": "warning",
+                "message": (
+                    "Layer 2 *-flags.conf lists feature(s) in both --enable-features and "
+                    f"--disable-features: {', '.join(overlap_conf)}"
+                ),
+            }
+        )
+
+    main_processes = [
+        (pid, comm, pargs)
+        for pid, comm, pargs in live_processes
+        if not _is_chromium_child_process(pargs)
+    ]
+
+    has_local_state = local_state_path is not None and local_state_path.is_file()
+
+    for pid, comm, pargs in main_processes:
+        user_live = extract_user_cli_flags(pargs)
+        live_en, live_dis, _ = _extract_feature_sets(user_live)
+        overlap_live = sorted(live_en & live_dis)
+        if overlap_live:
+            findings.append(
+                {
+                    "code": "FEATURE_OVERLAP_LIVE",
+                    "severity": "warning",
+                    "message": (
+                        f"PID {pid} ({comm}) has feature(s) in both --enable-features and "
+                        f"--disable-features: {', '.join(overlap_live)}"
+                    ),
+                }
+            )
+
+        if conf_other:
+            pargs_set = set(pargs)
+            missing = sorted(f for f in conf_other if f not in pargs_set)
+            if missing:
+                findings.append(
+                    {
+                        "code": "CONF_LIVE_DRIFT",
+                        "severity": "warning",
+                        "message": (
+                            f"PID {pid} ({comm}) is missing Layer 2 *-flags.conf flag(s) "
+                            f"(restart required): {', '.join(missing)}"
+                        ),
+                    }
+                )
+
+        if active_labs:
+            if "--no-experiments" in pargs:
+                findings.append(
+                    {
+                        "code": "LABS_LIVE_DRIFT",
+                        "severity": "warning",
+                        "message": (
+                            f"PID {pid} ({comm}) launched with --no-experiments (Safe Mode), "
+                            f"suppressing {len(active_labs)} active Local State override(s)"
+                        ),
+                    }
+                )
+            else:
+                proc_dir = Path(f"/proc/{pid}")
+                if has_local_state and proc_dir.exists():
+                    # On Linux, Chromium rewrites Local State periodically while running
+                    # (variations_seed, metrics, profile.info_cache) without modifying
+                    # enabled_labs_experiments, and does not rewrite /proc/<main_pid>/cmdline
+                    # with --flag-switches-begin. Do not false-positive on Local State mtime.
+                    pass
+                elif "--flag-switches-begin" not in pargs:
+                    findings.append(
+                        {
+                            "code": "LABS_LIVE_DRIFT",
+                            "severity": "warning",
+                            "message": (
+                                f"PID {pid} ({comm}) lacks --flag-switches-begin despite "
+                                f"{len(active_labs)} active Local State override(s) (restart required)"
+                            ),
+                        }
+                    )
+
+    return findings
+
+# ─── COMMANDS ────────────────────────────────────────────────────────────────
+
+def cmd_enum(args, binary: Path, profile: Path, spec: dict) -> None:
+    catalog = load_catalog(binary, force_sync=args.sync)
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, stale = current_labs_map(ls, by_raw, unsupported)
+    origin_flags = ls.get("browser", {}).get("origin_list_flags", {}) or {}
+    conf_candidates = [*spec.get("system_confs", []), *spec["confs"]]
+    confs, conf_warns = parse_conf_files(conf_candidates)
+    live = scan_live_processes(spec["comms"], profile, spec["profile"])
+    conflicts = detect_conflicts(active, confs, live, local_state_path=profile / "Local State")
+
+    if args.json:
+        out = {
+            "binary": str(binary),
+            "profile": str(profile),
+            "total_supported": len(by_name),
+            "labs_overrides": active,
+            "stale_entries": stale,
+            "origin_list_flags": origin_flags,
+            "conf_files": {str(p): toks for p, toks in confs},
+            "conf_warnings": conf_warns,
+            "live_processes": [{"pid": p, "comm": c, "args": a} for p, c, a in live],
+            "conflicts": conflicts,
+        }
+        print(json.dumps(out, indent=2))
+        return
+
+    print(f"Binary  : {binary}")
+    print(f"Profile : {profile} ({len(by_name)} supported flags, {len(active)} Local State overrides)")
+    print()
+
+    if args.all:
+        print("=== ALL SUPPORTED FLAGS ===")
+        for name in sorted(by_name):
+            if name in active:
+                a = active[name]
+                tag = f"[{a['label'].upper()} ({a['raw']})]"
+            else:
+                tag = "[DEFAULT]"
+            print(f"  {name:<48} {tag}")
+    else:
+        print("=== LAYER 1: Local State (chrome://flags overrides) ===")
+        if not active:
+            print("  (none — all flags at binary default)")
+        for name in sorted(active):
+            a = active[name]
+            print(f"  {name:<44} -> {a['label']} ({a['raw']})")
+        if stale:
+            print("\n  [!] Unrecognized / Expired entries in Local State:")
+            for s in stale:
+                print(f"      {s}")
+        if origin_flags:
+            print("\n  Origin-list flags:")
+            for k, v in origin_flags.items():
+                print(f"      {k} = {v}")
+
+    print("\n=== LAYER 2: Launcher Config (*-flags.conf) ===")
+    if not confs:
+        print("  (no *-flags.conf found)")
+    for p, toks in confs:
+        print(f"  {p}: {' '.join(toks) if toks else '(empty)'}")
+    for w in conf_warns:
+        print(f"  [!] WARNING: {w}")
+
+    print("\n=== LAYER 3: Live Browser Process ===")
+    if not live:
+        print("  (not running — safe to edit Local State)")
+    for pid, comm, pargs in live:
+        print(f"  PID {pid} ({comm}): {' '.join(pargs) if pargs else '(no extra CLI flags)'}")
+
+    if conflicts:
+        print("\n=== CROSS-LAYER CONFLICTS ===")
+        for c in conflicts:
+            print(f"  [!] {c['code']}: {c['message']}")
+
+
+def _export_value(feat: dict, entry: dict) -> str:
+    if entry["index"] is None:
+        return "Enabled"
+    label = entry["label"]
+    try:
+        resolved_raw, _ = resolve_desired(feat, label)
+        if resolved_raw == entry["raw"]:
+            return label
+    except ValueError:
+        pass
+    return f"@{entry['index']}"
+
+
+
+
+# ─── INTENT PROFILE, HOST PROBES, GOAL MATCHER & DECISION LEDGER (v1.2) ───────
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resolve_intent_path(args) -> Path:
+    custom = getattr(args, "intent", None)
+    return Path(custom).expanduser() if isinstance(custom, (str, Path)) and str(custom) else INTENT_PATH_DEFAULT
+
+
+def _resolve_ledger_path(args) -> Path:
+    custom = getattr(args, "ledger", None)
+    return Path(custom).expanduser() if isinstance(custom, (str, Path)) and str(custom) else LEDGER_PATH_DEFAULT
+
+
+def _profile_key(profile: Path) -> str:
+    return str(profile.expanduser().resolve())
+
+
+def validate_intent_doc(doc: dict) -> dict:
+    if not isinstance(doc, dict):
+        raise ValueError("intent.json root must be a JSON object")
+    schema = doc.get("schema", INTENT_SCHEMA)
+    if schema != INTENT_SCHEMA:
+        raise ValueError(f"unsupported intent schema: {schema!r} (expected {INTENT_SCHEMA!r})")
+    raw_postures = doc.get("postures", {})
+    if not isinstance(raw_postures, dict):
+        raise ValueError("intent.json 'postures' must be a JSON object")
+    postures: dict[str, str] = {}
+    for key, allowed in POSTURE_OPTIONS.items():
+        val = str(raw_postures.get(key, "unmanaged")).strip().lower()
+        if val not in allowed:
+            raise ValueError(
+                f"invalid posture '{key}={val}'; allowed: {', '.join(allowed)}"
+            )
+        postures[key] = val
+    unknown_postures = sorted(set(raw_postures) - set(POSTURE_OPTIONS))
+    if unknown_postures:
+        raise ValueError(f"unknown posture key(s) in intent.json: {', '.join(unknown_postures)}")
+
+    host_overrides = doc.get("host_overrides", {})
+    if not isinstance(host_overrides, dict):
+        raise ValueError("intent.json 'host_overrides' must be a JSON object")
+    clean_overrides: dict[str, str] = {}
+    for k, v in host_overrides.items():
+        if k not in ("display_server", "gpu_mode"):
+            raise ValueError(f"unknown host_overrides key: {k!r}")
+        sv = str(v).strip().lower()
+        if sv not in POSTURE_OPTIONS[k]:
+            raise ValueError(f"invalid host_overrides '{k}={sv}'; allowed: {', '.join(POSTURE_OPTIONS[k])}")
+        clean_overrides[k] = sv
+
+    pinned_flags = doc.get("pinned_flags", {})
+    if not isinstance(pinned_flags, dict):
+        raise ValueError("intent.json 'pinned_flags' must be a JSON object")
+    clean_pins: dict[str, dict] = {}
+    for fname, pspec in pinned_flags.items():
+        if isinstance(pspec, str):
+            clean_pins[fname] = {"desired": pspec.strip(), "reason": ""}
+        elif isinstance(pspec, dict) and isinstance(pspec.get("desired"), str) and pspec["desired"].strip():
+            clean_pins[fname] = {
+                "desired": pspec["desired"].strip(),
+                "reason": str(pspec.get("reason", "")).strip(),
+            }
+        else:
+            raise ValueError(f"invalid pinned_flags entry for '{fname}': expected string or {{desired, reason}}")
+
+    raw_custom = doc.get("custom_rules", [])
+    if not isinstance(raw_custom, list):
+        raise ValueError("intent.json 'custom_rules' must be a JSON list")
+    clean_custom: list[dict[str, str]] = []
+    for idx, rule in enumerate(raw_custom):
+        if not isinstance(rule, dict):
+            raise ValueError(f"custom_rules[{idx}] must be a JSON object")
+        pat = str(rule.get("pattern", "")).strip()
+        exp = str(rule.get("expect", "")).strip().lower()
+        if not pat or not exp:
+            raise ValueError(f"custom_rules[{idx}] requires non-empty 'pattern' and 'expect'")
+        if exp not in ("enabled", "disabled", "default") and not exp.startswith("contains:"):
+            raise ValueError(
+                f"custom_rules[{idx}] invalid expect={exp!r} "
+                "(allowed: enabled, disabled, default, contains:<text>)"
+            )
+        clean_custom.append(
+            {
+                "pattern": pat,
+                "expect": exp,
+                "reason": str(rule.get("reason", "")).strip(),
+            }
+        )
+
+    notes = str(doc.get("notes", "")).strip()
+    return {
+        "schema": INTENT_SCHEMA,
+        "updated_at": str(doc.get("updated_at") or _utc_now_iso()),
+        "postures": postures,
+        "host_overrides": clean_overrides,
+        "pinned_flags": clean_pins,
+        "custom_rules": clean_custom,
+        "notes": notes,
+    }
+
+
+def load_intent(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        fail_unsafe(f"Corrupt or unreadable intent file '{path}': {e}")
+    try:
+        return validate_intent_doc(raw)
+    except ValueError as e:
+        fail_unsafe(f"Invalid intent file '{path}': {e}")
+
+
+def save_intent(path: Path, doc: dict) -> dict:
+    clean = validate_intent_doc(doc)
+    clean["updated_at"] = _utc_now_iso()
+    write_text_atomic(path, json.dumps(clean, indent=2) + "\n", preserve_mode=False)
+    return clean
+
+
+
+DEBUG_DEFAULT_OFF_FLAGS: frozenset[str] = frozenset({
+    "mark-all-credentials-as-leaked",
+    "cast-streaming-performance-overlay",
+})
+
+_PCI_GPU_VENDORS: dict[str, str] = {
+    "0x10de": "nvidia",
+    "0x1002": "amd",
+    "0x8086": "intel",
+}
+
+
+def _is_debug_default_off_flag(flag_name: str) -> bool:
+    low = flag_name.lower()
+    return low in DEBUG_DEFAULT_OFF_FLAGS or low.endswith("-for-manual-testing")
+
+
+def _probe_linux_gpu_vendors(drm_root: Path = Path("/sys/class/drm")) -> list[str]:
+    vendors: list[str] = []
+    seen: set[str] = set()
+    try:
+        if not drm_root.is_dir():
+            return []
+        for vfile in sorted(drm_root.glob("card*/device/vendor")):
+            try:
+                vid = vfile.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                continue
+            name = _PCI_GPU_VENDORS.get(vid)
+            if name and name not in seen:
+                seen.add(name)
+                vendors.append(name)
+    except OSError:
+        return []
+    return vendors
+
+
+def _flag_posture_domain(flag_name: str) -> str | None:
+    for domain, patterns, _ in _POSTURE_MATCHERS:
+        if any(fnmatch.fnmatchcase(flag_name, pat) for pat in patterns):
+            return domain
+    return None
+
+
+def _expired_domain_coverage(
+    expired_names: list[str],
+    active: dict[str, dict],
+) -> dict[str, int]:
+    """For each posture domain touched by expired flags, count active non-expired flags in that domain."""
+    domains = {d for n in expired_names if (d := _flag_posture_domain(n))}
+    cov: dict[str, int] = {}
+    for d in sorted(domains):
+        n_active = sum(
+            1
+            for fname, info in active.items()
+            if not info.get("expired") and _flag_posture_domain(fname) == d
+        )
+        cov[d] = n_active
+    return cov
+
+
+def _gpu_flag_advisory(flag_name: str, current_label: str, gpu_vendor: str) -> str | None:
+    if not gpu_vendor or gpu_vendor == "unknown":
+        return None
+    vendors = {v.strip().lower() for v in gpu_vendor.split("+") if v.strip()}
+    if flag_name == "vaapi-on-nvidia-gpus":
+        if "nvidia" not in vendors:
+            return (
+                f"Host GPU is {gpu_vendor} (no NVIDIA DRM device in /sys/class/drm); "
+                "vaapi-on-nvidia-gpus does not apply and is safe to revert to Default."
+            )
+        if current_label.strip().lower() == "disabled":
+            return (
+                f"Host GPU includes NVIDIA ({gpu_vendor}); "
+                "vaapi-on-nvidia-gpus=Disabled turns off NVIDIA VA-API hardware video decode."
+            )
+    return None
+
+
+def probe_host_context(
+    confs: list[tuple[Path, list[str]]], intent: dict | None = None
+) -> dict[str, dict[str, str]]:
+    """Read-only host probes with explicit intent.json overrides taking strict precedence."""
+    env_session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+    if env_session in ("wayland", "x11"):
+        probed_display = env_session
+    elif os.environ.get("WAYLAND_DISPLAY", "").strip():
+        probed_display = "wayland"
+    elif os.environ.get("DISPLAY", "").strip():
+        probed_display = "x11"
+    else:
+        probed_display = "unknown"
+
+    flat_conf = [t.lower() for _, toks in confs for t in toks]
+    disabled_gpu_markers = ("--disable-gpu", "--disable-gpu-compositing")
+    sw_markers = (
+        "--use-angle=swiftshader",
+        "--use-gl=swiftshader",
+        "--enable-unsafe-swiftshader",
+    )
+    if any(t == m or t.startswith(m + "=") for t in flat_conf for m in disabled_gpu_markers):
+        probed_gpu = "disabled"
+    elif any(t == m or t.startswith(m + "=") for t in flat_conf for m in sw_markers):
+        probed_gpu = "software"
+    else:
+        probed_gpu = "unknown"
+
+    overrides = (intent or {}).get("host_overrides", {})
+    ctx: dict[str, dict[str, str]] = {}
+    for key, probed in (("display_server", probed_display), ("gpu_mode", probed_gpu)):
+        if key in overrides and overrides[key] != "unmanaged":
+            ctx[key] = {"value": overrides[key], "source": "intent_override"}
+        else:
+            ctx[key] = {"value": probed, "source": "host_probe"}
+    vendors = _probe_linux_gpu_vendors()
+    ctx["gpu_vendor"] = {
+        "value": "+".join(vendors) if vendors else "unknown",
+        "source": "sysfs_drm" if vendors else "host_probe",
+    }
+    return ctx
+
+
+def evaluate_goal_alignment(
+    flag_name: str,
+    current_label: str,
+    intent: dict | None,
+    *,
+    is_single_toggle: bool = False,
+) -> dict:
+    """Deterministic, zero-guessing goal alignment against declared intent.json."""
+    if not intent:
+        return {"status": "UNCLASSIFIED", "domain": None, "detail": "no intent.json declared (facts-only)"}
+
+    low_lbl = current_label.strip().lower()
+    norm_lbl = "disabled" if (is_single_toggle and low_lbl == "default") else low_lbl
+    pins = intent.get("pinned_flags", {})
+    if flag_name in pins:
+        desired = pins[flag_name]["desired"]
+        reason = pins[flag_name].get("reason", "")
+        low_des = desired.strip().lower()
+        norm_des = "disabled" if (is_single_toggle and low_des == "default") else low_des
+        aligned = norm_lbl == norm_des
+        return {
+            "status": "ALIGNED" if aligned else "CONFLICTS_WITH_GOAL",
+            "domain": "pinned_flags",
+            "detail": (
+                f"pinned={desired}" + (f" ({reason})" if reason else "")
+            ),
+        }
+
+    for rule in intent.get("custom_rules", []):
+        if fnmatch.fnmatchcase(flag_name, rule["pattern"]):
+            exp = rule["expect"]
+            reason = rule.get("reason", "")
+            if exp.startswith("contains:"):
+                needle = exp.split(":", 1)[1]
+                status = "ALIGNED" if needle in low_lbl else ("UNCLASSIFIED" if low_lbl == "default" else "CONFLICTS_WITH_GOAL")
+            else:
+                status = "ALIGNED" if low_lbl == exp else "CONFLICTS_WITH_GOAL"
+            return {
+                "status": status,
+                "domain": "custom_rules",
+                "detail": f"rule {rule['pattern']} expects {exp}" + (f" ({reason})" if reason else ""),
+            }
+
+    postures = intent.get("postures", {})
+    for domain, patterns, expectation_map in _POSTURE_MATCHERS:
+        if any(fnmatch.fnmatchcase(flag_name, pat) for pat in patterns):
+            posture_val = postures.get(domain, "unmanaged")
+            if posture_val == "unmanaged" or posture_val not in expectation_map:
+                return {
+                    "status": "UNCLASSIFIED",
+                    "domain": domain,
+                    "detail": f"posture {domain}={posture_val}",
+                }
+            exp = expectation_map[posture_val]
+            if exp.startswith("contains:"):
+                needle = exp.split(":", 1)[1]
+                if needle in low_lbl:
+                    status = "ALIGNED"
+                elif low_lbl == "default":
+                    status = "UNCLASSIFIED"
+                else:
+                    status = "CONFLICTS_WITH_GOAL"
+            else:
+                if norm_lbl == exp:
+                    status = "ALIGNED"
+                elif norm_lbl in ("enabled", "disabled"):
+                    status = "CONFLICTS_WITH_GOAL"
+                else:
+                    status = "UNCLASSIFIED"
+            return {
+                "status": status,
+                "domain": domain,
+                "detail": f"{domain}={posture_val} expects {exp}",
+            }
+
+    return {"status": "UNCLASSIFIED", "domain": None, "detail": "no matching posture rule"}
+
+
+def load_ledger(path: Path) -> dict:
+    if not path.exists():
+        return {"schema": LEDGER_SCHEMA, "profiles": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        fail_unsafe(f"Corrupt or unreadable decision ledger '{path}': {e}")
+    if not isinstance(raw, dict):
+        fail_unsafe(f"Corrupt decision ledger '{path}': root must be a JSON object")
+    schema = raw.get("schema", LEDGER_SCHEMA)
+    if schema != LEDGER_SCHEMA:
+        fail_unsafe(f"Unsupported decision ledger schema in '{path}': {schema!r}")
+    profiles = raw.get("profiles")
+    if profiles is None:
+        raw["profiles"] = {}
+    elif not isinstance(profiles, dict):
+        fail_unsafe(f"Corrupt decision ledger '{path}': 'profiles' must be an object")
+    else:
+        for pk, pval in profiles.items():
+            if not isinstance(pval, dict):
+                fail_unsafe(f"Corrupt decision ledger '{path}': profile '{pk}' must be an object")
+            ents = pval.get("entries")
+            if ents is None:
+                pval["entries"] = {}
+            elif not isinstance(ents, dict):
+                fail_unsafe(f"Corrupt decision ledger '{path}': profile '{pk}' entries must be an object")
+            else:
+                for fk, ev in ents.items():
+                    if not isinstance(ev, dict):
+                        fail_unsafe(f"Corrupt decision ledger '{path}': entry '{fk}' must be an object")
+                    v = ev.get("verdict")
+                    if v not in VALID_VERDICTS:
+                        fail_unsafe(f"Corrupt decision ledger '{path}': entry '{fk}' invalid verdict {v!r}")
+                    if v == "SET" and (not isinstance(ev.get("target_state"), str) or not ev.get("target_state").strip()):
+                        fail_unsafe(f"Corrupt decision ledger '{path}': SET entry '{fk}' missing target_state")
+    return raw
+
+
+def save_ledger(path: Path, doc: dict) -> None:
+    write_text_atomic(path, json.dumps(doc, indent=2) + "\n", preserve_mode=False)
+
+
+def _token_matches_flag(token: str, needle: str) -> bool:
+    tl = token.strip().lower()
+    if not tl.startswith("--"):
+        return False
+    body = tl[2:]
+    sw_name, sep, sw_val = body.partition("=")
+    if sw_name == needle:
+        return True
+    if sw_name in ("enable-features", "disable-features") and sep:
+        for feat in sw_val.split(","):
+            fname = feat.split(":", 1)[0].split("<", 1)[0].strip()
+            if fname == needle:
+                return True
+    return False
+
+
+def _flag_layer_hits(
+    flag_name: str,
+    confs: list[tuple[Path, list[str]]],
+    live: list[tuple[int, str, list[str]]],
+) -> tuple[list[str], list[str]]:
+    needle = flag_name.lower()
+    conf_hits: set[str] = set()
+    for p, toks in confs:
+        for t in toks:
+            if _token_matches_flag(t, needle):
+                conf_hits.add(f"{p.name}:{t}")
+    live_hits: set[str] = set()
+    for _, _, args in live:
+        if _is_chromium_child_process(args):
+            continue
+        for a in args:
+            if _token_matches_flag(a, needle):
+                live_hits.add(a)
+    return sorted(conf_hits), sorted(live_hits)
+
+
+def build_observed_state(
+    flag_name: str,
+    active: dict[str, dict],
+    confs: list[tuple[Path, list[str]]],
+    live: list[tuple[int, str, list[str]]],
+) -> dict:
+    local_lbl = active[flag_name]["label"] if flag_name in active else "Default"
+    conf_hits, live_hits = _flag_layer_hits(flag_name, confs, live)
+    return {
+        "local_state": local_lbl,
+        "conf_hits": conf_hits,
+        "live_hits": live_hits,
+    }
+
+
+def classify_ledger_entry(entry: dict | None, observed: dict) -> str:
+    if entry is None:
+        return "UNADJUDICATED"
+    verdict = entry.get("verdict")
+    if verdict == "DEFER":
+        return "DEFERRED"
+    pinned_obs = entry.get("observed_state_at_decision")
+    if not isinstance(pinned_obs, dict):
+        return "DRIFTED"
+    # Compare persistent layers (Local State + *-flags.conf); live_hits vanish
+    # legitimately when the browser is closed before `apply-decisions`.
+    if (
+        pinned_obs.get("local_state") != observed.get("local_state")
+        or pinned_obs.get("conf_hits") != observed.get("conf_hits")
+    ):
+        return "DRIFTED"
+    if verdict in ("REVERT", "SET"):
+        target = entry.get("target_state")
+        if observed.get("local_state") != target:
+            return "PENDING_APPLY"
+    return "SETTLED"
+
+
+def summarize_adjudication(
+    active: dict[str, dict],
+    confs: list[tuple[Path, list[str]]],
+    live: list[tuple[int, str, list[str]]],
+    intent: dict | None,
+    ledger_entries: dict[str, dict],
+) -> dict:
+    """Classify all active flags and any existing ledger entries (zero silent drops)."""
+    all_flags = sorted(set(active.keys()) | set(ledger_entries.keys()))
+    buckets: dict[str, list[str]] = {
+        "settled": [],
+        "pending_apply": [],
+        "drifted": [],
+        "deferred": [],
+        "unadjudicated": [],
+    }
+    alignment_counts = {"ALIGNED": 0, "CONFLICTS_WITH_GOAL": 0, "UNCLASSIFIED": 0}
+    per_flag: dict[str, dict] = {}
+    for fname in all_flags:
+        obs = build_observed_state(fname, active, confs, live)
+        entry = ledger_entries.get(fname)
+        status = classify_ledger_entry(entry, obs)
+        buckets[status.lower()].append(fname)
+        align = evaluate_goal_alignment(fname, obs["local_state"], intent)
+        if fname in active:
+            alignment_counts[align["status"]] += 1
+        per_flag[fname] = {
+            "status": status,
+            "observed": obs,
+            "goal_alignment": align,
+            "verdict": entry.get("verdict") if entry else None,
+            "target_state": entry.get("target_state") if entry else None,
+        }
+    return {
+        "counts": {k: len(v) for k, v in buckets.items()},
+        **buckets,
+        "goal_alignment_counts": alignment_counts,
+        "reverted_settled_count": sum(
+            1 for f in all_flags if f not in active and per_flag[f]["status"] == "SETTLED"
+        ),
+        "flags": per_flag,
+    }
+
+
+def cmd_intent(args, *, quiet_next_step: bool = False) -> None:
+    intent_path = _resolve_intent_path(args)
+    action = getattr(args, "intent_cmd", "show")
+    if action == "show":
+        doc = load_intent(intent_path)
+        if getattr(args, "json", False):
+            out = (
+                {"status": "LOADED", "path": str(intent_path), "intent": doc}
+                if doc is not None
+                else {"status": "NO_INTENT_DECLARED", "path": str(intent_path), "intent": None}
+            )
+            print(json.dumps(out, indent=2))
+            return
+        if doc is None:
+            print(f"Intent status : NO_INTENT_DECLARED ({intent_path})")
+            print("Audit mode    : FACTS-ONLY (run `cflagctl intent init` to declare goals)")
+            return
+        print(f"Intent file   : {intent_path}")
+        print(f"Updated       : {doc['updated_at']}")
+        print("Postures:")
+        for k, v in doc["postures"].items():
+            print(f"  - {k}: {v}")
+        if doc["host_overrides"]:
+            print("Host overrides:")
+            for k, v in doc["host_overrides"].items():
+                print(f"  - {k}: {v}")
+        if doc["pinned_flags"]:
+            print("Pinned flags:")
+            for k, v in sorted(doc["pinned_flags"].items()):
+                r = f" ({v['reason']})" if v.get("reason") else ""
+                print(f"  - {k}: {v['desired']}{r}")
+        if doc.get("custom_rules"):
+            print("Custom rules:")
+            for r in doc["custom_rules"]:
+                rsn = f" ({r['reason']})" if r.get("reason") else ""
+                print(f"  - {r['pattern']} -> {r['expect']}{rsn}")
+        if doc["notes"]:
+            print(f"Notes         : {doc['notes']}")
+        return
+
+    if action == "pin":
+        doc = load_intent(intent_path) or {
+            "schema": INTENT_SCHEMA,
+            "postures": {k: "unmanaged" for k in POSTURE_OPTIONS},
+            "host_overrides": {},
+            "pinned_flags": {},
+            "custom_rules": [],
+            "notes": "",
+        }
+        doc.setdefault("pinned_flags", {})[args.flag] = {
+            "desired": args.desired.strip(),
+            "reason": (args.reason or "").strip(),
+        }
+        save_intent(intent_path, doc)
+        print(f"Pinned {args.flag}={args.desired.strip()} in {intent_path}")
+        return
+
+    if action == "rule":
+        doc = load_intent(intent_path) or {
+            "schema": INTENT_SCHEMA,
+            "postures": {k: "unmanaged" for k in POSTURE_OPTIONS},
+            "host_overrides": {},
+            "pinned_flags": {},
+            "custom_rules": [],
+            "notes": "",
+        }
+        rules = [r for r in doc.get("custom_rules", []) if r.get("pattern") != args.pattern]
+        rules.append(
+            {
+                "pattern": args.pattern.strip(),
+                "expect": args.expect.strip().lower(),
+                "reason": (args.reason or "").strip(),
+            }
+        )
+        doc["custom_rules"] = rules
+        save_intent(intent_path, doc)
+        print(f"Saved custom rule {args.pattern.strip()} -> {args.expect.strip().lower()} in {intent_path}")
+        return
+
+    # intent init
+    existing = load_intent(intent_path) or {
+        "schema": INTENT_SCHEMA,
+        "postures": {k: "unmanaged" for k in POSTURE_OPTIONS},
+        "host_overrides": {},
+        "pinned_flags": {},
+        "notes": "",
+    }
+    postures = dict(existing["postures"])
+    cli_supplied = False
+    for key in POSTURE_OPTIONS:
+        arg_val = getattr(args, key, None)
+        if isinstance(arg_val, str):
+            postures[key] = arg_val.strip().lower()
+            cli_supplied = True
+
+    notes = existing.get("notes", "")
+    raw_notes_arg = getattr(args, "notes", None)
+    if isinstance(raw_notes_arg, str):
+        notes = args.notes
+        cli_supplied = True
+
+    if not cli_supplied:
+        if getattr(args, "non_interactive", False) or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.exit(
+                "error: `cflagctl intent init` requires an interactive TTY or explicit posture flags "
+                "(e.g. --display-server wayland --gpu-mode software)"
+            )
+        print(f"Initializing operator intent ({intent_path}). Press Enter to keep the current value.\n")
+        total_postures = len(POSTURE_OPTIONS)
+        for idx, (key, allowed) in enumerate(POSTURE_OPTIONS.items(), 1):
+            cur = postures[key]
+            opts_str = "/".join(allowed)
+            meta = POSTURE_METADATA[key]
+            pats = _patterns_for_posture(key)
+            print(f"[{idx}/{total_postures}] {key}")
+            print(f"  What it controls : {meta['summary']}")
+            print(f"  Flags matched    : {', '.join(pats)}")
+            for opt in allowed:
+                print(f"    - {opt:<9}: {meta['choices'][opt]}")
+            while True:
+                try:
+                    raw = input(f"  Choose [{opts_str}] (current: {cur}): ").strip().lower()
+                except EOFError:
+                    sys.exit("Aborted.")
+                if not raw:
+                    break
+                if raw in allowed:
+                    postures[key] = raw
+                    break
+                print(f"    Invalid choice '{raw}'. Choose one of: {opts_str}")
+            print()
+        print("[notes] Optional freeform memo (for your own reference; has no effect on flag matching).")
+        print("  Press Enter to keep current value or leave blank.")
+        try:
+            raw_notes = input(f"  Notes (current: {notes or 'none'}): ").strip()
+            if raw_notes:
+                notes = raw_notes
+        except EOFError:
+            sys.exit("Aborted.")
+
+    new_doc = {
+        "schema": INTENT_SCHEMA,
+        "postures": postures,
+        "host_overrides": existing.get("host_overrides", {}),
+        "pinned_flags": existing.get("pinned_flags", {}),
+        "custom_rules": existing.get("custom_rules", []),
+        "notes": notes,
+    }
+    saved = save_intent(intent_path, new_doc)
+    print(f"Saved intent profile: {intent_path}")
+    for k, v in saved["postures"].items():
+        print(f"  - {k}: {v}")
+    if not quiet_next_step:
+        print("\nNext step: run `cflagctl audit` to see your goal-aligned flag breakdown.")
+
+
+def _merge_batch_ledger(
+    batch_path: Path,
+    by_name: dict,
+    active: dict[str, dict],
+    confs: list[tuple[Path, list[str]]],
+    live: list[tuple[int, str, list[str]]],
+    ledger_doc: dict,
+    prof_key: str,
+) -> int:
+    try:
+        raw = json.loads(batch_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f"error: cannot read batch ledger '{batch_path}': {e}")
+    if not isinstance(raw, dict):
+        sys.exit("error: batch ledger root must be a JSON object")
+    items = raw.get("decisions") if isinstance(raw.get("decisions"), dict) else raw
+    if not isinstance(items, dict):
+        sys.exit("error: batch ledger must map flag names to verdict objects")
+
+    entries = ledger_doc.setdefault("profiles", {}).setdefault(prof_key, {}).setdefault("entries", {})
+    count = 0
+    for fname, spec in sorted(items.items()):
+        if fname in ("schema", "profiles"):
+            continue
+        if fname not in by_name:
+            raise ValueError(f"unknown flag in batch ledger: '{fname}'")
+        if not isinstance(spec, dict):
+            raise ValueError(f"verdict for '{fname}' must be a JSON object")
+        verdict = str(spec.get("verdict", "")).strip().upper()
+        if verdict not in VALID_VERDICTS:
+            raise ValueError(f"invalid verdict '{verdict}' for '{fname}' (valid: {', '.join(VALID_VERDICTS)})")
+        obs = build_observed_state(fname, active, confs, live)
+        if verdict == "KEEP":
+            target_state = obs["local_state"]
+        elif verdict == "REVERT":
+            target_state = "Default"
+        elif verdict == "DEFER":
+            target_state = None
+        else:  # SET
+            raw_target = spec.get("target_state")
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                raise ValueError(f"SET verdict for '{fname}' requires non-empty 'target_state'")
+            _, canonical_lbl = resolve_desired(by_name[fname], raw_target)
+            target_state = canonical_lbl
+        entries[fname] = {
+            "flag": fname,
+            "verdict": verdict,
+            "target_state": target_state,
+            "observed_state_at_decision": obs,
+            "reason": str(spec.get("reason", "")).strip(),
+            "decided_at": _utc_now_iso(),
+        }
+        count += 1
+    return count
+
+
+def cmd_adjudicate(args, binary: Path, profile: Path, spec: dict) -> None:
+    """Resumable per-flag adjudication workflow backed by decisions.json."""
+    catalog = load_catalog(binary, force_sync=bool(getattr(args, "sync", False)))
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, _ = current_labs_map(ls, by_raw, unsupported)
+    conf_candidates = [*spec.get("system_confs", []), *spec["confs"]]
+    confs, _ = parse_conf_files(conf_candidates)
+    live = scan_live_processes(spec["comms"], profile, spec["profile"])
+
+    intent_path = _resolve_intent_path(args)
+    ledger_path = _resolve_ledger_path(args)
+    intent = load_intent(intent_path)
+    host_ctx = probe_host_context(confs, intent)
+    ledger_doc = load_ledger(ledger_path)
+    prof_key = _profile_key(profile)
+    entries = ledger_doc.setdefault("profiles", {}).setdefault(prof_key, {}).setdefault("entries", {})
+
+    from_ledger = getattr(args, "from_ledger", None)
+    if from_ledger:
+        n = _merge_batch_ledger(Path(from_ledger).expanduser(), by_name, active, confs, live, ledger_doc, prof_key)
+        save_ledger(ledger_path, ledger_doc)
+        print(f"Recorded {n} verdict(s) into {ledger_path} for profile {prof_key}")
+        return
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit(
+            "error: `cflagctl adjudicate` requires an interactive TTY "
+            "(or pass --from-ledger FILE for non-interactive batch verdicts)"
+        )
+
+    summary = summarize_adjudication(active, confs, live, intent, entries)
+    only = getattr(args, "only", "pending")
+    re_review = bool(getattr(args, "re_review", False))
+    if re_review or only == "all":
+        queue_flags = sorted(active.keys())
+    elif only == "unadjudicated":
+        queue_flags = list(summary["unadjudicated"])
+    elif only == "drifted":
+        queue_flags = list(summary["drifted"])
+    elif only == "conflicts":
+        queue_flags = sorted(
+            f for f, info in summary["flags"].items()
+            if info["goal_alignment"]["status"] == "CONFLICTS_WITH_GOAL"
+        )
+    else:  # pending
+        queue_flags = sorted(
+            set(summary["unadjudicated"]) | set(summary["drifted"]) | set(summary["deferred"])
+        )
+
+    if not queue_flags:
+        print(f"All flags for {prof_key} are settled (0 pending). Pass --re-review to walk all active flags.")
+        return
+
+    print(f"Adjudicating {len(queue_flags)} flag(s) for {prof_key}")
+    print(f"Intent : {'LOADED (' + str(intent_path) + ')' if intent else 'NONE (FACTS-ONLY)'}")
+    print(f"Host   : display={host_ctx['display_server']['value']} ({host_ctx['display_server']['source']}), "
+          f"gpu={host_ctx['gpu_mode']['value']} ({host_ctx['gpu_mode']['source']})")
+    print(f"Ledger : {ledger_path} (saved after every verdict)\n")
+
+    decided = 0
+    for idx, fname in enumerate(queue_flags, 1):
+        verdict, entry = _prompt_single_flag(
+            idx, len(queue_flags), fname, by_name, active, confs, live, intent, entries
+        )
+        if verdict == "quit" or entry is None:
+            print(f"Paused after {decided} verdict(s). Progress saved to {ledger_path}.")
+            print("Next step: re-run `cflagctl adjudicate` to resume, or `cflagctl apply-decisions --dry-run` to preview settled verdicts.")
+            return
+        entries[fname] = entry
+        save_ledger(ledger_path, ledger_doc)
+        decided += 1
+        target_state = entry.get("target_state")
+        print(f"  -> Staged {verdict}" + (f" ({target_state})" if target_state else "") + " in decisions.json (Local State untouched)\n")
+
+    print(f"Completed adjudication: {decided} verdict(s) saved to {ledger_path}.")
+    print("Next step: run `cflagctl apply-decisions --dry-run` to preview mutations, then close the browser and run `cflagctl apply-decisions`.")
+
+
+def _prompt_single_flag(
+    idx: int,
+    total: int,
+    fname: str,
+    by_name: dict,
+    active: dict[str, dict],
+    confs: list[tuple[Path, list[str]]],
+    live: list[tuple[int, str, list[str]]],
+    intent: dict | None,
+    entries: dict[str, dict],
+) -> tuple[str | None, dict | None]:
+    """Prompt operator for one flag. Returns ('quit', None) or (verdict, entry_dict)."""
+    feat = by_name.get(fname, {"internal_name": fname, "name": fname, "description": "(unknown)", "options": []})
+    obs = build_observed_state(fname, active, confs, live)
+    align = evaluate_goal_alignment(
+        fname, obs["local_state"], intent, is_single_toggle=not bool(feat.get("options"))
+    )
+    prev = entries.get(fname)
+    prev_status = classify_ledger_entry(prev, obs)
+    expired_tag = " [EXPIRED]" if _EXPIRED_PREFIX_RE.search(feat.get("description", "")) else ""
+
+    print(f"[{idx}/{total}] {fname}{expired_tag}")
+    print(f"  Title   : {feat.get('name', fname)}")
+    print(f"  Desc    : {feat.get('description', '(none)')}")
+    print(
+        f"  Layers  : Local State={obs['local_state']}"
+        + (f" | Conf={', '.join(obs['conf_hits'])}" if obs["conf_hits"] else "")
+        + (f" | Live={', '.join(obs['live_hits'])}" if obs["live_hits"] else "")
+    )
+    if obs["conf_hits"]:
+        print(
+            "  Warn    : Also set in *-flags.conf "
+            "(cflagctl only edits Local State; edit conf manually to remove CLI override)."
+        )
+    if obs["live_hits"]:
+        print(
+            "  Warn    : Active on live browser CLI "
+            "(CLI flags override Local State until browser restart/removal)."
+        )
+    if expired_tag:
+        cov = _expired_domain_coverage([fname], active)
+        cov_txt = ", ".join(f"{d}={n} active non-expired" for d, n in cov.items() if n > 0)
+        print(
+            "  Info    : Expired in binary (obsolete/unreferenced on upgrade; safe to revert to Default)"
+            + (f" — covered by {cov_txt}." if cov_txt else ".")
+        )
+    if _is_debug_default_off_flag(fname) and obs["local_state"].strip().lower() == "disabled":
+        print(
+            "  Info    : Debug/QA flag already off at Default — redundant override, safe to revert to Default."
+        )
+    gpu_adv = _gpu_flag_advisory(
+        fname, obs["local_state"], "+".join(_probe_linux_gpu_vendors()) or "unknown"
+    )
+    if gpu_adv:
+        print(f"  Info    : {gpu_adv}")
+    print(f"  Goal    : {align['status']} ({align['detail']})")
+    if prev:
+        print(f"  Prior   : {prev_status} (verdict={prev.get('verdict')}, target={prev.get('target_state')})")
+    opts = feat.get("options") or []
+    if opts:
+        choices = ", ".join(f"@{i}={o['description']}" for i, o in enumerate(opts))
+        print(f"  Options : {choices}")
+    else:
+        print("  Options : @0=Default, @1=Enabled")
+
+    reason = (prev or {}).get("reason", "")
+    while True:
+        try:
+            raw_ans = input(
+                f"  Stage (dry-run only; Local State unchanged) "
+                f"[k=Keep {obs['local_state']}, r=Stage Default, @N/s=Stage option, d=Defer, n=Note, q=Quit]: "
+            ).strip()
+        except EOFError:
+            raw_ans = "q"
+        ans = raw_ans.lower()
+        if ans == "q":
+            return "quit", None
+        if ans == "n":
+            try:
+                reason = input("  Reason/note: ").strip()
+            except EOFError:
+                pass
+            continue
+        if ans == "k":
+            verdict, target_state = "KEEP", obs["local_state"]
+            break
+        if ans == "r":
+            verdict, target_state = "REVERT", "Default"
+            break
+        if ans == "d":
+            verdict, target_state = "DEFER", None
+            break
+        if ans == "s":
+            try:
+                raw_val = input("  Target value (e.g. Enabled, Disabled, Default, @1): ").strip()
+            except EOFError:
+                continue
+            try:
+                _, canonical_lbl = resolve_desired(feat, raw_val)
+            except ValueError as e:
+                print(f"  Invalid value: {e}")
+                continue
+            verdict = "REVERT" if canonical_lbl == "Default" else "SET"
+            target_state = canonical_lbl
+            break
+        # Direct option shorthand: accept @N, N, or option label (e.g. @9, 9, Disabled) directly
+        if raw_ans:
+            try:
+                _, canonical_lbl = resolve_desired(feat, raw_ans)
+                verdict = "REVERT" if canonical_lbl == "Default" else "SET"
+                target_state = canonical_lbl
+                break
+            except ValueError:
+                pass
+        print("  Unknown action. Choose k, r, @N (or option label), s, d, n, or q.")
+
+    return verdict, {
+        "flag": fname,
+        "verdict": verdict,
+        "target_state": target_state,
+        "observed_state_at_decision": obs,
+        "reason": reason,
+        "decided_at": _utc_now_iso(),
+    }
+
+
+def cmd_review(args, browser_key: str, binary: Path, profile: Path, spec: dict) -> None:
+    """Single-command guided review: conflicts -> unclassified -> expired matches -> active matches -> optional apply."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit(
+            "error: `cflagctl review` requires an interactive TTY "
+            "(use `cflagctl audit --json` or `cflagctl adjudicate --from-ledger FILE` in scripts)"
+        )
+
+    intent_path = _resolve_intent_path(args)
+    ledger_path = _resolve_ledger_path(args)
+    intent = load_intent(intent_path)
+    if intent is None:
+        print(f"No goal profile found at {intent_path}.")
+        try:
+            setup_now = input("Set your browser goals now before reviewing? [Y/n]: ").strip().lower()
+        except EOFError:
+            setup_now = "n"
+        if setup_now in ("", "y", "yes"):
+            init_ns = argparse.Namespace(
+                intent_cmd="init",
+                intent=str(intent_path),
+                non_interactive=False,
+                notes=None,
+                **{k: None for k in POSTURE_OPTIONS},
+            )
+            cmd_intent(init_ns, quiet_next_step=True)
+            intent = load_intent(intent_path)
+
+    catalog = load_catalog(binary, force_sync=bool(getattr(args, "sync", False)))
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, _ = current_labs_map(ls, by_raw, unsupported)
+    conf_candidates = [*spec.get("system_confs", []), *spec["confs"]]
+    confs, _ = parse_conf_files(conf_candidates)
+    live = scan_live_processes(spec["comms"], profile, spec["profile"])
+
+    ledger_doc = load_ledger(ledger_path)
+    prof_key = _profile_key(profile)
+    entries = ledger_doc.setdefault("profiles", {}).setdefault(prof_key, {}).setdefault("entries", {})
+
+    summary = summarize_adjudication(active, confs, live, intent, entries)
+    pending_set = set(summary["unadjudicated"]) | set(summary["drifted"]) | set(summary["deferred"])
+    if getattr(args, "re_review", False):
+        pending_set = set(active.keys())
+
+    conflicts_q: list[str] = []
+    unclassified_q: list[str] = []
+    aligned_expired_q: list[str] = []
+    aligned_active_q: list[str] = []
+
+    for fname in sorted(pending_set):
+        info = summary["flags"][fname]
+        astat = info["goal_alignment"]["status"]
+        is_exp = fname in by_name and bool(_EXPIRED_PREFIX_RE.search(by_name[fname].get("description", "")))
+        if astat == "CONFLICTS_WITH_GOAL":
+            conflicts_q.append(fname)
+        elif astat == "ALIGNED":
+            if is_exp:
+                aligned_expired_q.append(fname)
+            else:
+                aligned_active_q.append(fname)
+        else:
+            unclassified_q.append(fname)
+
+    decided = 0
+
+    # Auto-settle active flags that already match intent.json (zero user prompts)
+    if aligned_active_q:
+        now_iso = _utc_now_iso()
+        for fname in aligned_active_q:
+            obs = build_observed_state(fname, active, confs, live)
+            entries[fname] = {
+                "flag": fname,
+                "verdict": "KEEP",
+                "target_state": obs["local_state"],
+                "observed_state_at_decision": obs,
+                "reason": "auto-settled: active and aligned with intent.json",
+                "decided_at": now_iso,
+            }
+            decided += 1
+        save_ledger(ledger_path, ledger_doc)
+
+    print(f"\n=== Flag Resolution ({prof_key}) ===")
+    if aligned_active_q:
+        print(f"  [auto] Settled {len(aligned_active_q)} active flag(s) already aligned with intent.json.")
+    print(f"  1. Goal conflicts            : {len(conflicts_q)} (one-by-one)")
+    print(f"  2. Unclassified / drifted    : {len(unclassified_q)} (1-key batch or inspect)")
+    print(f"  3. Expired in binary         : {len(aligned_expired_q)} (1-key batch or inspect)")
+    print()
+
+    def _walk_group(label: str, group: list[str]) -> bool:
+        nonlocal decided
+        if not group:
+            return True
+        print(f"--- {label} ({len(group)}) ---")
+        for i, fname in enumerate(group, 1):
+            verdict, entry = _prompt_single_flag(
+                i, len(group), fname, by_name, active, confs, live, intent, entries
+            )
+            if verdict == "quit" or entry is None:
+                print(f"Paused after {decided} decision(s). Progress saved to {ledger_path}.")
+                return False
+            entries[fname] = entry
+            save_ledger(ledger_path, ledger_doc)
+            decided += 1
+            print(f"  -> Staged {verdict}" + (f" ({entry['target_state']})" if entry["target_state"] else "") + " in decisions.json (Local State untouched)\n")
+        return True
+
+    if not _walk_group("Goal Conflicts", conflicts_q):
+        return
+
+    if unclassified_q:
+        print(f"--- Unclassified / Drifted ({len(unclassified_q)}) ---")
+        for fname in unclassified_q:
+            cur_lbl = active[fname]["label"] if fname in active else "Default"
+            print(f"  - {fname} ({cur_lbl})")
+        while True:
+            try:
+                ans = input(f"  Stage for all {len(unclassified_q)} unclassified flag(s) (dry-run only) [Y=Keep as-is, i=Inspect one-by-one, d=Defer, q=Quit]: ").strip().lower()
+            except EOFError:
+                ans = "q"
+            if ans == "q":
+                print(f"Paused after {decided} decision(s). Progress saved to {ledger_path}.")
+                return
+            if ans == "i":
+                if not _walk_group("Unclassified / Drifted", unclassified_q):
+                    return
+                break
+            if ans in ("", "y", "yes", "k", "d"):
+                v = "DEFER" if ans == "d" else "KEEP"
+                now_iso = _utc_now_iso()
+                for fname in unclassified_q:
+                    obs = build_observed_state(fname, active, confs, live)
+                    entries[fname] = {
+                        "flag": fname,
+                        "verdict": v,
+                        "target_state": obs["local_state"] if v == "KEEP" else None,
+                        "observed_state_at_decision": obs,
+                        "reason": "batch kept unclassified flags" if v == "KEEP" else "deferred",
+                        "decided_at": now_iso,
+                    }
+                    decided += 1
+                save_ledger(ledger_path, ledger_doc)
+                print(f"  -> Staged {v} for all {len(unclassified_q)} unclassified flag(s) in decisions.json (Local State untouched).\n")
+                break
+            print("  Choose Y, i, d, or q.")
+
+    if aligned_expired_q:
+        print(f"--- Expired in Binary ({len(aligned_expired_q)}) ---")
+        print("  Flags: " + ", ".join(aligned_expired_q))
+        cov = _expired_domain_coverage(aligned_expired_q, active)
+        cov_txt = ", ".join(f"{d}={n} active non-expired" for d, n in cov.items() if n > 0)
+        print(
+            "  Why revert: expired flags are obsolete/unreferenced in this binary and become stale keys on upgrade"
+            + (f" (still covered by {cov_txt})." if cov_txt else ".")
+        )
+        while True:
+            try:
+                ans = input(f"  Stage for all {len(aligned_expired_q)} expired flag(s) (dry-run only) [R=Stage revert to Default, k=Keep as-is, i=Inspect one-by-one, d=Defer, q=Quit]: ").strip().lower()
+            except EOFError:
+                ans = "q"
+            if ans == "q":
+                print(f"Paused after {decided} decision(s). Progress saved to {ledger_path}.")
+                return
+            if ans == "i":
+                if not _walk_group("Expired Flags", aligned_expired_q):
+                    return
+                break
+            if ans in ("", "r", "y", "yes", "k", "d"):
+                v = "KEEP" if ans == "k" else ("DEFER" if ans == "d" else "REVERT")
+                now_iso = _utc_now_iso()
+                for fname in aligned_expired_q:
+                    obs = build_observed_state(fname, active, confs, live)
+                    entries[fname] = {
+                        "flag": fname,
+                        "verdict": v,
+                        "target_state": obs["local_state"] if v == "KEEP" else ("Default" if v == "REVERT" else None),
+                        "observed_state_at_decision": obs,
+                        "reason": f"batch {v.lower()} on expired aligned flags",
+                        "decided_at": now_iso,
+                    }
+                    decided += 1
+                save_ledger(ledger_path, ledger_doc)
+                print(f"  -> Staged {v} for all {len(aligned_expired_q)} expired flag(s) in decisions.json (Local State untouched).\n")
+                break
+            print("  Choose R, k, i, d, or q.")
+
+    # Stage 3: Preview & optional apply
+    post_summary = summarize_adjudication(active, confs, live, intent, entries)
+    pending_apply_n = post_summary["counts"]["pending_apply"]
+    if pending_apply_n == 0:
+        print("Review complete: 0 Local State changes pending.")
+        return
+
+    print(f"=== Ready to Apply ({pending_apply_n} change(s)) ===")
+    cmd_apply_decisions(
+        argparse.Namespace(sync=False, ledger=str(ledger_path), dry_run=True),
+        browser_key,
+        binary,
+        profile,
+        spec,
+    )
+    try:
+        do_apply = input("\nApply these changes to Local State now? (close browser first) [y/N]: ").strip().lower()
+    except EOFError:
+        do_apply = "n"
+    if do_apply in ("y", "yes"):
+        cmd_apply_decisions(
+            argparse.Namespace(sync=False, ledger=str(ledger_path), dry_run=False),
+            browser_key,
+            binary,
+            profile,
+            spec,
+        )
+    else:
+        print("Saved verdicts without modifying Local State.")
+        print("Next step: close the browser and run `cflagctl apply-decisions` when ready.")
+
+
+def cmd_apply_decisions(args, browser_key: str, binary: Path, profile: Path, spec: dict) -> None:
+    """Apply ONLY settled, non-drifted REVERT/SET verdicts from decisions.json atomically."""
+    catalog = load_catalog(binary, force_sync=bool(getattr(args, "sync", False)))
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, _ = current_labs_map(ls, by_raw, unsupported)
+    conf_candidates = [*spec.get("system_confs", []), *spec["confs"]]
+    confs, _ = parse_conf_files(conf_candidates)
+    live = scan_live_processes(spec["comms"], profile, spec["profile"])
+
+    ledger_path = _resolve_ledger_path(args)
+    ledger_doc = load_ledger(ledger_path)
+    prof_key = _profile_key(profile)
+    entries = ledger_doc.get("profiles", {}).get(prof_key, {}).get("entries", {})
+
+    changes: dict[str, str] = {}
+    applied_targets: dict[str, str] = {}
+    skipped = {"KEEP": 0, "DEFER": 0, "DRIFTED": 0, "UNADJUDICATED": 0, "IN_SYNC": 0}
+
+    all_flags = sorted(set(active.keys()) | set(entries.keys()))
+    for fname in all_flags:
+        entry = entries.get(fname)
+        obs = build_observed_state(fname, active, confs, live)
+        status = classify_ledger_entry(entry, obs)
+        if status == "UNADJUDICATED":
+            skipped["UNADJUDICATED"] += 1
+        elif status == "DEFERRED":
+            skipped["DEFER"] += 1
+        elif status == "DRIFTED":
+            skipped["DRIFTED"] += 1
+        elif status == "SETTLED":
+            if entry["verdict"] == "KEEP":
+                skipped["KEEP"] += 1
+            else:
+                skipped["IN_SYNC"] += 1
+        elif status == "PENDING_APPLY":
+            target = entry["target_state"]
+            changes[fname] = target
+            applied_targets[fname] = target
+
+    skip_line = (
+        f"Skipped (untouched): {skipped['KEEP']} KEEP, {skipped['DEFER']} DEFER, "
+        f"{skipped['DRIFTED']} DRIFTED, {skipped['UNADJUDICATED']} UNADJUDICATED, "
+        f"{skipped['IN_SYNC']} ALREADY_IN_SYNC"
+    )
+
+    if not changes:
+        print("Already in sync (0 mutations to apply).")
+        print(skip_line)
+        return
+
+    new_list, summary = apply_changes(ls, by_name, changes, replace_all=False, by_raw=by_raw)
+    if not summary:
+        print("Already in sync (0 diffs).")
+        print(skip_line)
+        return
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    print("Planned decision mutations:" if dry_run else "Applying settled decision mutations:")
+    print("\n".join(summary))
+    print(skip_line)
+    if dry_run:
+        return
+
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    ls.setdefault("browser", {})["enabled_labs_experiments"] = new_list
+    bak = write_local_state_atomic(profile, browser_key, ls)
+
+    # Update observed_state_at_decision atomically so run #2 is 100% idempotent
+    now_iso = _utc_now_iso()
+    for fname, target in applied_targets.items():
+        if fname in entries:
+            entries[fname]["observed_state_at_decision"]["local_state"] = target
+            entries[fname]["applied_at"] = now_iso
+    save_ledger(ledger_path, ledger_doc)
+
+    if bak:
+        print(f"Backup: {bak}")
+    print(f"Updated ledger: {ledger_path}")
+
+
+def cmd_audit(args, binary: Path, profile: Path, spec: dict, browser_key: str = "thorium") -> None:
+    """One-shot baseline sync + 3-layer profile aggregation + diff/conflict audit."""
+    catalog = load_catalog(binary, force_sync=bool(getattr(args, "sync", False)))
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, stale = current_labs_map(ls, by_raw, unsupported)
+    origin_flags = ls.get("browser", {}).get("origin_list_flags", {}) or {}
+    conf_candidates = [*spec.get("system_confs", []), *spec["confs"]]
+    confs, conf_warns = parse_conf_files(conf_candidates)
+    live = scan_live_processes(spec["comms"], profile, spec["profile"])
+    conflicts = detect_conflicts(active, confs, live, local_state_path=profile / "Local State")
+
+    expired_in_catalog = sorted(
+        name for name, feat in by_name.items()
+        if _EXPIRED_PREFIX_RE.search(feat.get("description", ""))
+    )
+    active_expired = sorted(
+        name for name in active
+        if _EXPIRED_PREFIX_RE.search(by_name[name].get("description", ""))
+    )
+
+    enabled_flags: list[str] = []
+    disabled_flags: list[str] = []
+    other_flags: list[tuple[str, str]] = []
+    for name in sorted(active):
+        lbl = active[name]["label"]
+        low = lbl.strip().lower()
+        if low == "enabled":
+            enabled_flags.append(name)
+        elif low == "disabled":
+            disabled_flags.append(name)
+        else:
+            other_flags.append((name, lbl))
+
+    default_manifest = {
+        "schema": "cflagctl/v1",
+        "binary": str(binary),
+        "labs": {},
+    }
+    my_manifest: dict = {
+        "schema": "cflagctl/v1",
+        "binary": str(binary),
+        "labs": {k: _export_value(by_name[k], active[k]) for k in sorted(active)},
+    }
+    if origin_flags:
+        my_manifest["origin_list_flags"] = {k: origin_flags[k] for k in sorted(origin_flags)}
+    if stale:
+        my_manifest["_stale_ignored"] = stale
+
+    intent_path = _resolve_intent_path(args)
+    ledger_path = _resolve_ledger_path(args)
+    intent = load_intent(intent_path)
+    host_ctx = probe_host_context(confs, intent)
+    ledger_doc = load_ledger(ledger_path)
+    prof_key = _profile_key(profile)
+    ledger_entries = ledger_doc.get("profiles", {}).get(prof_key, {}).get("entries", {})
+    adjudication = summarize_adjudication(active, confs, live, intent, ledger_entries)
+
+    issue_count = len(conflicts) + len(stale) + len(active_expired) + len(conf_warns)
+    report = {
+        "binary": str(binary),
+        "profile": str(profile),
+        "baseline": {
+            "total_supported": len(by_name),
+            "expired_in_catalog": len(expired_in_catalog),
+            "default_overrides": 0,
+        },
+        "profile_summary": {
+            "enabled": enabled_flags,
+            "disabled": disabled_flags,
+            "other": {k: v for k, v in other_flags},
+            "origin_list_flags": origin_flags,
+            "conf_files": {str(p): toks for p, toks in confs},
+            "live_processes": [{"pid": p, "comm": c, "args": a} for p, c, a in live],
+        },
+        "audit": {
+            "status": "CLEAN" if issue_count == 0 else "ISSUES_FOUND",
+            "issue_count": issue_count,
+            "diff_from_default_count": len(active) + len(origin_flags) + len(stale),
+            "active_expired": active_expired,
+            "stale_entries": stale,
+            "conf_warnings": conf_warns,
+            "conflicts": conflicts,
+        },
+        "intent_status": "LOADED" if intent is not None else "NONE_FACTS_ONLY",
+        "intent_path": str(intent_path),
+        "ledger_path": str(ledger_path),
+        "host_context": host_ctx,
+        "adjudication": {
+            "counts": adjudication["counts"],
+            "settled": adjudication["settled"],
+            "pending_apply": adjudication["pending_apply"],
+            "drifted": adjudication["drifted"],
+            "deferred": adjudication["deferred"],
+            "unadjudicated": adjudication["unadjudicated"],
+            "goal_alignment_counts": adjudication["goal_alignment_counts"],
+        },
+    }
+
+    out_dir_arg = getattr(args, "out_dir", None)
+    if out_dir_arg:
+        out_dir = Path(out_dir_arg).expanduser()
+        write_text_atomic(out_dir / "default-profile.json", json.dumps(default_manifest, indent=2) + "\n", preserve_mode=False)
+        write_text_atomic(out_dir / "my-profile.json", json.dumps(my_manifest, indent=2) + "\n", preserve_mode=False)
+        write_text_atomic(out_dir / "audit.json", json.dumps(report, indent=2) + "\n", preserve_mode=False)
+
+    fail_exit = False
+    if getattr(args, "fail_on_drift", False) is True and adjudication["drifted"]:
+        fail_exit = True
+    if getattr(args, "fail_on_pending", False) is True and (
+        adjudication["unadjudicated"] or adjudication["deferred"] or adjudication["drifted"]
+    ):
+        fail_exit = True
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        if fail_exit:
+            sys.exit(1)
+        return
+
+    print(f"Binary  : {binary}")
+    print(f"Profile : {profile}")
+    print()
+    print(f"=== 1. DEFAULT BASELINE ===")
+    print(f"  Supported flags    : {len(by_name)} (all [DEFAULT] in clean profile)")
+    print(f"  Expired in binary  : {len(expired_in_catalog)}")
+    print()
+    print(f"=== 2. YOUR ACTIVE PROFILE (diff vs default: {len(active)} lab, {len(origin_flags)} origin, {len(stale)} stale) ===")
+    print(f"  Enabled  ({len(enabled_flags)}): " + (", ".join(enabled_flags) if enabled_flags else "(none)"))
+    print(f"  Disabled ({len(disabled_flags)}): " + (", ".join(disabled_flags) if disabled_flags else "(none)"))
+    if other_flags:
+        print(f"  Custom   ({len(other_flags)}): " + ", ".join(f"{k}={v}" for k, v in other_flags))
+    if origin_flags:
+        print(f"  Origins  ({len(origin_flags)}): " + ", ".join(f"{k}={origin_flags[k]}" for k in sorted(origin_flags)))
+    if confs:
+        for p, toks in confs:
+            tok_preview = ", ".join(toks) if toks else "(empty)"
+            print(f"  Conf     ({p}) [{len(toks)}]: {tok_preview}")
+    else:
+        print("  Conf     : (no *-flags.conf files found)")
+    main_pids = [p for p, _, a in live if not _is_chromium_child_process(a)]
+    print(f"  Live PIDs: {len(main_pids)} browser process(es) ({len(live)} total incl. helpers)")
+    print()
+    print(f"=== 3. AUDIT VERDICT: {'CLEAN (0 issues)' if issue_count == 0 else f'{issue_count} ISSUE(S) FOUND'} ===")
+    if active_expired:
+        cov = _expired_domain_coverage(active_expired, active)
+        cov_txt = ", ".join(f"{d}={n} active non-expired" for d, n in cov.items() if n > 0)
+        print("  [!] Active overrides on EXPIRED flags (obsolete in binary; safe to revert to Default):")
+        if cov_txt:
+            print(f"      Active non-expired coverage in same domain(s): {cov_txt}")
+        for name in active_expired:
+            pf = adjudication["flags"].get(name, {})
+            tag = f" [settled: {pf['verdict']}]" if pf.get("status") == "SETTLED" and pf.get("verdict") else " [unsettled]"
+            print(f"      - {name} ({active[name]['label']}){tag}")
+    if stale:
+        print("  [!] Stale / unrecognized Local State entries:")
+        for s in stale:
+            print(f"      - {s}")
+    if conf_warns:
+        print("  [!] Config parse warnings:")
+        for w in conf_warns:
+            print(f"      - {w}")
+    if conflicts:
+        print("  [!] Cross-layer conflicts:")
+        for c in conflicts:
+            print(f"      - [{c['code']}] {c.get('message', '')}")
+    if issue_count == 0:
+        print("  No conflicts, drift, stale entries, or expired overrides detected.")
+    advisories: list[str] = []
+    gpu_vendor_val = host_ctx.get("gpu_vendor", {}).get("value", "unknown")
+    for fname in sorted(active):
+        lbl = active[fname]["label"]
+        if _is_debug_default_off_flag(fname) and lbl.strip().lower() == "disabled":
+            advisories.append(
+                f"{fname} (Disabled): debug/QA flag already off at Default — safe to revert to Default."
+            )
+        g_adv = _gpu_flag_advisory(fname, lbl, gpu_vendor_val)
+        if g_adv:
+            advisories.append(f"{fname} ({lbl}): {g_adv}")
+    if advisories:
+        print("  [i] Advisory notes (safe cleanup / hardware checks):")
+        for adv in advisories:
+            print(f"      - {adv}")
+    print()
+    print("=== 4. INTENT & ADJUDICATION ===")
+    if intent is None:
+        print(f"  Intent mode  : FACTS-ONLY (no intent.json at {intent_path}; zero recommendations)")
+    else:
+        print(f"  Intent mode  : LOADED ({intent_path})")
+        ga = adjudication["goal_alignment_counts"]
+        rev_n = adjudication.get("reverted_settled_count", 0)
+        rev_suffix = f" (active: {len(active)}; settled at Default: {rev_n})" if rev_n else f" (active: {len(active)})"
+        print(f"  Goal align   : {ga['ALIGNED']} ALIGNED, {ga['CONFLICTS_WITH_GOAL']} CONFLICTS_WITH_GOAL, {ga['UNCLASSIFIED']} UNCLASSIFIED{rev_suffix}")
+    gv = host_ctx.get("gpu_vendor", {"value": "unknown", "source": "host_probe"})
+    print(f"  Host context : display={host_ctx['display_server']['value']} ({host_ctx['display_server']['source']}), "
+          f"gpu={host_ctx['gpu_mode']['value']} ({host_ctx['gpu_mode']['source']}), "
+          f"gpu_vendor={gv['value']} ({gv['source']})")
+    ac = adjudication["counts"]
+    print(
+        f"  Ledger       : {ac['settled']} settled, {ac['pending_apply']} pending_apply, "
+        f"{ac['drifted']} drifted, {ac['deferred']} deferred, {ac['unadjudicated']} unadjudicated"
+    )
+    pending_total = ac["unadjudicated"] + ac["drifted"] + ac["deferred"]
+    if out_dir_arg:
+        print(f"\nSaved artifacts to: {Path(out_dir_arg).expanduser()}/{{default-profile,my-profile,audit}}.json")
+    if fail_exit:
+        sys.exit(1)
+
+    can_prompt = (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and not bool(getattr(args, "no_interactive", False))
+        and not bool(getattr(args, "fail_on_drift", False))
+        and not bool(getattr(args, "fail_on_pending", False))
+        and not out_dir_arg
+    )
+    if pending_total > 0 and can_prompt:
+        p_set = set(adjudication["unadjudicated"]) | set(adjudication["drifted"]) | set(adjudication["deferred"])
+        n_conf = n_uncl = n_exp = n_act = 0
+        for _fn in p_set:
+            _as = adjudication["flags"][_fn]["goal_alignment"]["status"]
+            _ie = _fn in by_name and bool(_EXPIRED_PREFIX_RE.search(by_name[_fn].get("description", "")))
+            if _as == "CONFLICTS_WITH_GOAL":
+                n_conf += 1
+            elif _as == "ALIGNED":
+                if _ie:
+                    n_exp += 1
+                else:
+                    n_act += 1
+            else:
+                n_uncl += 1
+        print("\n--- Review & Stage (writes decisions.json only; Local State untouched until [y/N]) ---")
+        if n_act:
+            print(f"  - Auto-keep  : {n_act} active flag(s) already matching intent.json")
+        print(f"  - Your call  : {n_conf} conflict(s), {n_uncl} unclassified, {n_exp} expired")
+        print("  - Safeguard  : Records verdicts to decisions.json and prints a dry-run diff first.")
+        print("                 Local State is untouched until you explicitly confirm [y/N]")
+        print("                 (timestamped backup + live-browser lock guard).")
+        try:
+            ans = input("Start dry-run review now? [Y/n]: ").strip().lower()
+        except EOFError:
+            ans = "n"
+        if ans in ("", "y", "yes"):
+            rev_ns = argparse.Namespace(
+                sync=False,
+                intent=str(intent_path),
+                ledger=str(ledger_path),
+                re_review=False,
+            )
+            cmd_review(rev_ns, browser_key, binary, profile, spec)
+    elif ac["pending_apply"] > 0 and can_prompt:
+        print(f"\n=== Ready to Apply ({ac['pending_apply']} settled change(s)) ===")
+        cmd_apply_decisions(
+            argparse.Namespace(sync=False, ledger=str(ledger_path), dry_run=True),
+            browser_key,
+            binary,
+            profile,
+            spec,
+        )
+        try:
+            ans = input(f"\nApply {ac['pending_apply']} settled change(s) to Local State now? (close browser first) [y/N]: ").strip().lower()
+        except EOFError:
+            ans = "n"
+        if ans in ("y", "yes"):
+            cmd_apply_decisions(
+                argparse.Namespace(sync=False, ledger=str(ledger_path), dry_run=False),
+                browser_key,
+                binary,
+                profile,
+                spec,
+            )
+
+
+def cmd_export(args, binary: Path, profile: Path) -> None:
+    catalog = load_catalog(binary)
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, stale = current_labs_map(ls, by_raw, unsupported)
+    manifest = {
+        "schema": "cflagctl/v1",
+        "binary": str(binary),
+        "labs": {
+            k: _export_value(by_name[k], active[k])
+            for k in sorted(active)
+        },
+    }
+    if getattr(args, "include_origins", False):
+        origins = ls.get("browser", {}).get("origin_list_flags", {}) or {}
+        if isinstance(origins, dict) and origins:
+            manifest["origin_list_flags"] = {k: origins[k] for k in sorted(origins)}
+    if stale:
+        manifest["_stale_ignored"] = stale
+    print(json.dumps(manifest, indent=2))
+
+
+def cmd_set(args, browser_key: str, binary: Path, profile: Path, spec: dict) -> None:
+    changes: dict[str, str] = {}
+    for pair in args.pairs:
+        if "=" not in pair:
+            sys.exit(f"error: expected FLAG=VALUE, got '{pair}'")
+        k, v = pair.split("=", 1)
+        changes[k] = v
+
+    catalog = load_catalog(binary)
+    by_name, by_raw, _ = build_index(catalog)
+    ls = read_local_state(profile)
+    new_list, summary = apply_changes(ls, by_name, changes, replace_all=False, by_raw=by_raw)
+    if not summary:
+        print("Already in sync (no changes).")
+        return
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    ls.setdefault("browser", {})["enabled_labs_experiments"] = new_list
+    bak = write_local_state_atomic(profile, browser_key, ls)
+    print("Updated Local State:")
+    print("\n".join(summary))
+    if bak:
+        print(f"Backup: {bak}")
+
+
+def cmd_apply(args, browser_key: str, binary: Path, profile: Path, spec: dict) -> None:
+    try:
+        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f"error: cannot read manifest '{args.manifest}': {e}")
+    if not isinstance(manifest, dict):
+        sys.exit("error: manifest root must be a JSON object")
+    labs = manifest.get("labs", {})
+    if not isinstance(labs, dict):
+        sys.exit("error: manifest 'labs' must be a JSON object")
+
+    include_origins = bool(getattr(args, "include_origins", False))
+    desired_origins: dict | None = None
+    if include_origins:
+        if "origin_list_flags" in manifest:
+            if not isinstance(manifest["origin_list_flags"], dict):
+                sys.exit("error: manifest 'origin_list_flags' must be a JSON object")
+            desired_origins = manifest["origin_list_flags"]
+        else:
+            desired_origins = {}
+
+    catalog = load_catalog(binary)
+    by_name, by_raw, _ = build_index(catalog)
+    ls = read_local_state(profile)
+    new_list, summary = apply_changes(
+        ls, by_name, labs, replace_all=args.replace, prune_stale=args.prune_stale, by_raw=by_raw
+    )
+
+    new_origins: dict | None = None
+    if include_origins and desired_origins is not None:
+        old_origins = dict(ls.get("browser", {}).get("origin_list_flags", {}) or {})
+        new_origins = dict(desired_origins) if args.replace else {**old_origins, **desired_origins}
+        for k in sorted(set(old_origins) | set(new_origins)):
+            if k in old_origins and k not in new_origins:
+                summary.append(f"  - origin:{k}: {old_origins[k]} -> (removed)")
+            elif old_origins.get(k) != new_origins.get(k):
+                summary.append(
+                    f"  ~ origin:{k}: {old_origins.get(k, '(unset)')} -> {new_origins[k]}"
+                )
+
+    if not summary:
+        print("Already in sync (0 diffs).")
+        return
+    print("Planned changes:" if args.dry_run else "Applying changes:")
+    print("\n".join(summary))
+    if args.dry_run:
+        return
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    ls.setdefault("browser", {})["enabled_labs_experiments"] = new_list
+    if include_origins and new_origins is not None:
+        ls["browser"]["origin_list_flags"] = new_origins
+    bak = write_local_state_atomic(profile, browser_key, ls)
+    if bak:
+        print(f"Backup: {bak}")
+
+
+def cmd_reset(args, browser_key: str, profile: Path, spec: dict) -> None:
+    ls = read_local_state(profile)
+    browser_sec = ls.setdefault("browser", {})
+    old_labs = browser_sec.get("enabled_labs_experiments", []) or []
+    old_origins = browser_sec.get("origin_list_flags", {}) or {}
+    if not old_labs and (not args.include_origins or not old_origins):
+        print("Local State already has no flag overrides.")
+        return
+    dry_run = bool(getattr(args, "dry_run", False))
+    assume_yes = bool(getattr(args, "yes", False))
+    if dry_run:
+        print(
+            f"Dry-run: would clear {len(old_labs)} lab override(s)"
+            + (f" and {len(old_origins)} origin list(s)" if args.include_origins else "")
+            + " in Local State."
+        )
+        return
+    if not assume_yes and sys.stdin.isatty() and sys.stdout.isatty():
+        print(
+            f"About to clear {len(old_labs)} lab override(s)"
+            + (f" and {len(old_origins)} origin list(s)" if args.include_origins else "")
+            + " in Local State."
+        )
+        try:
+            ans = input("Apply reset to Local State? [y/N]: ").strip().lower()
+        except EOFError:
+            ans = "n"
+        if ans not in ("y", "yes"):
+            print("Aborted (Local State untouched).")
+            return
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    browser_sec["enabled_labs_experiments"] = []
+    if args.include_origins:
+        browser_sec["origin_list_flags"] = {}
+    bak = write_local_state_atomic(profile, browser_key, ls)
+    print(f"Cleared {len(old_labs)} lab override(s)." + (f" Backup: {bak}" if bak else ""))
+
+
+def _conf_flag_lines(text: str) -> list[str]:
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def cmd_dump_conf(args, browser_key: str, profile: Path, spec: dict) -> None:
+    out_path = getattr(args, "out", None)
+    if args.stdout and out_path:
+        sys.exit("error: --stdout and --out are mutually exclusive")
+    if not args.stdout and not out_path:
+        if profile.expanduser().resolve() != spec["profile"].expanduser().resolve():
+            sys.exit(
+                f"error: refusing to overwrite default {spec['confs'][0]} from non-default "
+                f"--profile '{profile}'; pass --stdout or --out <path>"
+            )
+
+    live = scan_live_processes(spec["comms"], profile, spec["profile"])
+    if not live:
+        sys.exit(f"error: no live {browser_key} root process found for profile {profile}")
+    if len(live) > 1:
+        pids = ", ".join(str(p) for p, _, _ in live)
+        sys.exit(f"error: multiple live root processes ({pids}); pass --profile to disambiguate")
+
+    pid, comm, pargs = live[0]
+    flags = extract_user_cli_flags(pargs)
+    quoted_flags = [shlex.quote(f) for f in flags]
+    header = [
+        f"# {browser_key}-flags.conf generated by cflagctl from PID {pid} ({comm})",
+        f"# Generated: {time.strftime('%Y-%m-%dT%H:%M:%S%z')}",
+        "# Note: --flag-switches-begin..end (Local State) and transient flags stripped.",
+        "",
+    ]
+    body = "\n".join(header + quoted_flags) + "\n"
+
+    if args.stdout:
+        sys.stdout.write(body)
+        return
+
+    target = Path(out_path).expanduser() if out_path else spec["confs"][0]
+    if target.is_file():
+        try:
+            existing = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            existing = ""
+        if _conf_flag_lines(existing) == quoted_flags:
+            print(f"Already in sync (no changes to {target}).")
+            return
+        bak = backup_file(target, browser_key)
+        print(f"Backup: {bak}", file=sys.stderr)
+    write_text_atomic(target, body, preserve_mode=True, default_mode=0o600)
+    print(f"Wrote {len(flags)} deduplicated CLI flags to {target}")
+
+
+def cmd_edit_prefs(args, browser_key: str, profile: Path, spec: dict) -> None:
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    subprofiles = (
+        sorted(
+            d.name
+            for d in profile.iterdir()
+            if d.is_dir() and (d / "Preferences").is_file()
+        )
+        if profile.is_dir()
+        else []
+    )
+    if not subprofiles:
+        sys.exit(f"error: no subprofiles with a Preferences file under {profile}")
+
+    sub = args.subprofile
+    if not sub:
+        if len(subprofiles) == 1:
+            sub = subprofiles[0]
+        else:
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                sys.exit("error: multiple subprofiles found; pass --subprofile in non-interactive mode")
+            for i, name in enumerate(subprofiles, 1):
+                print(f"  {i}. {name}")
+            try:
+                pick = input("Select subprofile number: ").strip()
+            except EOFError:
+                sys.exit("Aborted: no subprofile selected.")
+            if not pick.isdigit() or not (1 <= int(pick) <= len(subprofiles)):
+                sys.exit("error: invalid subprofile selection")
+            sub = subprofiles[int(pick) - 1]
+    elif sub not in subprofiles:
+        sys.exit(
+            f"error: subprofile '{sub}' not found (available: {', '.join(subprofiles)})"
+        )
+
+    prefs_path = profile / sub / "Preferences"
+    try:
+        original = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        fail_unsafe(f"cannot parse '{prefs_path}': {e}")
+    if not isinstance(original, dict):
+        fail_unsafe(f"'{prefs_path}' root JSON is not an object")
+
+    try:
+        editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi")
+    except ValueError as e:
+        sys.exit(f"error: invalid VISUAL/EDITOR command ({e})")
+    if not editor:
+        sys.exit("error: VISUAL/EDITOR command is empty")
+
+    print(
+        "[note] Protected keys (extensions, search engine, homepage) are HMAC-checked in "
+        "Secure Preferences; offline edits to those keys are ignored by Chromium.",
+        file=sys.stderr,
+    )
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", prefix="cflagctl-prefs.", delete=False, encoding="utf-8"
+    ) as tf:
+        tmp_edit = Path(tf.name)
+        json.dump(original, tf, indent=2, ensure_ascii=False)
+        tf.write("\n")
+
+    try:
+        while True:
+            try:
+                rc = subprocess.run([*editor, str(tmp_edit)]).returncode
+            except OSError as e:
+                sys.exit(f"Aborted: cannot launch editor '{editor[0]}': {e}")
+            if rc != 0:
+                sys.exit(f"Aborted: editor exited with status {rc}")
+            try:
+                edited = json.loads(tmp_edit.read_text(encoding="utf-8"))
+                if not isinstance(edited, dict):
+                    raise json.JSONDecodeError("root JSON must be an object", "", 0)
+                break
+            except json.JSONDecodeError as e:
+                print(f"[!] Invalid JSON: {e}", file=sys.stderr)
+                while True:
+                    try:
+                        ans = input("Re-open in editor? [Y/n]: ").strip().lower()
+                    except EOFError:
+                        ans = "n"
+                    if ans in ("", "y", "yes"):
+                        break
+                    if ans in ("n", "no"):
+                        sys.exit("Aborted: Preferences untouched.")
+                    print("Choose Y or n.")
+    finally:
+        tmp_edit.unlink(missing_ok=True)
+
+    if edited == original:
+        print("No changes made.")
+        return
+
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    bak = backup_file(prefs_path, browser_key, subdir=sub)
+    write_text_atomic(
+        prefs_path,
+        json.dumps(edited, separators=(",", ":"), ensure_ascii=False),
+        preserve_mode=True,
+        default_mode=0o600,
+    )
+    print(f"Updated {prefs_path}\nBackup: {bak}")
+
+
+# WCAG 2.1 AA calibrated truecolor ANSI tokens (verified >= 4.5:1 on #07111A dark terminal)
+_C_RESET = "\033[0m"
+_C_STAGED = "\033[1;38;2;251;191;36m"    # #FBBF24 (11.1:1)
+_C_ENABLED = "\033[1;38;2;52;211;153m"    # #34D399 (9.9:1)
+_C_DISABLED = "\033[1;38;2;248;113;113m"  # #F87171 (6.8:1)
+_C_DEFAULT = "\033[38;2;139;163;180m"     # #8BA3B4 (7.1:1)
+_C_EXPIRED = "\033[1;38;2;251;146;60m"    # #FB923C (8.3:1)
+_C_FLAG_ID = "\033[38;2;226;241;248m"     # #E2F1F8 (14.8:1)
+
+_FZF_COLOR = (
+    "border:#4B7090,pointer:#38BDF8,prompt:#38BDF8,"
+    "hl:#FBBF24,hl+:#FBBF24,header:#94A3B8,info:#8BA3B4,marker:#34D399"
+)
+
+_EXPIRED_PREFIX_RE = re.compile(
+    r"NOTE:\s*THIS FLAG IS EXPIRED[^!.]*[!.]\s*", re.IGNORECASE
+)
+
+
+def _clean_tsv(text: str) -> str:
+    return " ".join(text.replace("\x1f", " ").split())
+
+
+def _truncate_word(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[: max(1, limit - 1)]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def _staged_display_label(feat: dict, val: str) -> str:
+    if val == "Default":
+        return "Default"
+    opts = feat.get("options") or [
+        {"description": "Default"},
+        {"description": "Enabled"},
+    ]
+    if val.startswith("@") and val[1:].isdigit():
+        idx = int(val[1:])
+        if 0 <= idx < len(opts):
+            return _clean_tsv(opts[idx].get("description", val))
+    return val
+
+
+def _format_tui_rows(by_name: dict, active: dict, staged: dict[str, str]) -> list[str]:
+    """Build 5-field TSV rows for fzf (--ansi --with-nth=2,3,4 + field 5 preview)."""
+    def _sort_key(name: str) -> tuple[int, str]:
+        if name in staged:
+            return (0, name)
+        if name in active:
+            return (1, name)
+        return (2, name)
+
+    rows: list[str] = []
+    for name in sorted(by_name, key=_sort_key):
+        feat = by_name[name]
+        title = _clean_tsv(feat.get("name", name))
+        full_desc = _clean_tsv(feat.get("description", ""))
+        opts = feat.get("options") or [
+            {"description": "Default"},
+            {"description": "Enabled"},
+        ]
+
+        if name in staged:
+            disp = _staged_display_label(feat, staged[name])
+            raw_badge = f"[STAGED:{disp}]"
+            badge = f"{_C_STAGED}{_truncate_word(raw_badge, 18):<18}{_C_RESET}"
+            state_line = f"STAGED -> {disp} (was: {active[name]['label'] if name in active else 'Default'})"
+        elif name in active:
+            lbl = _clean_tsv(active[name]["label"])
+            raw_badge = f"[{lbl}]"
+            color = _C_DISABLED if lbl.lower() == "disabled" else _C_ENABLED
+            badge = f"{color}{_truncate_word(raw_badge, 18):<18}{_C_RESET}"
+            state_line = f"{lbl} ({active[name]['raw']})"
+        else:
+            badge = f"{_C_DEFAULT}{'[Default]':<18}{_C_RESET}"
+            state_line = "Default"
+
+        name_col = f"{_C_FLAG_ID}{_truncate_word(name, 40):<40}{_C_RESET}"
+
+        is_expired = bool(_EXPIRED_PREFIX_RE.search(full_desc))
+        short_desc = _EXPIRED_PREFIX_RE.sub("", full_desc).strip() if is_expired else full_desc
+        exp_tag = f"{_C_EXPIRED}[EXP]{_C_RESET} " if is_expired else ""
+        summary_body = _truncate_word(f"{title} — {short_desc}", 84) if short_desc else title
+        summary_col = f"{exp_tag}{summary_body}"
+
+        opts_str = " | ".join(f"@{i} {_clean_tsv(o.get('description', ''))}" for i, o in enumerate(opts))
+        preview = "\x1f".join(
+            [
+                f"Flag    : {name}",
+                f"Title   : {title}",
+                f"State   : {state_line}",
+                f"Options : {opts_str}",
+                "",
+                full_desc or "(no description)",
+            ]
+        )
+        rows.append(f"{name}\t{badge}\t{name_col}\t{summary_col}\t{preview}")
+    return rows
+
+
+def _format_tui_options(feat: dict, current_label: str) -> list[str]:
+    opts = feat.get("options") or [
+        {"description": "Default"},
+        {"description": "Enabled"},
+    ]
+    lines: list[str] = []
+    for i, o in enumerate(opts):
+        desc = _clean_tsv(o.get("description", ""))
+        if desc.lower() == current_label.lower():
+            lines.append(f"@{i}\t{_C_ENABLED}* {desc}{_C_RESET}")
+        else:
+            lines.append(f"@{i}\t  {desc}")
+    return lines
+
+
+def cmd_tui(args, browser_key: str, binary: Path, profile: Path, spec: dict) -> None:
+    if not shutil.which("fzf"):
+        sys.exit("error: fzf is required for tui mode (sudo pacman -S fzf)")
+    catalog = load_catalog(binary)
+    by_name, by_raw, unsupported = build_index(catalog)
+    ls = read_local_state(profile)
+    active, _ = current_labs_map(ls, by_raw, unsupported)
+    staged: dict[str, str] = {}
+
+    while True:
+        lines = _format_tui_rows(by_name, active, staged)
+        p = subprocess.run(
+            [
+                "fzf",
+                "--ansi",
+                "--layout=reverse",
+                "--border=rounded",
+                f"--color={_FZF_COLOR}",
+                "--pointer=▸",
+                "--delimiter=\t",
+                "--with-nth=2,3,4",
+                "--nth=2,3,4",
+                "--expect=ctrl-r",
+                "--prompt=flag> ",
+                f"--header=Enter: edit | Ctrl-R: reset to Default | ESC: review & apply (staged: {len(staged)}, overrides: {len(active)})",
+                "--preview=printf '%s\n' {5} | tr '\037' '\n'",
+                "--preview-window=down:6:wrap:border-top",
+            ],
+            input="\n".join(lines),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        if p.returncode != 0 or not p.stdout.strip():
+            break
+        out_lines = p.stdout.splitlines()
+        key = out_lines[0].strip() if len(out_lines) >= 2 else ""
+        selected = out_lines[1] if len(out_lines) >= 2 else out_lines[0]
+        if not selected.strip():
+            break
+        flag_name = selected.split("\t", 1)[0]
+        feat = by_name[flag_name]
+
+        if key == "ctrl-r":
+            if flag_name in active:
+                staged[flag_name] = "Default"
+            else:
+                staged.pop(flag_name, None)
+            continue
+
+        cur_label = (
+            _staged_display_label(feat, staged[flag_name])
+            if flag_name in staged
+            else (active[flag_name]["label"] if flag_name in active else "Default")
+        )
+        opt_lines = _format_tui_options(feat, cur_label)
+        p2 = subprocess.run(
+            [
+                "fzf",
+                "--ansi",
+                "--layout=reverse",
+                "--border=rounded",
+                f"--color={_FZF_COLOR}",
+                "--pointer=▸",
+                "--delimiter=\t",
+                f"--prompt={flag_name}> ",
+                f"--header=Select value for {flag_name} (current: {cur_label})",
+            ],
+            input="\n".join(opt_lines),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        if p2.returncode == 0 and p2.stdout.strip():
+            idx_tok, _ = p2.stdout.strip().split("\t", 1)
+            picked = "Default" if idx_tok == "@0" else idx_tok
+            desired_raw, _ = resolve_desired(feat, picked)
+            current_raw = active[flag_name]["raw"] if flag_name in active else None
+            if desired_raw == current_raw:
+                staged.pop(flag_name, None)
+            else:
+                staged[flag_name] = picked
+
+    if not staged:
+        print("No changes staged.")
+        return
+
+    new_list, summary = apply_changes(ls, by_name, staged, replace_all=False, by_raw=by_raw)
+    if not summary:
+        print("Net diff is empty.")
+        return
+    print("\nStaged changes:")
+    print("\n".join(summary))
+    try:
+        confirm = input("\nApply to Local State? [y/N]: ").strip().lower()
+    except EOFError:
+        confirm = "n"
+    if confirm not in ("y", "yes"):
+        sys.exit("Aborted.")
+    assert_profile_closed(profile, spec["comms"], spec["profile"])
+    ls.setdefault("browser", {})["enabled_labs_experiments"] = new_list
+    bak = write_local_state_atomic(profile, browser_key, ls)
+    print(f"Applied. Backup: {bak}")
+
+
+def main() -> None:
+    ap = _CLIParser(
+        prog="cflagctl", description="Thorium/Chromium flag enumerator & manager"
+    )
+    ap.add_argument("-b", "--browser", choices=list(BROWSERS), default="thorium")
+    ap.add_argument("--bin", dest="binary", help="Explicit browser binary path")
+    ap.add_argument("--profile", type=Path, help="Explicit user-data-dir path")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("sync", help="Force-refresh flag catalog from the browser binary")
+
+    p_enum = sub.add_parser("enum", help="Enumerate profile flags across all 3 layers")
+    p_enum.add_argument("--all", action="store_true", help="List all supported flags")
+    p_enum.add_argument("--sync", action="store_true", help="Force-refresh binary catalog")
+    p_enum.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+
+    p_export = sub.add_parser("export", help="Export Local State overrides as declarative JSON")
+    p_export.add_argument("--include-origins", action="store_true", help="Include origin_list_flags in manifest")
+
+    p_set = sub.add_parser("set", help="Set flags (flag=Enabled | flag=Default | flag=@2)")
+    p_set.add_argument("pairs", nargs="+", metavar="FLAG=VALUE")
+
+    p_apply = sub.add_parser("apply", help="Apply a declarative JSON flag manifest")
+    p_apply.add_argument("manifest", help="Path to manifest JSON from `cflagctl export`")
+    p_apply.add_argument("--replace", action="store_true", help="Reset unlisted flags to Default")
+    p_apply.add_argument("--prune-stale", action="store_true", help="Drop unrecognized/expired entries")
+    p_apply.add_argument("--dry-run", action="store_true", help="Show diff without writing")
+    p_apply.add_argument("--include-origins", action="store_true", help="Also apply origin_list_flags from manifest")
+
+    p_reset = sub.add_parser("reset", help="Reset all chrome://flags overrides in Local State")
+    p_reset.add_argument("--include-origins", action="store_true", help="Also clear origin_list_flags")
+    p_reset.add_argument("--dry-run", action="store_true", help="Preview what reset would clear without writing")
+    p_reset.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt")
+
+    p_dump = sub.add_parser("dump-conf", help="Dump live user CLI flags cleanly to *-flags.conf")
+    p_dump_dest = p_dump.add_mutually_exclusive_group()
+    p_dump_dest.add_argument("--stdout", action="store_true", help="Print to stdout instead of writing file")
+    p_dump_dest.add_argument("--out", metavar="PATH", help="Write flags to an explicit output file path")
+
+    p_prefs = sub.add_parser("edit-prefs", help="Safely edit a subprofile Preferences file")
+    p_prefs.add_argument("--subprofile", help="Subprofile directory name (e.g. Default, 'Profile 1')")
+
+    p_audit = sub.add_parser("audit", help="One-shot baseline, active profile, and conflict audit")
+    p_audit.add_argument("--sync", action="store_true", help="Force-refresh binary catalog")
+    p_audit.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p_audit.add_argument("--out-dir", metavar="DIR", help="Save default-profile.json, my-profile.json, and audit.json")
+    p_audit.add_argument("--intent", metavar="PATH", help="Path to operator intent.json")
+    p_audit.add_argument("--ledger", metavar="PATH", help="Path to decisions.json ledger")
+    p_audit.add_argument("--fail-on-drift", action="store_true", help="Exit 1 if any adjudicated flag drifted")
+    p_audit.add_argument("--no-interactive", action="store_true", help="Never prompt to resolve inline after audit")
+    p_audit.add_argument("--fail-on-pending", action="store_true", help="Exit 1 if any flag is unadjudicated, deferred, or drifted")
+
+    p_intent = sub.add_parser("intent", help="View or declare operator goal/posture profile (intent.json)")
+    intent_sub = p_intent.add_subparsers(dest="intent_cmd", required=True)
+    p_intent_show = intent_sub.add_parser("show", help="Show declared intent profile")
+    p_intent_show.add_argument("--intent", metavar="PATH", help="Path to intent.json")
+    p_intent_show.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p_intent_init = intent_sub.add_parser("init", help="Create or update intent.json")
+    p_intent_init.add_argument("--intent", metavar="PATH", help="Path to intent.json")
+    p_intent_init.add_argument("--non-interactive", action="store_true", help="Fail fast instead of prompting")
+    for _pk, _pvals in POSTURE_OPTIONS.items():
+        p_intent_init.add_argument(
+            f"--{_pk.replace('_', '-')}",
+            dest=_pk,
+            choices=list(_pvals),
+            help=f"Set {_pk} posture",
+        )
+    p_intent_init.add_argument("--notes", help="Optional operator notes")
+    p_intent_pin = intent_sub.add_parser("pin", help="Pin an explicit desired state for any flag")
+    p_intent_pin.add_argument("flag", help="Flag internal name")
+    p_intent_pin.add_argument("desired", help="Desired label (Enabled, Disabled, Default, or exact option)")
+    p_intent_pin.add_argument("--reason", default="", help="Optional reason")
+    p_intent_pin.add_argument("--intent", metavar="PATH", help="Path to intent.json")
+    p_intent_rule = intent_sub.add_parser("rule", help="Add or update a custom glob posture rule")
+    p_intent_rule.add_argument("pattern", help="Flag glob pattern (e.g. 'enable-bound-session-*')")
+    p_intent_rule.add_argument("expect", help="Expected state: enabled, disabled, default, or contains:<text>")
+    p_intent_rule.add_argument("--reason", default="", help="Optional reason")
+    p_intent_rule.add_argument("--intent", metavar="PATH", help="Path to intent.json")
+
+    p_rev = sub.add_parser("review", help="Guided single-command review: conflicts, unclassified, expired, batch-confirm aligned, and apply")
+    p_rev.add_argument("--sync", action="store_true", help="Force-refresh binary catalog")
+    p_rev.add_argument("--intent", metavar="PATH", help="Path to operator intent.json")
+    p_rev.add_argument("--ledger", metavar="PATH", help="Path to decisions.json ledger")
+    p_rev.add_argument("--re-review", action="store_true", help="Re-walk all active flags including settled ones")
+
+    p_adj = sub.add_parser("adjudicate", help="Interactively (or via --from-ledger) record per-flag verdicts")
+    p_adj.add_argument("--sync", action="store_true", help="Force-refresh binary catalog")
+    p_adj.add_argument("--intent", metavar="PATH", help="Path to operator intent.json")
+    p_adj.add_argument("--ledger", metavar="PATH", help="Path to decisions.json ledger")
+    p_adj.add_argument("--re-review", action="store_true", help="Re-walk all active flags including settled ones")
+    p_adj.add_argument(
+        "--only",
+        choices=["pending", "all", "unadjudicated", "drifted", "conflicts"],
+        default="pending",
+        help="Filter adjudication queue (default: pending)",
+    )
+    p_adj.add_argument("--from-ledger", metavar="FILE", help="Import batch verdicts from JSON file without TTY")
+
+    p_apply_dec = sub.add_parser("apply-decisions", help="Atomically apply settled REVERT/SET verdicts from decisions.json")
+    p_apply_dec.add_argument("--sync", action="store_true", help="Force-refresh binary catalog")
+    p_apply_dec.add_argument("--ledger", metavar="PATH", help="Path to decisions.json ledger")
+    p_apply_dec.add_argument("--dry-run", action="store_true", help="Show planned mutations without writing")
+
+    sub.add_parser("tui", help="Interactive fzf flag browser and batch editor")
+
+    args = ap.parse_args()
+    spec = BROWSERS[args.browser]
+    profile = (args.profile or spec["profile"]).expanduser()
+
+    try:
+        if args.cmd in ("sync", "enum", "audit", "review", "adjudicate", "apply-decisions", "export", "set", "apply", "tui"):
+            binary = resolve_binary(args.browser, args.binary)
+        else:
+            binary = None
+
+        if args.cmd == "sync":
+            cat = load_catalog(binary, force_sync=True)
+            print(f"Synced {len(cat.get('supportedFeatures', []))} supported flags from {binary}")
+        elif args.cmd == "enum":
+            cmd_enum(args, binary, profile, spec)
+        elif args.cmd == "audit":
+            cmd_audit(args, binary, profile, spec, browser_key=args.browser)
+        elif args.cmd == "intent":
+            cmd_intent(args)
+        elif args.cmd == "review":
+            cmd_review(args, args.browser, binary, profile, spec)
+        elif args.cmd == "adjudicate":
+            cmd_adjudicate(args, binary, profile, spec)
+        elif args.cmd == "apply-decisions":
+            cmd_apply_decisions(args, args.browser, binary, profile, spec)
+        elif args.cmd == "export":
+            cmd_export(args, binary, profile)
+        elif args.cmd == "set":
+            cmd_set(args, args.browser, binary, profile, spec)
+        elif args.cmd == "apply":
+            cmd_apply(args, args.browser, binary, profile, spec)
+        elif args.cmd == "reset":
+            cmd_reset(args, args.browser, profile, spec)
+        elif args.cmd == "dump-conf":
+            cmd_dump_conf(args, args.browser, profile, spec)
+        elif args.cmd == "edit-prefs":
+            cmd_edit_prefs(args, args.browser, profile, spec)
+        elif args.cmd == "tui":
+            cmd_tui(args, args.browser, binary, profile, spec)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    except KeyboardInterrupt:
+        print("\nAborted (any saved decisions remain in decisions.json).", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

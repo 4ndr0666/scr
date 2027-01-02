@@ -1,0 +1,57 @@
+{
+  "schema": "4ndr0neering-policy-contract/v1",
+  "target": "cflagctl",
+  "compiled_from": "session-failures-F1-through-F6",
+  "date": "2027-01-01",
+  "rules": [
+    {
+      "id": "UX-001",
+      "source_failure": "F2",
+      "title": "Zero inferred intent in facts-only mode",
+      "enforcement": "deterministic_runtime",
+      "assertion": "When intent.json is absent, `cflagctl audit` must report intent_status=NONE_FACTS_ONLY, zero recommendations, and zero generated cleanup manifests."
+    },
+    {
+      "id": "UX-002",
+      "source_failure": "F3",
+      "title": "No closed-enum traps; explicit escape hatches required",
+      "enforcement": "deterministic_static_and_runtime",
+      "assertion": "Every posture in POSTURE_OPTIONS must include 'unmanaged', gpu_mode must include 'disabled', and `intent` must expose `pin` and `rule` subcommands."
+    },
+    {
+      "id": "UX-003",
+      "source_failure": "F4",
+      "title": "Every interactive prompt must be self-explaining",
+      "enforcement": "deterministic_static_and_runtime",
+      "assertion": "Every posture in POSTURE_OPTIONS must have POSTURE_METADATA with non-empty summary, per-choice descriptions, and matched flag patterns; the `notes` prompt must explain what notes are, that they have no effect on matching, and that Enter skips."
+    },
+    {
+      "id": "UX-004",
+      "source_failure": "F5",
+      "title": "Inline resolution over second-command homework",
+      "enforcement": "deterministic_runtime",
+      "assertion": "Interactive `audit` must offer inline `Resolve now? [Y/n]` and resolve inside the same command instead of telling the user to run a second command; non-TTY `audit` must remain strictly read-only."
+    },
+    {
+      "id": "UX-005",
+      "source_failure": "F1",
+      "title": "Single-command primary workflows with zero silent drops",
+      "enforcement": "deterministic_runtime",
+      "assertion": "`apply-decisions` must explicitly report untouched counts (KEEP, DEFER, DRIFTED, UNADJUDICATED, ALREADY_IN_SYNC) and remain idempotent on run #2."
+    },
+    {
+      "id": "UX-006",
+      "source_failure": "F6",
+      "title": "Non-TTY fail-fast without silent defaults",
+      "enforcement": "deterministic_runtime",
+      "assertion": "Interactive commands (`intent init` without flags, `adjudicate` without --from-ledger) must exit 1 immediately when stdin/stdout is not a TTY."
+    },
+    {
+      "id": "UX-007",
+      "source_failure": "F7",
+      "title": "Zero-prompt auto-settlement for aligned active flags; 1-key batching for unclassified & expired",
+      "enforcement": "deterministic_runtime",
+      "assertion": "Resolution must auto-settle active flags already aligned with intent.json with 0 prompts, batch-resolve unclassified and expired flags in 1 keystroke each (with optional inspect), and prompt one-by-one only for actual goal conflicts."
+    }
+  ]
+}
